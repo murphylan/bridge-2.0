@@ -1,5 +1,5 @@
 # Bridge 2.0 核心技术可行性验证计划
-状态：计划已确认；截至 2026-12-25 CST，V01–V05 技术路线通过（含模拟及部分验证），V06 待实测，V08/V07 待开始。先验证再进行方法级设计与正式编码。仅验证 Bridge 特有风险，使用隔离的最小原型，不影响 1.0，不允许两个发送者同时操作同一会话。
+状态：计划已确认；截至 2026-12-25 CST，V01–V06 已完成独立原型验证（含模拟及部分验证）；V08/V07 取消独立 POC，转正式研发验收。先验证再进行方法级设计与正式编码。仅验证 Bridge 特有风险，使用隔离的最小原型，不影响 1.0，不允许两个发送者同时操作同一会话。
 
 | ID | 对象 | 验证方法及通过条件 |
 |---|---|---|
@@ -42,11 +42,18 @@
 - 500ms超时 kill 进程组，普通 sleep 子进程残留0；stdout200KB/stderr50KB 并发排空，保留4096B、截断标记、6ms；非零7原样返回，命令/目录不存在报告 OS error2；20/20连续执行1079ms。结果入 Channel 仅模拟。
 - Rust Backend 内置模块；启动发现验证工具路径、显式 cwd/PATH/受控环境、单次超时与进程组清理、并发排空及限制保留容量、真实结果结构（succeeded/failed/timed_out/spawn_failed，保留真实退出码，原型-124/-1非真实OS退出码）。4KB仅测试参数。不设累计预算、独立设置页、Python、常驻执行器或调度框架。Mac真实工具路径、特殊子进程、实际结果通知待验收。
 
-### V06 服务管理 — 方案已制定，尚未实测
+### V06 服务管理 — VM 通用部分通过，Mac 待验收
 - 候选 macOS launchd 用户 LaunchAgent 管理 Backend/NATS/Web 三个独立服务；Bridge CLI 非常驻，bridge start/stop/restart/status/logs [backend|nats|web]，无参数默认整体，固定部署路径、不依赖 cwd 或临时 worktree。
 - L01 独立启停重启；L02 幂等；L03 异常自动恢复；L04 手动停止不自动重启；L05 NATS 长连接重连；L06 Backend 优雅停止及消息恢复；L07 固定路径；L08 端口冲突与进程归属；L09 LaunchAgent 图形会话 AX/TCC；L10 Agent 客户端重启安全恢复。
 - Web停止不影响 Backend/NATS；Backend停止时 Web保留最后有效数据、NATS保留消息；NATS停止时 Backend通信降级，恢复后重连；Agent退出对应通信暂停；Backend恢复不盲重发。优先操作系统原生能力，不自研 Supervisor/Watchdog。
-- VM 优先验证 L01–L08 平台无关部分，L09/L10 必须 Mac 实测；VM 不能证明 launchd 行为。指令已在会话发出，送达未确认，无结果。1.0 Executor 故障暂搁置，不恢复或修改。
+- VM 优先验证 L01–L08 平台无关部分，L09/L10 必须 Mac 实测；VM 不能证明 launchd 行为。VM 报告已收到，见下方最终裁决。1.0 Executor 故障暂搁置，不恢复或修改。
 
 ## 当前进度与待办
-V01–V05 技术路线通过（5/8，非完整验收率）；V06 待结果，V08/V07 待验证。真实双向发送、异常防重复、长连接重连、Mac AX/LaunchAgent/工具路径及真实模块集成仍为开放项。GPT 优先自行验证通用能力，Muse 独立测试及 Mac 专属验证；环境限制须明确，不将理论或模拟当作真实验收。完成关键风险验证后进入方法级设计，再正式编码。
+V01–V06 独立原型验证结束（6项，非完整验收率）；V08/V07 取消独立 POC，纳入正式研发验收。真实双向发送、异常防重复、长连接重连、Mac AX/LaunchAgent/工具路径及真实模块集成仍为开放项。GPT 优先自行验证通用能力，Muse 独立测试及 Mac 专属验证；环境限制须明确，不将理论或模拟当作真实验收。完成关键风险验证后进入方法级设计，再正式编码。
+
+
+## V06 最终实测及第六章收尾（2026-12-25 CST）
+Muse VM 06:11–06:16，workspace/v06，Rust 30行，NATS 2.11.8。NATS 独立启停、端口释放恢复通过；重复启动 bind 冲突拒绝，CLI 幂等未验证；async-nats max_reconnects=None，同一长连接在 server kill/restart 后恢复 Connected 并 publish 成功，补齐 V02 长连接验证；recovered=[before,after]，NATS 消息恢复通过，不代表 Backend 优雅停止或 Agent 防重复已通过。固定二进制及数据路径启动成功；ss -ltnp 查 PID，Mac 归属检查待验收。临时进程清理，未修改1.0。
+D01–D10 用户确认：优先 launchd/LaunchAgent（Mac 实测后冻结具体实现），三个服务独立生命周期，统一 CLI，固定安装路径，async-nats 原生重连，NATS 故障时 Backend 降级运行，CLI 幂等，不终止归属不明进程，不自研 Supervisor/Watchdog，剩余风险纳入正式研发验收。L03/L04/L09/L10 及 CLI 幂等、Backend 优雅停止、真实 Agent 恢复仍开放。
+
+用户确认结束独立 POC 阶段：成熟技术直接采用，特有风险重点验证，实际功能严格验收。V08 SQLite/WAL/SQLx 和 V07 Next.js/React/Zustand/SVG/CSS 不再单独编写 POC；原验收范围保留并纳入正式研发。真实通信、防重复、Mac AX/LaunchAgent、数据恢复、Web 局部刷新与长期运行仍需验收。六项原型已执行，不等于八项完整验收。所有结果来自 Muse 上报，GPT 审查，未独立复跑。下一阶段为方法级详细设计，之后任务拆分、全新工程创建及正式研发；不提前编码。

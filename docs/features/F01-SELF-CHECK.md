@@ -66,3 +66,9 @@
 Web 设置中的产品标准初始化提示词复制时附带已配置项目名称、GitHub 地址等必要定位信息；Agent 自主初始化，使用原生 Memory 保存定位，后续收到“继续”时按需从本地或 GitHub 恢复项目任务、知识、设计和真实进度。不新增 PROJECT.json，不建设独立记忆同步机制。Bridge 服务不参与初始化执行。分支定位、权限及 Memory 恢复可靠性待验证。
 首版官方 Skill 为 Bridge Task Skill 与 Bridge Knowledge Skill，产品统一维护，用户自主选择 Agent 使用。Knowledge Skill 操作用户项目 bridge/KNOWLEDGE.md，支持持续积累、按需整理、阶段复盘、长期复用、自主进化；优先避免已解决错误重复发生，区分已验证经验与待验证思路。Agent 在初始化、自检及日常工作中按需使用。Bridge 不执行 Skill，不建设知识采集引擎、数据库、独立巡检或自动修改知识文件。建议产品目录 skills/bridge-knowledge/SKILL.md，具体内容及兼容性待验证。
 日常消息优先 Bridge，GitHub 用于项目资源共享，PR 为通信备援及资源传递方式；将此规则纳入初始化与知识积累。未推送本地数据不可假定远端可见。
+
+
+## 产品设计图（SVG）
+以下为依据已确认设计重绘的静态图，非聊天界面逐像素截图；文字裁决为准。
+
+![self-check 产品设计图](../assets/diagrams/self-check.svg)

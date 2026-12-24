@@ -29,3 +29,8 @@ Bridge 产品提供统一任务数据规范和官方 Task Skill，随产品版�
 初始化独立于 Bridge 服务执行；Web 标准初始化提示词复制时附带已配置项目信息，Agent 使用原生 Memory 保存项目定位，后续按需通过 GitHub 或本地文件恢复。撤销 PROJECT.json 提议，不新增重复项目描述文件。实际 Memory 恢复可靠性待验证。
 ## 2.6 官方 Skill 补充（已确认）
 首版提供 Bridge Task Skill 和 Bridge Knowledge Skill，分别操作用户项目 bridge/TASKS.json 与 bridge/KNOWLEDGE.md。产品统一维护，用户自主选择 Agent 使用，Bridge 不执行 Skill。Knowledge Skill 支持持续积累、按需整理、阶段复盘、长期复用、自主进化，区分已验证经验与待验证思路。具体 Skill 内容、安装及兼容性待详细设计。任务与知识示例仅为演示，不作为正式 schema 或真实任务数据。
+
+## 2.7 任务启动与自主推进（已确认）
+用户通过 Agent 会话下达目标或研发指令；Agent 使用 Task Skill 读取任务，选择满足 DoR 的任务，更新状态，协作交付，满足 DoD 后更新为已完成并继续下一任务，直至完成或确需用户裁决。Web 只读，不新增启动按钮、调度器、执行引擎或业务流程引擎。status 必填，唯一任务状态来源为 TASKS.json：pending（待准备）、ready（已就绪）、in_progress（进行中）、completed（已完成）。Agent 根据真实工作更新，Bridge 读取统计展示；PM 与任务状态完全解耦。正常生命周期不是程序强制状态机。
+## 2.8 优先级与依赖关系（已确认）
+新增 priority（P0 优先、P1 默认、P2 可延后）和 dependencies（直接依赖任务 ID 数组，无依赖为空数组）。用户或 Agent 确定优先级，Task Skill 维护并校验无效及循环依赖。Agent 优先继续未完成的进行中任务，检查候选 DoR 和依赖，按 P0/P1/P2 选择，同级自主决定；可先推进前置任务，无可推进任务时完善准备条件，确需裁决才报告。Web 沿用数字工厂布局只读展示优先级与依赖。不建设调度、依赖门禁、编排或关键路径引擎；不影响 PM 巡检及催办。具体 schema 与校验方法待详细设计。

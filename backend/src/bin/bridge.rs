@@ -3,7 +3,7 @@ use std::env; use std::fs; use std::path::PathBuf;
 use std::process::{Command, ExitCode}; use std::thread; use std::time::Duration;
 fn pid_file(c:&Config)->PathBuf{c.data_dir.join("bridge.pid")}
 fn alive(pid:u32)->bool{Command::new("kill").args(["-0",&pid.to_string()]).status().map(|s|s.success()).unwrap_or(false)}
-fn owned(pid:u32)->bool{if !alive(pid){return false} Command::new("ps").args(["-p",&pid.to_string(),"-o","command="]).output().map(|o|String::from_utf8_lossy(&o.stdout).contains("bridge-backend")).unwrap_or(false)}
+fn owned(pid:u32)->bool{if !alive(pid){return false} Command::new("ps").args(["-p",&pid.to_string(),"-o","command="]).output().map(|o|String::from_utf8_lossy(&o.stdout).trim()== env::current_exe().map(|p|p.with_file_name("bridge-backend").to_string_lossy().to_string()).unwrap_or_default()).unwrap_or(false)}
 fn running(c:&Config)->Option<u32>{let p:u32=fs::read_to_string(pid_file(c)).ok()?.trim().parse().ok()?; if owned(p){Some(p)}else{None}}
 fn start(c:&Config)->ExitCode{
  if let Some(p)=running(c){println!("already running pid={p}");return ExitCode::SUCCESS}

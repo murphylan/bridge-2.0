@@ -3,7 +3,7 @@ use std::path::{Path,PathBuf};
 #[derive(Debug,Clone,Deserialize,PartialEq)]
 #[serde(default)]
 pub struct Config{pub data_dir:PathBuf,pub api_port:u16,pub web_port:u16,pub nats_url:String,pub heartbeat_secs:u64}
-impl Default for Config{fn default()->Self{let home=std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(||PathBuf::from("."));Self{data_dir:home.join(".bridge-2.0"),api_port:18765,web_port:13200,nats_url:"nats://127.0.0.1:14222".into(),heartbeat_secs:5}}}
+impl Default for Config{fn default()->Self{let home=std::env::var_os("HOME").map(PathBuf::from).filter(|p|p.is_absolute()).expect("HOME must be set to an absolute path");Self{data_dir:home.join(".bridge-2.0"),api_port:18765,web_port:13200,nats_url:"nats://127.0.0.1:14222".into(),heartbeat_secs:5}}}
 #[derive(Debug,thiserror::Error)]
 pub enum ConfigError{#[error("read config: {0}")]Io(#[from]std::io::Error),#[error("parse config: {0}")]Parse(#[from]toml::de::Error),#[error("invalid config: {0}")]Invalid(String)}
 impl Config{

@@ -47,10 +47,11 @@ async fn main() -> ExitCode {
             let muse = MuseAdapter::from_env();
             tokio::spawn(async move {
                 let hb2 = Heartbeat::start(Duration::from_secs(5)).expect("hb");
+                let mut rt = runtime::Runtime::new();
                 loop {
-                    runtime::run_ticks(&hb2, &gpt, &muse, &ch, 1).await;
-                    let _ = runtime::deliver_one(&ch, "gpt", &gpt, &muse).await;
-                    let _ = runtime::deliver_one(&ch, "muse", &gpt, &muse).await;
+                    rt.run_ticks(&hb2, &gpt, &muse, &ch, 1).await;
+                    let _ = rt.deliver_one(&ch, "gpt", &gpt, &muse).await;
+                    let _ = rt.deliver_one(&ch, "muse", &gpt, &muse).await;
                 }
             });
         }

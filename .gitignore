@@ -3,3 +3,4 @@ target/
 projects/
 node_modules
 .next
+*.tsbuildinfo

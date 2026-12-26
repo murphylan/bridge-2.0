@@ -39,7 +39,7 @@ impl<B:AxBackend> Sender<B>{
    match self.backend.scan(){
     Ok(next)=>{
      let n=&next.data;
-     if self.backend.same_window(&initial.handle,&next.handle)&&n.session==s.session&&!n.busy&&n.editors==1&&n.sends==1&&n.draft.as_deref()==Some(message)&&self.backend.current_window(&next.handle){
+     if self.backend.same_window(&initial.handle,&next.handle)&&n.session==s.session&&!n.busy&&n.editors==1&&n.sends==1&&n.draft.as_deref()==Some(message)&&n.rows==s.rows&&self.backend.current_window(&next.handle){
       press_handle=Some(next);break;
      }
      if n.draft.as_deref().is_some_and(|d|d!=message)&&self.backend.same_window(&initial.handle,&next.handle){return Err(postwrite("readback_mismatch"));}
@@ -50,7 +50,7 @@ impl<B:AxBackend> Sender<B>{
   }
   let next=press_handle.unwrap();if Instant::now()>=deadline{return Err(postwrite("prepress_timeout"));}if !self.pause.is_file(){return Err(postwrite("pause_lost"));}
   let _pressed=self.backend.press(&next.handle);
-  let deadline=Instant::now()+Duration::from_secs(10);
+  let deadline=std::cmp::min(Instant::now()+Duration::from_secs(10),deadline+Duration::from_secs(14));
   loop{
    if Instant::now()>=deadline{break;}
    self.backend.wait(STEP);

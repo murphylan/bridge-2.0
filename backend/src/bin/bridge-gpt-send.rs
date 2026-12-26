@@ -42,7 +42,7 @@ impl<B:AxBackend> Sender<B>{
      if self.backend.same_window(&initial.handle,&next.handle)&&n.session==s.session&&!n.busy&&n.editors==1&&n.sends==1&&n.draft.as_deref()==Some(message)&&self.backend.current_window(&next.handle){
       press_handle=Some(next);break;
      }
-     if n.draft.as_deref().is_some_and(|d|d!=message&&!strip(d).is_empty())&&self.backend.same_window(&initial.handle,&next.handle){return Err(postwrite("readback_mismatch"));}
+     if n.draft.as_deref().is_some_and(|d|d!=message)&&self.backend.same_window(&initial.handle,&next.handle){return Err(postwrite("readback_mismatch"));}
     }
     Err(_)=>{}
    }

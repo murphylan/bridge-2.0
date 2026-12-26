@@ -65,8 +65,17 @@ impl Channel {
 pub async fn next_body(
     c: &jetstream::consumer::PullConsumer,
 ) -> Option<(String, jetstream::Message)> {
-    let mut batch = c.fetch().max_messages(1).messages().await.ok()?;
-    let msg = batch.next().await?.ok()?;
+    let mut batch = c
+        .fetch()
+        .max_messages(1)
+        .expires(std::time::Duration::from_secs(1))
+        .messages()
+        .await
+        .ok()?;
+    let msg = tokio::time::timeout(std::time::Duration::from_secs(2), batch.next())
+        .await
+        .ok()??
+        .ok()?;
     Some((String::from_utf8_lossy(&msg.payload).into_owned(), msg))
 }
 #[cfg(test)]

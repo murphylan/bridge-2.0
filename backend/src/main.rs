@@ -41,7 +41,21 @@ async fn main() -> ExitCode {
         }
     };
     println!("bridge-backend api={} web={}", c.api_port, c.web_port);
+    let lock_file = std::fs::File::create("/tmp/bridge2.lock").expect("lock");
+    if lock_file.try_lock().is_err() {
+        eprintln!("already running");
+        return ExitCode::FAILURE;
+    }
+    std::mem::forget(lock_file);
     if std::env::var("BRIDGE_RUNTIME").as_deref() == Ok("1") {
+        let pause_ok = std::env::var("PM_PAUSE_FILE")
+            .map(|p| std::path::Path::new(&p).is_absolute() && std::path::Path::new(&p).exists())
+            .unwrap_or(false);
+        if !pause_ok {
+            eprintln!(
+                "PM_PAUSE_FILE missing or invalid: GPT send will be rejected (prewrite_code=17)"
+            );
+        }
         if let Ok(ch) = Channel::connect(&c.nats_url).await {
             let gpt = GptAdapter::from_env();
             let muse = MuseAdapter::from_env();
@@ -54,6 +68,8 @@ async fn main() -> ExitCode {
                     let _ = rt.deliver_one(&ch, "muse", &gpt, &muse).await;
                 }
             });
+        } else {
+            eprintln!("runtime channel connect failed url={}", c.nats_url);
         }
     }
     let stopped_by_signal = tokio::select! {

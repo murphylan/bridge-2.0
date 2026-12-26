@@ -403,7 +403,24 @@ impl Runtime {
                     if ch.consumer_info(agent.other().subject()).await.is_none() {
                         eprintln!("channel degraded target={}", agent.other().subject());
                     }
-                    if patrol.tick_source(agent, read, &ch, &snap).await > 0 {
+                    let published_now = patrol.tick_source(agent, read, &ch, &snap).await;
+                    crate::telemetry::record(
+                        "patrol_ok",
+                        "patrol",
+                        Some(agent.subject()),
+                        None,
+                        None,
+                    );
+                    if published_now > 0 {
+                        crate::telemetry::record(
+                            "published",
+                            "patrol",
+                            Some(agent.other().subject()),
+                            None,
+                            None,
+                        );
+                    }
+                    if published_now > 0 {
                         rt.note_legal_reply(agent.subject());
                     }
                 }

@@ -311,6 +311,7 @@ pub struct TaskMetrics {
     pub dor_not_ready_tasks: i64,
     pub dor_unspecified_tasks: i64,
     pub updated_at: String,
+    pub completed_today_utc: i64,
 }
 
 fn valid_id(id: &str) -> bool {
@@ -857,6 +858,15 @@ impl Factory {
             .bind(project_id).bind(milestone_id).bind(milestone_id).fetch_one(&mut *tx).await.map_err(db_err)?;
         let dor_un:i64=sqlx::query_scalar("SELECT COUNT(*) FROM tasks t WHERE t.project_id=? AND t.status<>'Cancelled' AND (? IS NULL OR t.milestone_id=?) AND NOT EXISTS(SELECT 1 FROM task_checks c WHERE c.task_id=t.id AND c.kind='DoR')")
             .bind(project_id).bind(milestone_id).bind(milestone_id).fetch_one(&mut *tx).await.map_err(db_err)?;
+        let completed_today_utc: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM tasks WHERE project_id=? AND status='Completed' AND completed_at>=date('now') AND (? IS NULL OR milestone_id=?)",
+        )
+        .bind(project_id)
+        .bind(milestone_id)
+        .bind(milestone_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
         let updated_at = now_tx(&mut tx).await?;
         tx.commit().await.map_err(db_err)?;
         Ok(TaskMetrics {
@@ -874,6 +884,16 @@ impl Factory {
             dor_not_ready_tasks: dor_not,
             dor_unspecified_tasks: dor_un,
             updated_at,
+            completed_today_utc,
         })
+    }
+    pub async fn recommended_pending(
+        &self,
+        project_id: &str,
+    ) -> Result<Option<String>, FactoryError> {
+        let id: Option<String> = sqlx::query_scalar(
+            "SELECT t.id FROM tasks t WHERE t.project_id=? AND t.status='Pending' AND EXISTS (SELECT 1 FROM task_checks c WHERE c.task_id=t.id AND c.kind='DoR') AND NOT EXISTS (SELECT 1 FROM task_checks c WHERE c.task_id=t.id AND c.kind='DoR' AND c.result<>'Pass') ORDER BY t.priority DESC, t.created_at ASC, t.id ASC LIMIT 1")
+            .bind(project_id).fetch_optional(&self.pool).await.map_err(db_err)?;
+        Ok(id)
     }
 }

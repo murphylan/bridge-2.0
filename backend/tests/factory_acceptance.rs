@@ -24,7 +24,18 @@ async fn serve(factory: Option<Factory>, token: Option<String>) -> u16 {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
-        let _ = axum::serve(listener, router(ApiState { factory, token })).await;
+        let _ = axum::serve(
+            listener,
+            router(ApiState {
+                factory,
+                token,
+                telemetry: None,
+                heartbeat: None,
+                heartbeat_secs: 5,
+                system: None,
+            }),
+        )
+        .await;
     });
     port
 }

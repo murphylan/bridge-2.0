@@ -321,7 +321,7 @@ impl Runtime {
             } else {
                 m.send(&body, &before)
             };
-            if matches!(&outcome, SendOutcome::Failed(_)) {
+            if let SendOutcome::Failed(reason)=&outcome { if reason.contains("prewrite_code=34") { if let Some(t)=crate::telemetry::global() { t.record("draft_blocked", "runtime", Some(&target_owned), Some(&id_owned), Some("draft_blocked")); } }
                 if let Some(t) = crate::telemetry::global() {
                     let kind = if id_owned.starts_with("nudge:") { "nudge_failed" } else { "failed" };
                     t.record(kind, "runtime", Some(&target_owned), Some(&id_owned), Some("adapter_failed"));

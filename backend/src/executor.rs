@@ -2,18 +2,53 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
-fn resolve(prog: &str) -> Option<PathBuf> {
-    for d in [
-        "/opt/homebrew/bin",
-        "/usr/local/bin",
-        "/usr/bin",
-        "/bin",
-        "/usr/sbin",
-        "/Users/murphy/.cargo/bin",
-        "/Users/murphy/.nvm/versions/node/v24.18.0/bin",
-        "/Users/murphy/.nvm/versions/node/v24.18.0/bin",
+fn search_dirs() -> Vec<PathBuf> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let mut dirs: Vec<PathBuf> = std::env::var("PATH")
+        .unwrap_or_default()
+        .split(':')
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    for extra in [
+        format!("{home}/.cargo/bin"),
+        "/opt/homebrew/bin".into(),
+        "/usr/local/bin".into(),
+        "/usr/bin".into(),
+        "/bin".into(),
     ] {
-        let p = Path::new(d).join(prog);
+        let p = PathBuf::from(extra);
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+    dirs
+}
+fn search_dirs() -> Vec<PathBuf> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let mut dirs: Vec<PathBuf> = std::env::var("PATH")
+        .unwrap_or_default()
+        .split(':')
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    for extra in [
+        format!("{home}/.cargo/bin"),
+        "/opt/homebrew/bin".into(),
+        "/usr/local/bin".into(),
+        "/usr/bin".into(),
+        "/bin".into(),
+    ] {
+        let p = PathBuf::from(extra);
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+    dirs
+}
+fn resolve(prog: &str) -> Option<PathBuf> {
+    for d in search_dirs() {
+        let p = d.join(prog);
         if p.exists() {
             return Some(p);
         }
@@ -48,7 +83,14 @@ pub async fn run_in(argv: &[String], timeout_secs: u64, cwd: &Path) -> Result<Ex
     cmd.args(&argv[1..])
         .current_dir(&cwd)
         .env_clear()
-        .env("PATH", "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin")
+        .env(
+            "PATH",
+            search_dirs()
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(":"),
+        )
         .env("HOME", std::env::var("HOME").unwrap_or_default())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

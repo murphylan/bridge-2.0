@@ -3,7 +3,14 @@ use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
 fn resolve(prog: &str) -> Option<PathBuf> {
-    for d in ["/opt/homebrew/bin", "/usr/bin", "/bin", "/usr/sbin"] {
+    for d in [
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+        "/usr/sbin",
+        "/Users/murphy/.cargo/bin",
+    ] {
         let p = Path::new(d).join(prog);
         if p.exists() {
             return Some(p);

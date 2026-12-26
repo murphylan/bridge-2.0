@@ -263,3 +263,32 @@ pub fn record(
         t.record(kind, source, target, corr, reason);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_observation_does_not_replay_or_lose_counts() {
+        let t = Telemetry::new();
+        for i in 0..140 {
+            let id = format!("gpt:{i}");
+            t.record("published", "muse", Some("gpt"), Some(&id), None);
+            t.recent_upsert(&id, "gpt", "normal", "attempting", "body", None);
+        }
+        t.recent_state("gpt:139", "delivered", None);
+        t.channel("gpt", Some((3, 1)));
+        t.channel("gpt", None);
+        let (seq, gap, events, recent, counts, _, _, _) = t.snapshot(Some(0));
+        assert_eq!(seq, 140);
+        assert!(gap && events.is_empty());
+        assert_eq!(counts["gpt"].published, 140);
+        assert_eq!(counts["gpt"].pending, Some(3));
+        assert_eq!(counts["gpt"].channel_ok, Some(false));
+        assert_eq!(recent.len(), 10);
+        assert_eq!(recent[0].id, "gpt:139");
+        assert_eq!(recent[0].state, "delivered");
+        assert!(t.snapshot(None).2.is_empty());
+        assert_eq!(t.snapshot(Some(139)).2[0].seq, 140);
+    }
+}

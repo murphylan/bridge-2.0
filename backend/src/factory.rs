@@ -11,7 +11,6 @@ pub struct Project {
     pub id: String,
     pub name: String,
     pub root: String,
-    pub root: String,
 }
 #[derive(Debug, Clone)]
 pub struct Task {
@@ -61,9 +60,6 @@ impl Factory {
     pub fn project(&self, id: &str) -> Option<&Project> {
         self.projects.get(id)
     }
-    pub fn project(&self, id: &str) -> Option<&Project> {
-        self.projects.get(id)
-    }
     pub fn project_count(&self) -> usize {
         self.projects.len()
     }
@@ -77,7 +73,6 @@ mod tests {
         f.add_project(Project {
             id: "bridge-2.0".into(),
             name: "Bridge 2.0".into(),
-            root: "/tmp".into(),
             root: "/tmp".into(),
         })
         .unwrap();

@@ -56,8 +56,10 @@ pub async fn run_in(argv: &[String], timeout_secs: u64, cwd: &Path) -> Result<Ex
         }),
         Ok(Err(e)) => Err(e.to_string()),
         Err(_) => {
-            unsafe {
-                libc_kill(-pid);
+            if let Some(pid) = pid {
+                unsafe {
+                    libc_kill(-pid);
+                }
             }
             Err("timeout".into())
         }
@@ -70,11 +72,13 @@ unsafe fn libc_kill(pgid: i32) {
     kill(pgid, 9);
 }
 pub async fn agent_run(
-    project_root: &Path,
+    factory: &crate::factory::Factory,
+    project_id: &str,
     argv: &[String],
     timeout_secs: u64,
 ) -> Result<ExecResult, String> {
-    run_in(argv, timeout_secs, project_root).await
+    let p = factory.project(project_id).ok_or("unknown project")?;
+    run_in(argv, timeout_secs, Path::new(&p.root)).await
 }
 #[cfg(test)]
 mod tests {

@@ -142,6 +142,7 @@ impl Patrol {
                 self.advance(agent, &body);
                 published += 1;
             } else {
+                crate::telemetry::record("publish_fail", agent.subject(), Some(agent.other().subject()), None, Some("publish_failed"));
                 eprintln!("patrol publish failed source={}", agent.subject());
                 break;
             }

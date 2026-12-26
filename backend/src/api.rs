@@ -15,6 +15,10 @@ use utoipa::OpenApi;
 pub struct ApiState {
     pub factory: Option<Factory>,
     pub token: Option<String>,
+    pub telemetry: Option<std::sync::Arc<crate::telemetry::Telemetry>>,
+    pub heartbeat: Option<std::sync::Arc<crate::heartbeat::Heartbeat>>,
+    pub heartbeat_secs: u64,
+    pub system: Option<std::sync::Arc<crate::system::SystemSampler>>,
 }
 
 #[derive(OpenApi)]
@@ -27,7 +31,8 @@ pub struct ApiState {
         get_task,
         patch_task,
         patch_checks,
-        task_metrics
+        task_metrics,
+        factory_snapshot
     ),
     components(schemas(
         Problem,
@@ -363,6 +368,211 @@ async fn openapi() -> Response {
     Json(ApiDoc::openapi()).into_response()
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SnapshotQuery {
+    pub project_id: Option<String>,
+    pub task_id: Option<String>,
+    pub after_epoch: Option<String>,
+    pub after_seq: Option<u64>,
+    pub offset: Option<i64>,
+}
+fn sample(
+    state: &str,
+    at: Option<i64>,
+    source: &str,
+    value: serde_json::Value,
+) -> serde_json::Value {
+    serde_json::json!({"state":state,"sampledAtMs":at,"source":source,"value":value})
+}
+// Only the chosen project's own knowledge file may contribute metadata.
+fn knowledge_sample(project: Option<&Project>, now: i64) -> serde_json::Value {
+    let unavailable = || sample("unavailable", None, "knowledge", serde_json::Value::Null);
+    let Some(project) = project else { return unavailable(); };
+    let Ok(root) = std::fs::canonicalize(&project.root) else { return unavailable(); };
+    let knowledge = root.join("bridge").join("KNOWLEDGE.md");
+    let resolved = match std::fs::canonicalize(&knowledge) {
+        Ok(path) if path.starts_with(&root) => path,
+        Ok(_) => return unavailable(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return sample("fresh", Some(now), "knowledge", json!({"exists":false,"modifiedAtMs":null}));
+        }
+        Err(_) => return unavailable(),
+    };
+    let Ok(meta) = std::fs::metadata(resolved) else { return unavailable(); };
+    if !meta.is_file() { return unavailable(); }
+    let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64);
+    sample("fresh", Some(now), "knowledge", json!({"exists":true,"modifiedAtMs":modified}))
+}
+#[utoipa::path(get, path="/api/v1/factory/snapshot", params(("projectId"=Option<String>,Query),("taskId"=Option<String>,Query),("afterEpoch"=Option<String>,Query),("afterSeq"=Option<u64>,Query),("offset"=Option<i64>,Query)), responses((status=200, body=serde_json::Value),(status=400, body=Problem),(status=401, body=Problem),(status=404, body=Problem),(status=503, body=Problem)))]
+async fn factory_snapshot(
+    State(st): State<ApiState>,
+    ApiQuery(q): ApiQuery<SnapshotQuery>,
+) -> Response {
+    let f = match factory(&st) {
+        Ok(f) => f,
+        Err(r) => return r,
+    };
+    let now = crate::telemetry::now_ms();
+    let projects = match f.projects().await {
+        Ok(p) => p,
+        Err(e) => return map_err(e),
+    };
+    if q.task_id.is_some() && q.project_id.is_none() || q.offset.is_some_and(|n| n < 0) {
+        return problem(StatusCode::BAD_REQUEST, "invalid", "taskId requires projectId; offset must be nonnegative".into(), None);
+    }
+    let selected = q.project_id.clone();
+    let mut tasks = serde_json::Value::Null;
+    let mut metrics = serde_json::Value::Null;
+    let mut recommended = serde_json::Value::Null;
+    let mut current = serde_json::Value::Null;
+    if let Some(pid) = &selected {
+        if !projects.iter().any(|p| &p.id == pid) {
+            return problem(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("project {pid}"),
+                None,
+            );
+        }
+        match f
+            .list(crate::factory::TaskQuery {
+                project_id: pid.clone(),
+                status: None,
+                milestone_id: None,
+                limit: Some(200),
+                offset: q.offset,
+            })
+            .await
+        {
+            Ok(p) => tasks = serde_json::to_value(p).unwrap_or_default(),
+            Err(e) => return map_err(e),
+        }
+        match f.metrics(pid, None).await {
+            Ok(m) => metrics = serde_json::to_value(m).unwrap_or_default(),
+            Err(e) => return map_err(e),
+        }
+        recommended = match f.recommended_pending(pid).await {
+            Ok(id) => serde_json::json!(id),
+            Err(e) => return map_err(e),
+        };
+        let tid = match &q.task_id {
+            Some(id) => Some(id.clone()),
+            None => match f
+                .list(crate::factory::TaskQuery {
+                    project_id: pid.clone(),
+                    status: Some(crate::factory::TaskStatus::InProgress),
+                    milestone_id: None,
+                    limit: Some(1),
+                    offset: Some(0),
+                })
+                .await
+            {
+                Ok(p) => p.items.first().map(|t| t.id.clone()),
+                Err(e) => return map_err(e),
+            },
+        };
+        if let Some(id) = tid {
+            match f.get(&id).await {
+                Ok(d) => {
+                    if &d.task.project_id != pid {
+                        return problem(
+                            StatusCode::NOT_FOUND,
+                            "not_found",
+                            format!("task {id}"),
+                            None,
+                        );
+                    }
+                    current = serde_json::to_value(d).unwrap_or_default();
+                }
+                Err(e) => return map_err(e),
+            }
+        }
+    }
+    let (epoch, started, cursor, gap, events, recent, counts, na, nd, alerts) = match &st.telemetry
+    {
+        Some(t) => {
+            let after = if q.after_epoch.as_deref() == Some(t.epoch.as_str()) {
+                q.after_seq
+            } else {
+                None
+            };
+            let (c, g, e, r, ct, na, nd, al) = t.snapshot(after);
+            (t.epoch.clone(), t.started_at_ms, c, g, e, r, ct, na, nd, al)
+        }
+        None => (
+            "none".into(),
+            now,
+            0,
+            false,
+            vec![],
+            vec![],
+            std::collections::HashMap::new(),
+            0,
+            0,
+            vec![],
+        ),
+    };
+    let hb = match &st.heartbeat {
+        Some(h) => {
+            let s = h.status();
+            sample(
+                if s.running { "fresh" } else { "stale" },
+                Some(now),
+                "heartbeat",
+                serde_json::json!({"running":s.running,"sequence":s.sequence,"periodSecs":st.heartbeat_secs,"lastTickAgoMs":s.last_tick_at.map(|i|i.elapsed().as_millis() as i64)}),
+            )
+        }
+        None => sample("unavailable", None, "heartbeat", serde_json::Value::Null),
+    };
+    let sys = match &st.system {
+        Some(s) => {
+            let v = s.sample();
+            sample(
+                "fresh",
+                Some(v.sampled_at_ms),
+                "system",
+                serde_json::to_value(v).unwrap_or_default(),
+            )
+        }
+        None => sample("unavailable", None, "system", serde_json::Value::Null),
+    };
+    let counts_json = serde_json::to_value(&counts).unwrap_or_default();
+    let knowledge = knowledge_sample(projects.iter().find(|p| selected.as_ref() == Some(&p.id)), now);
+    let active = std::env::var("BRIDGE_RUNTIME").as_deref() == Ok("1");
+    let max_age_ms = (st.heartbeat_secs.saturating_mul(3).saturating_mul(1000)).min(i64::MAX as u64) as i64;
+    let poll_sample = |channel: bool| {
+        let last = counts.values().filter_map(|c| if channel { c.channel_at_ms } else { c.last_observed_ms }).max();
+        let complete = ["gpt", "muse"].iter().all(|id| counts.get(*id).is_some_and(|c| {
+            let valid = if channel { c.channel_ok } else { c.agent_valid };
+            let observed = if channel { c.channel_at_ms } else { c.last_observed_ms };
+            valid == Some(true) && observed.is_some_and(|at| now.saturating_sub(at) <= max_age_ms)
+        }));
+        let state = if !active { "off" } else if complete { "fresh" } else if last.is_some() { "stale" } else { "unavailable" };
+        sample(state, last, "telemetry", if last.is_some() { counts_json.clone() } else { serde_json::Value::Null })
+    };
+    let agents = poll_sample(false);
+    let channel = poll_sample(true);
+    let observed = active && !counts.is_empty();
+    let comm = sample(if !active { "off" } else if observed { "fresh" } else { "unavailable" },
+        if observed { Some(now) } else { None }, "telemetry",
+        if observed { json!({"counts":counts_json,"nudgeAttempts":na,"nudgeDelivered":nd,"sinceStartedAtMs":started}) } else { serde_json::Value::Null });
+    Json(serde_json::json!({
+  "generatedAtMs":now,"epoch":epoch,"startedAtMs":started,"eventCursor":cursor,"cursorGap":gap,
+  "projects":projects,"selectedProjectId":selected,"tasks":tasks,"taskMetrics":metrics,
+  "recommendedTaskId":recommended,"currentTask":current,"heartbeat":hb,
+  "agents":agents,
+  "patrol":agents,
+  "channel":channel,
+  "communication":comm,
+  "shell":sample("unavailable",None,"executor",serde_json::Value::Null),
+  "skill":sample("unavailable",None,"skill",serde_json::Value::Null),
+  "knowledge":knowledge,
+  "system":sys,"alerts":alerts,"events":events,"recentCommunications":recent,
+  "version":env!("CARGO_PKG_VERSION"),"pid":std::process::id(),"uptimeMs":now-started
+ })).into_response()
+}
+
 pub fn router(state: ApiState) -> Router {
     Router::new()
         .route("/api/v1/projects", post(create_project).get(list_projects))
@@ -370,6 +580,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/tasks/{id}", get(get_task).patch(patch_task))
         .route("/api/v1/tasks/{id}/checks", patch(patch_checks))
         .route("/api/v1/projects/{id}/task-metrics", get(task_metrics))
+        .route("/api/v1/factory/snapshot", get(factory_snapshot))
         .route("/api/v1/openapi.json", get(openapi))
         .layer(DefaultBodyLimit::max(256 * 1024))
         .layer(middleware::from_fn_with_state(state.clone(), auth))

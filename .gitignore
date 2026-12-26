@@ -1,3 +1,6 @@
 target/
 .local/
 projects/
+node_modules
+.next
+*.tsbuildinfo

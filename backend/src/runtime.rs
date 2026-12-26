@@ -15,7 +15,6 @@ pub struct Runtime {
     states: HashMap<String, State>,
     state_file: PathBuf,
     load_failed: bool,
-    load_failed: bool,
 }
 impl Runtime {
     pub fn new() -> Self {
@@ -66,7 +65,6 @@ impl Runtime {
             states,
             state_file,
             load_failed,
-            load_failed,
         }
     }
     fn persist(&self) -> bool {
@@ -104,6 +102,9 @@ impl Runtime {
         gpt: &GptAdapter,
         muse: &MuseAdapter,
     ) -> bool {
+        if self.load_failed {
+            return false;
+        }
         let Ok(consumer) = ch.consumer(target).await else {
             return false;
         };

@@ -4,6 +4,7 @@ fn project(id: &str) -> Project {
     Project {
         id: id.into(),
         name: id.into(),
+        root: "/tmp".into(),
     }
 }
 fn task(id: &str, project: &str) -> Task {

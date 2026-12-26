@@ -1,5 +1,6 @@
 pub mod channel;
 pub mod config;
+pub mod executor;
 pub mod factory;
 pub mod gpt_adapter;
 pub mod heartbeat;

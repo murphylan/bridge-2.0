@@ -105,11 +105,6 @@ pub fn classify(echo: bool, strong: bool, reread: bool, proof: String) -> SendOu
     else if echo { SendOutcome::Unknown(proof) }
     else { SendOutcome::Unknown("no_echo".into()) }
 }
-pub fn classify(echo: bool, strong: bool, reread: bool, proof: String) -> SendOutcome {
-    if echo && (strong || reread) { SendOutcome::Delivered(proof) }
-    else if echo { SendOutcome::Unknown(proof) }
-    else { SendOutcome::Unknown("no_echo".into()) }
-}
 impl GptAdapter {
     pub fn from_env() -> Self {
         let dir = std::env::var("BRIDGE_AX_BIN_DIR").unwrap_or_default();

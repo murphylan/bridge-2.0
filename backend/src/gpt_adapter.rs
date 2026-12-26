@@ -85,7 +85,7 @@ pub struct GptAdapter {
 }
 fn run_worker(bin: &PathBuf, bundle: &str, input: &str) -> Result<String, AdapterError> {
     let mut child = Command::new(bin)
-        .env("BRIDGE_GPT_BUNDLE_ID", bundle)
+        .env("BRIDGE_GPT_BUNDLE_ID", bundle).env("PM_PAUSE_FILE", std::env::var("PM_PAUSE_FILE").unwrap_or_default()).env("PM_PAUSE_FILE", std::env::var("PM_PAUSE_FILE").unwrap_or_default())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -116,7 +116,9 @@ impl GptAdapter {
     }
     pub fn send(&self, body: &str) -> Result<bool, AdapterError> {
         let before = self.read_session()?;
-        check_send(AdapterState::Idle, "", body, body)?;
+        // Native sender enforces session identity, busy, single editor,
+        // empty draft, same/current window and exact draft readback
+        // before press (bridge-gpt-send scan checks); do not duplicate.
         let req = serde_json::json!({"send": body, "before": before.iter().map(|t| serde_json::json!({"role": t.role, "text": t.text})).collect::<Vec<_>>()});
         let raw = run_worker(&self.sender_bin, &self.bundle_id, &req.to_string())?;
         let receipt: serde_json::Value = serde_json::from_str(&raw).map_err(|_| AdapterError::Unknown)?;

@@ -10,5 +10,7 @@ thiserror="2"
 tokio={version="1",features=["macros","rt-multi-thread","sync","time","signal"]}
 tokio-util={version="0.7",features=["rt"]}
 
+async-nats = "0.46"
+futures = "0.3"
 [dev-dependencies]
 tokio={version="1",features=["test-util"]}

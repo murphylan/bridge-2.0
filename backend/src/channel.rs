@@ -37,19 +37,12 @@ impl Channel {
         body: &str,
     ) -> Result<(), Box<dyn std::error::Error>> {
         tokio::time::timeout(NET_LIMIT, async {
-            let ack = self
-                .js
+            let ack = self.js
                 .publish(format!("agent.{target}"), body.to_string().into())
                 .await?
                 .await?;
             let id = format!("{target}:{}", ack.sequence);
-            crate::telemetry::record(
-                "published",
-                if target == "gpt" { "muse" } else { "gpt" },
-                Some(target),
-                Some(&id),
-                None,
-            );
+            crate::telemetry::record("published", if target == "gpt" { "muse" } else { "gpt" }, Some(target), Some(&id), None);
             Ok::<_, Box<dyn std::error::Error>>(())
         })
         .await

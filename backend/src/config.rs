@@ -54,7 +54,7 @@ impl Config {
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let overrides = match std::fs::read_to_string(path) {
             Ok(c) => toml::from_str(&c)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => ConfigOverrides::default(),
+            Err(e) => return Err(e.into()),
             Err(e) => return Err(e.into()),
         };
         Self::resolve(overrides, std::env::var_os("HOME").map(PathBuf::from))

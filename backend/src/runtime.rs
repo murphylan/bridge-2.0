@@ -174,18 +174,10 @@ fn observation_state(state: &State) -> &'static str {
 }
 fn observe_delivery(id: &str, state: &str, reason: Option<&str>) {
     let nudge = id.starts_with("nudge:");
-    let target = if nudge {
-        id.split(':').nth(1)
-    } else {
-        id.split(':').next()
-    };
+    let target = if nudge { id.split(':').nth(1) } else { id.split(':').next() };
     if let Some(target) = target {
         if let Some(t) = crate::telemetry::global() {
-            let kind = if nudge {
-                format!("nudge_{state}")
-            } else {
-                state.to_string()
-            };
+            let kind = if nudge { format!("nudge_{state}") } else { state.to_string() };
             t.record(&kind, "runtime", Some(target), Some(id), reason);
             t.recent_state(id, state, reason);
         }
@@ -274,9 +266,7 @@ impl Runtime {
         let next = state.as_ref().map(observation_state);
         let reason = match state.as_ref() {
             Some(State::Unknown { .. }) => Some("delivery_unconfirmed"),
-            Some(State::Parked { reason, .. }) if reason.starts_with("failed_exhausted:") => {
-                Some("failed_exhausted")
-            }
+            Some(State::Parked { reason, .. }) if reason.starts_with("failed_exhausted:") => Some("failed_exhausted"),
             Some(State::Parked { .. }) => Some("unknown_isolated"),
             _ => None,
         };
@@ -323,21 +313,8 @@ impl Runtime {
         let mut handle = tokio::task::spawn_blocking(move || {
             if let Some(t) = crate::telemetry::global() {
                 let nudge = id_owned.starts_with("nudge:");
-                t.record(
-                    if nudge { "nudge_attempt" } else { "attempt" },
-                    "runtime",
-                    Some(&target_owned),
-                    Some(&id_owned),
-                    None,
-                );
-                t.recent_upsert(
-                    &id_owned,
-                    &target_owned,
-                    if nudge { "nudge" } else { "normal" },
-                    "attempting",
-                    &body,
-                    None,
-                );
+                t.record(if nudge { "nudge_attempt" } else { "attempt" }, "runtime", Some(&target_owned), Some(&id_owned), None);
+                t.recent_upsert(&id_owned, &target_owned, if nudge { "nudge" } else { "normal" }, "attempting", &body, None);
             }
             let outcome = if is_gpt {
                 g.send(&body, &before)
@@ -346,18 +323,8 @@ impl Runtime {
             };
             if matches!(&outcome, SendOutcome::Failed(_)) {
                 if let Some(t) = crate::telemetry::global() {
-                    let kind = if id_owned.starts_with("nudge:") {
-                        "nudge_failed"
-                    } else {
-                        "failed"
-                    };
-                    t.record(
-                        kind,
-                        "runtime",
-                        Some(&target_owned),
-                        Some(&id_owned),
-                        Some("adapter_failed"),
-                    );
+                    let kind = if id_owned.starts_with("nudge:") { "nudge_failed" } else { "failed" };
+                    t.record(kind, "runtime", Some(&target_owned), Some(&id_owned), Some("adapter_failed"));
                     t.recent_state(&id_owned, "failed", Some("adapter_failed"));
                 }
             }
@@ -497,13 +464,7 @@ impl Runtime {
                             let s = snap.lock().unwrap();
                             (s.valid, s.observed_at_ms, s.last_changed_at_ms)
                         };
-                        t.record(
-                            if read_ok { "patrol_ok" } else { "patrol_fail" },
-                            "patrol",
-                            Some(agent.subject()),
-                            None,
-                            if read_ok { None } else { Some("read_failed") },
-                        );
+                        t.record(if read_ok { "patrol_ok" } else { "patrol_fail" }, "patrol", Some(agent.subject()), None, if read_ok { None } else { Some("read_failed") });
                         t.agent_snapshot(agent.subject(), valid, observed, changed);
                     }
                     if published_now > 0 {
@@ -696,10 +657,7 @@ impl Runtime {
             .lock()
             .expect("nudge lock")
             .insert(target.to_string(), now);
-        let Some(outcome) = self
-            .send_bounded(&id, target, "继续", &before, gpt, muse)
-            .await
-        else {
+        let Some(outcome) = self.send_bounded(&id, target, "继续", &before, gpt, muse).await else {
             return;
         };
         eprintln!("nudge {target} outcome={outcome:?}");
@@ -903,9 +861,7 @@ impl Runtime {
                     // Intent not persisted: zero send.
                     return DeliverResult::Error("persist_attempting".into());
                 }
-                let Some(outcome) = self
-                    .send_bounded(&id, target, &body, &before, gpt, muse)
-                    .await
+                let Some(outcome) = self.send_bounded(&id, target, &body, &before, gpt, muse).await
                 else {
                     return DeliverResult::Waiting;
                 };

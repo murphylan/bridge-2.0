@@ -65,8 +65,8 @@ fn state(c: &Config, s: &Svc) -> St {
             let v: Result<serde_json::Value, _> = serde_json::from_str(&t);
             match v {
                 Ok(v) => {
-                    let pid = v["pid"].as_u64().unwrap_or(0) as u32;
-                    if pid > 0 && alive(pid) {
+                    let pid = v["pid"].as_u64().unwrap_or(0) as u32; let exe_ok=v["exe"].as_str().map(|e|!e.is_empty()&&Command::new("ps").args(["-p",&pid.to_string(),"-o","command="]).output().map(|o|String::from_utf8_lossy(&o.stdout).contains(e)).unwrap_or(false)).unwrap_or(false); let id_ok=exe_ok&&v["role"].as_str()==Some(s.name)&&v["port"].as_u64()==Some(s.port as u64);
+                    if pid > 0 && alive(pid) && id_ok && listening(s.port) {
                         St::Running(pid)
                     } else if listening(s.port) {
                         St::Unmanaged

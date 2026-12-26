@@ -125,31 +125,11 @@ impl Telemetry {
             if kind == "nudge_delivered" {
                 g.nudge_delivered += 1;
             }
-            if kind == "patrol_ok" {
-                g.alerts
-                    .remove(&format!("patrol_fail:{}", target.unwrap_or("")));
-            }
-            if kind == "delivered" || kind == "parked" {
-                g.alerts
-                    .remove(&format!("unknown:{}", target.unwrap_or("")));
-            }
-            if kind == "nudge_delivered" || kind == "nudge_parked" {
-                g.alerts
-                    .remove(&format!("nudge_unknown:{}", target.unwrap_or("")));
-            }
-            if kind == "published" {
-                g.alerts
-                    .remove(&format!("publish_fail:{}", target.unwrap_or("")));
-            }
-            if matches!(
-                kind,
-                "unknown"
-                    | "parked"
-                    | "nudge_unknown"
-                    | "nudge_parked"
-                    | "patrol_fail"
-                    | "publish_fail"
-            ) {
+            if kind == "patrol_ok" { g.alerts.remove(&format!("patrol_fail:{}", target.unwrap_or(""))); }
+            if kind == "delivered" || kind == "parked" { g.alerts.remove(&format!("unknown:{}", target.unwrap_or(""))); }
+            if kind == "nudge_delivered" || kind == "nudge_parked" { g.alerts.remove(&format!("nudge_unknown:{}", target.unwrap_or(""))); }
+            if kind == "published" { g.alerts.remove(&format!("publish_fail:{}", target.unwrap_or(""))); }
+            if matches!(kind, "unknown" | "parked" | "nudge_unknown" | "nudge_parked" | "patrol_fail" | "publish_fail") {
                 g.alerts.insert(
                     format!("{}:{}", kind, target.unwrap_or("")),
                     reason.unwrap_or(kind).to_string(),
@@ -182,11 +162,8 @@ impl Telemetry {
                 None => {}
             }
             let key = format!("channel:{}", target);
-            if info.is_some() {
-                g.alerts.remove(&key);
-            } else {
-                g.alerts.insert(key, "consumer_info_unavailable".into());
-            }
+            if info.is_some() { g.alerts.remove(&key); }
+            else { g.alerts.insert(key, "consumer_info_unavailable".into()); }
         }
     }
     pub fn agent_snapshot(&self, target: &str, valid: bool, observed: u64, changed: u64) {
@@ -249,23 +226,13 @@ impl Telemetry {
     ) {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let gap = match after {
-            Some(a) => {
-                a > g.seq
-                    || g.events
-                        .front()
-                        .map(|e| a.saturating_add(1) < e.seq)
-                        .unwrap_or(false)
-            }
+            Some(a) => a > g.seq || g.events.front().map(|e| a.saturating_add(1) < e.seq).unwrap_or(false),
             None => false,
         };
-        let events = if gap {
-            Vec::new()
-        } else {
-            match after {
-                Some(a) => g.events.iter().filter(|e| e.seq > a).cloned().collect(),
-                None => Vec::new(),
-            }
-        };
+        let events = if gap { Vec::new() } else { match after {
+            Some(a) => g.events.iter().filter(|e| e.seq > a).cloned().collect(),
+            None => Vec::new(),
+        }};
         (
             g.seq,
             gap,

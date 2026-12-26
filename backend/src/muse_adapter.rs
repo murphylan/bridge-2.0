@@ -37,14 +37,25 @@ impl MuseAdapter {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
     pub fn status_ok(&self) -> bool {
-        !self.cli.is_empty()
-            && !self.session_id.trim().is_empty()
-            && Command::new(&self.cli[0])
-                .args(&self.cli[1..])
-                .arg("status")
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false)
+        // Real status returns JSON {vm_id,sessions,identity,...} with no
+        // --thread arg; target-session identity is proven by history.
+        if self.cli.is_empty() || self.session_id.trim().is_empty() {
+            return false;
+        }
+        let Ok(out) = Command::new(&self.cli[0])
+            .args(&self.cli[1..])
+            .arg("status")
+            .output()
+        else {
+            return false;
+        };
+        if !out.status.success() {
+            return false;
+        }
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+            return false;
+        };
+        v["sessions"].as_u64().unwrap_or(0) >= 1 && v["identity"]["name"].is_string()
     }
     pub fn history(&self) -> Result<Vec<Turn>, String> {
         let raw = self.run("history", &["--limit", "50"])?;

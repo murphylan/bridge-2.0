@@ -37,9 +37,14 @@ impl MuseAdapter {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
     pub fn status_ok(&self) -> bool {
-        self.run("status", &[])
-            .map(|s| s.contains(&self.session_id))
-            .unwrap_or(false)
+        !self.cli.is_empty()
+            && !self.session_id.trim().is_empty()
+            && Command::new(&self.cli[0])
+                .args(&self.cli[1..])
+                .arg("status")
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
     }
     pub fn history(&self) -> Result<Vec<Turn>, String> {
         let raw = self.run("history", &["--limit", "50"])?;

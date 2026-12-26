@@ -171,3 +171,53 @@ Agent → PM Patrol 读取、识别、去重 → Message Channel → 安全发�
 - Channel::next_body：整个消费等待有界；Channel 保持目标独立 consumer 与原生 ACK。Runtime::run_ticks/现有运行入口：巡检与两目标消费独立推进，不让同步 Worker 或单向等待占住统一循环；不新增平行巡检服务。
 - Runtime::deliver_one/现有状态持久化：按目标及 stream sequence 区分新发送、对账、终态补 ACK。Unknown 首次时间、reason 与隔离处置持久化，先持久化后释放。复用 Adapter 现有 send/confirm_delivery；明确写入前拒绝与送达不明不得混淆。现有 Runtime 的状态文件仍为本阶段权威来源，后续存储迁移按冻结设计，不并行建设。
 - 验收：在一侧空队列、等待或 Worker 调用受阻时另一侧仍推进且 Heartbeat 正常；Unknown 30 秒界限、无重复实际发送、足够证据正常 ACK、无证据隔离后续消息继续；持久化失败禁止释放、重启或 ACK 失败只补 ACK；NATS 断连可见及恢复；双向唯一正文真实送达与 ACK。测试优先覆盖这些行为，沿用测试数量与时间控制原则。
+
+### D01–D05 方法级实现规格（冻结设计的展开，2026-12-26）
+
+代码核查基线为 61d252f（PR13/14 已合入）。当前 main 将 run_ticks、deliver_one(gpt)、deliver_one(muse) 串行 await；Patrol::tick 的两次读取也是同步串行，初次基线依赖两端同时成功；Runtime::State 只有 Unknown(Vec<Turn>)/Delivered，Failed 分支删除状态；GptAdapter::run_worker 和 MuseAdapter::run 依赖阻塞进程等待；Channel::next_body 只限制 batch.next，未覆盖此前的完整网络调用。以下是本次现有方法的替换契约，不增加进程、运行时服务、第二队列或通用事件总线。
+
+#### 1. 参数、并发与所有权
+
+- 复用唯一 Heartbeat（Config.heartbeat_secs，默认 5 秒）；取消 main 内第二个固定 5 秒 Heartbeat。正常订阅每个方向最多一个长期消费执行单元和一个长期只读采集执行单元；它们是同一 Runtime/Patrol 内部的任务，不是新模块或新服务。不按 tick 无限 spawn，不补跑过期 tick；一个方向读、发慢时不等待它才能执行另一方向。取消、停止及重连均不得重复创建发送执行单元。
+- 默认界限（实现参数，不新增设置页）：NATS 单次 consumer/发布/ACK/连接等完整操作分别最多 5 秒；next_body 完整取消息最多 2 秒（服务端 fetch expires=1 秒）；Agent 单次只读最多 5 秒；一次实际发送的整个调用最多 30 秒，内置 CLI/Worker 发送子调用上限 22 秒并受剩余总预算限制；Unknown 首次发生后 30 秒。所有超时以实际经过时间判断，不以连续 tick 数代替。超时或取消外部进程时必须终止并回收该进程，不能只取消 Future；写入后/无法证明未写入超时归 Unknown。若不能确认该方向旧发送操作已结束，暂停该方向并告警，绝不并发启动新写入。
+- Runtime 持有一个共享的权威状态表和状态文件；每个目标发送任务串行访问本目标记录。状态文件写入由短临界区串行化（同一锁完成读取旧值、构造候选、写临时文件、原子替换及内存提交），不持有锁等待 NATS 或 Agent，不允许两个任务以旧全表覆盖另一任务的新记录；共享存储损坏时通信显式降级，其他模块仍运行。只读会话快照按目标独立共享，包含 turns、observed_at、last_changed_at、读取有效标志；读取失败立即标记无效（不把空快照作为新基线）。新发送仅使用目标有效且最近一个配置心跳周期内的快照，并通过 Adapter 原有原生安全检查；已过期/读取失败等下一次有效读取。
+- 单实例保护覆盖 Runtime 生命周期；1.0 和 2.0 不得同时发送。PM_PAUSE_FILE 复用现有 Worker 合法绝对文件路径校验（is_file，不仅 exists）。不为本轮绕过草稿、会话、busy、回读等门禁。
+
+#### 2. 方法契约与调用顺序
+
+| 文件及既有方法 | 输入/输出及实施要求 | 失败、超时与恢复 |
+|---|---|---|
+| main.rs main / Runtime::run_ticks | main 建立唯一 Heartbeat、单实例锁与取消令牌；将已有 run_ticks 改为长期调度入口（生产无限、测试可有限 ticks），启动两个 source Patrol 任务、两个 target deliver 任务，全部独立订阅同一 Heartbeat。Runtime 共享状态，Patrol 的基线归源方向所有。连接可用才发，不再在单循环串行 await 两个 deliver_one。 | NATS 初始连接失败明确 degraded、每次后续心跳有界尝试重新连接，复用原生重连且不重复创建执行单元；巡检/消费错误不静默终止整个 Runtime。关闭先取消新工作、等有界在途操作并确认进程结束、保留未确认意图后退出。 |
+| Patrol::run / tick / init_baseline / new_frames / advance | run/tick 按 source Agent 处理，原 initialized、seen 改为该 source 独立；一次真实读取更新其共享快照。首次成功读取只建该源基线；后续调用现有 new_frames，发布成功才 advance。失败的另一源不影响本源初始化。复用原窗口识别算法，不重放历史。 | 无效/超时读取不建/推进基线，不输出假空闲；发布失败不推进，当前未发布帧下轮可核查；窗口丢失能力边界照旧，不伪造补采。健康查询有界且不参与另一目标发送门禁。 |
+| Channel::connect / consumer / consumer_info / publish / next_body | 保留现有 AGENT、agent.gpt/muse、独立 durable、max_ack_pending=1。consumer_info 返回 Option<(num_pending,num_ack_pending)> 或实际 Info；Patrol::channel_ok 只判查询成功，发送/催办判断使用实际计数。next_body 返回 Result<Option<(body,msg)>, 可诊断错误>，None 专指无消息/正常 fetch 到期；整个 fetch.messages 与 batch.next 限时。 | 网络错误与空队列分开，记录 target/reason，后续 tick 原生恢复；publish 成功指服务端确认，失败或未知不推进源基线。ACK 使用 async-nats 0.46 的 double_ack() 等待服务端确认（同样有界），仅意味着 broker 消费已处置；文档 https://docs.rs/async-nats/0.46.0/async_nats/jetstream/message/struct.Message.html 。 |
+| GptAdapter::read_session / run_worker；MuseAdapter::history / run / status_ok | 保留方法和 Worker/CLI 协议，改用有界 subprocess 调用，复用现有进程组终止/回收办法；所有调用检查退出码、reason，读写分别有界。输出返回 Result，不吞错误、不把错误解释为空消息。 | 进程失败/超时明确区分读与发送；读失败使当前快照无效；不确定发生写入的发送 timeout 归 Unknown。stdin/stdout 等待与子进程回收都在预算内，防止管道阻塞。 |
+| GptAdapter::send / MuseAdapter::send / confirm_delivery | send 接收 body 与本次持久化前置 before 快照（沿用原方法，更新调用方及示例，不新增 parallel send）；Worker 内仍复核实时窗口、草稿、busy、回读。保留三态 SendOutcome 及强确认，不用历史同文存在来证明新送达；Runtime 先查本消息 ID 的在途记录，新的合法同文消息才允许用新 before。现有 already_in_recent 的无条件拒绝应改为服从已验证的本次发送意图与新基线，不解除真实 Unknown 防重发。 | 12/34（忙碌/草稿占用）及32（上下文变化）是可安全等待的写入前拒绝，不算业务重试；17/30/33 等环境或目标配置异常标记目标不可用并告警；31 等明确本消息输入错误按既定最多3次明确失败策略隔离。其他不确定发送错误、子进程退出/超时且不能证明未写入为 Unknown，绝不再次调用 send 进行确认。确认使用本次 before 与该目标新且有效的快照/原生强 proof；旧同文、过期/失效快照不构成证明。 |
+| Runtime::new / persist / deliver_one | 按下节状态契约修改现有枚举和序列化，保持 target:stream_sequence 唯一键与一个权威状态表。deliver_one 改为可被两个目标独立调用（&self+共享短临界区；每目标只有一个执行单元），接收实际 target、Channel、Adapter 及目标快照，返回空闲/等待/已处置/异常等可区分的结果，而非笼统 false。先查既有状态，再决定是否允许实际 send。 | 发送意图未持久化成功不调用 Adapter；Unknown 只对账；终态只补 ACK；ACK 失败保留已持久化记录。加载损坏状态显式降级，不自动覆盖；DEV 重置必须同时隔离相应 NATS 与状态文件，不在正式流程自动清空。 |
+
+#### 3. 投递状态与时间、事务边界
+
+复用当前 State 枚举，不新增独立状态机模块。新增 Attempting、Parked 概念仅用于现有状态文件。记录值使用版本化 JSON（兼容读现有 delivered/unknown: 格式）；最少字段：target、stream_sequence（键）、状态、reason、first_unknown_at_ms、attempt_started_at_ms、before（仅必要确认依据）、明确失败次数、ack_confirmed。正文优先引用 NATS 原记录，不复制完整队列；隔离需展示的必要详情沿用现有告警记录。时间戳用 UTC 毫秒，重启后恢复截止时间；同进程经过时间用单调时钟，失败对账不得刷新 first_unknown_at_ms。旧 Unknown 无时间戳时保守按迁移时刻起算一次有界对账，不重新发送。
+
+| 现有记录/本次结果 | 持久化动作（必须成功） | 下一步 |
+|---|---|---|
+| 无记录，目标有效可发送 | 以本次 before 写 Attempting、attempt_started_at_ms | 仅一次 Adapter::send |
+| 明确未写入且等待目标恢复 | 保存必要 reason，撤销该次 Attempting（明确未写入才允许）；业务失败次数不因忙碌、草稿、目标关闭等增加 | 不 ACK；下次目标恢复后新安全尝试。明确的消息级失败计数递增，最多3次后持久化 Failed/Parked 隔离并 ACK |
+| 实际强送达 | Delivered | double_ack；失败保留 Delivered，下次仅补 ACK，成功后可回收该已闭环正常状态 |
+| 发送不明 | Unknown，保留原 before、首次未知时间、reason | 不 ACK、不重发，后续 Heartbeat 只读取/对账 |
+| 重启读到 Attempting | 转 Unknown，沿用 attempt_started_at 作为首次不确定时间 | 只读对账，不发送，即便没有任何回执 |
+| Unknown，验证成功 | Delivered | 只补 ACK |
+| Unknown，30秒期限内仍无强证据 | 保持 Unknown 和初始时间（reason 可更新） | 等下一轮有效对账 |
+| Unknown，达到30秒且仍无强证据，原物理发送已停止/结束 | Parked（交付含义仍为 Unknown），保留 reason、基线及待裁决记录 | double_ack；成功释放队头，保留隔离记录供告警展示 |
+| 重投时已 Delivered/Parked（或明确失败隔离终态） | 不改变送达含义；仅在 ACK 成功后记录 ack_confirmed 或回收正常闭环记录 | 只补 ACK，绝不再次 send |
+
+persist 实施约束：锁内从当前权威状态构造候选，更改后写临时文件、flush/sync、同目录原子替换并按平台能力确认目录持久化，再更新内存。失败保持旧状态并阻断此次状态推进/ACK，报告 reason；持久化终态后才能 double_ack。ACK 已被服务端确认而后续本地清理失败，旧终态仍安全，不回退为新消息。写入成功但未返回确认的危险窗口以持久化 Attempting/Unknown 保守恢复，不声称 exactly-once。重建 NATS stream 只能配合明确 DEV/reset 授权和独立状态初始化，不允许同一 target:seq 从新 stream 误借历史状态。
+
+#### 4. 验收用例（合并为至多5组新增自动化测试；实机证据另计）
+
+1. **独立推进**：一个源未初始化或读取超时、一目标空队列或 Worker 阻塞，另一源仍可发布、另一目标可送达，Heartbeat 序号推进；同目标最多一个在途发送。NATS 故障时其他模块可见降级，恢复后不重复启动执行单元。
+2. **Unknown 隔离**：before/after 无新增证据时只读对账且启动时间不刷新；未到30秒不释放，到期成功持久化 Parked/Unknown 后才 ACK；同目标下一条及另一目标正常推进，原消息零重发；若30秒前证据充分则 Delivered，不隔离。
+3. **持久化和 ACK 故障**：意图写失败零发送，终态写失败零 ACK；两目标并发提交互不覆盖；实际发送一次后模拟 ACK 失败与进程重启，重新消费仅补 ACK，Parked 告警保留。
+4. **边界分类**：忙碌/草稿/目标不可用不误记失败或送达；明确业务失败有限重试并隔离；未知超时先确保子进程停止，不重发；区分正常空队列和真实连接错误。
+5. **回退保护**：历史相同正文不构成送达，新合法同文可在新的 before 和没有同一在途意图时安全尝试；隔离记录不阻止新合法消息；源发布失败不推进基线，启动不重放历史。
+
+独占 2.0 实机：单实例、隔离 NATS，双向唯一合法帧的 seq/强确认/服务端 ACK 对账；制造隔离测试环境的 Unknown 队头，验证该目标下一条及另一目标正常推进，保持 Heartbeat；验证 NATS 断连降级与恢复。测试不得伪造送达、不得扰动 1.0 或清空正式数据。仅当全量编译、回归及实际链路证据通过时合并 bridge2.0。

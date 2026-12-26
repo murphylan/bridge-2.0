@@ -539,14 +539,32 @@ async fn factory_snapshot(
     };
     let counts_json = serde_json::to_value(&counts).unwrap_or_default();
     let knowledge = knowledge_sample(projects.iter().find(|p| selected.as_ref() == Some(&p.id)), now);
+    let active = std::env::var("BRIDGE_RUNTIME").as_deref() == Ok("1");
+    let max_age_ms = (st.heartbeat_secs.saturating_mul(3).saturating_mul(1000)).min(i64::MAX as u64) as i64;
+    let poll_sample = |channel: bool| {
+        let last = counts.values().filter_map(|c| if channel { c.channel_at_ms } else { c.last_observed_ms }).max();
+        let complete = ["gpt", "muse"].iter().all(|id| counts.get(*id).is_some_and(|c| {
+            let valid = if channel { c.channel_ok } else { c.agent_valid };
+            let observed = if channel { c.channel_at_ms } else { c.last_observed_ms };
+            valid == Some(true) && observed.is_some_and(|at| now.saturating_sub(at) <= max_age_ms)
+        }));
+        let state = if !active { "off" } else if complete { "fresh" } else if last.is_some() { "stale" } else { "unavailable" };
+        sample(state, last, "telemetry", if last.is_some() { counts_json.clone() } else { serde_json::Value::Null })
+    };
+    let agents = poll_sample(false);
+    let channel = poll_sample(true);
+    let observed = active && !counts.is_empty();
+    let comm = sample(if !active { "off" } else if observed { "fresh" } else { "unavailable" },
+        if observed { Some(now) } else { None }, "telemetry",
+        if observed { json!({"counts":counts_json,"nudgeAttempts":na,"nudgeDelivered":nd,"sinceStartedAtMs":started}) } else { serde_json::Value::Null });
     Json(serde_json::json!({
   "generatedAtMs":now,"epoch":epoch,"startedAtMs":started,"eventCursor":cursor,"cursorGap":gap,
   "projects":projects,"selectedProjectId":selected,"tasks":tasks,"taskMetrics":metrics,
   "recommendedTaskId":recommended,"currentTask":current,"heartbeat":hb,
-  "agents":sample("fresh",Some(now),"telemetry",counts_json.clone()),
-  "patrol":sample("fresh",Some(now),"telemetry",counts_json.clone()),
-  "channel":sample("fresh",Some(now),"telemetry",counts_json.clone()),
-  "communication":sample("fresh",Some(now),"telemetry",serde_json::json!({"counts":counts_json,"nudgeAttempts":na,"nudgeDelivered":nd,"sinceStartedAtMs":started})),
+  "agents":agents,
+  "patrol":agents,
+  "channel":channel,
+  "communication":comm,
   "shell":sample("unavailable",None,"executor",serde_json::Value::Null),
   "skill":sample("unavailable",None,"skill",serde_json::Value::Null),
   "knowledge":knowledge,

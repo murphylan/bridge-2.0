@@ -1,19 +1,50 @@
 use crate::channel::{next_body, Channel};
-use crate::gpt_adapter::{confirm_delivery, GptAdapter, SendOutcome};
+use crate::gpt_adapter::{confirm_delivery, GptAdapter, SendOutcome, Turn};
 use crate::heartbeat::Heartbeat;
 use crate::muse_adapter::MuseAdapter;
 use crate::patrol::Patrol;
-use std::collections::HashSet;
+use std::collections::HashMap;
+use std::path::PathBuf;
+#[derive(Clone)]
+enum State {
+    Unknown(Vec<Turn>),
+    Delivered,
+}
 pub struct Runtime {
     patrol: Patrol,
-    unknown: HashSet<String>,
+    states: HashMap<String, State>,
+    state_file: PathBuf,
 }
 impl Runtime {
     pub fn new() -> Self {
+        let state_file = std::env::var("BRIDGE_STATE_FILE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("bridge-delivery-state.txt"));
+        let mut states = HashMap::new();
+        if let Ok(s) = std::fs::read_to_string(&state_file) {
+            for line in s.lines() {
+                let mut p = line.splitn(2, '\t');
+                if let (Some(k), Some(v)) = (p.next(), p.next()) {
+                    if v == "delivered" {
+                        states.insert(k.to_string(), State::Delivered);
+                    }
+                }
+            }
+        }
         Self {
             patrol: Patrol::new(),
-            unknown: HashSet::new(),
+            states,
+            state_file,
         }
+    }
+    fn persist(&self) {
+        let mut out = String::new();
+        for (k, v) in &self.states {
+            if matches!(v, State::Delivered) {
+                out.push_str(&format!("{k}\tdelivered\n"));
+            }
+        }
+        let _ = std::fs::write(&self.state_file, out);
     }
     pub async fn run_ticks(
         &mut self,
@@ -38,34 +69,70 @@ impl Runtime {
         let Some((body, msg)) = next_body(&mut consumer).await else {
             return false;
         };
-        if self.unknown.contains(&body) {
-            let delivered = if target == "gpt" {
-                gpt.read_session()
-                    .map(|t| confirm_delivery(&[], &t, &body))
-                    .unwrap_or(false)
-            } else {
-                muse.history()
-                    .map(|t| crate::gpt_adapter::confirm_delivery(&[], &t, &body))
-                    .unwrap_or(false)
-            };
-            if !delivered {
-                return false;
+        let id = msg
+            .info()
+            .map(|i| format!("{}:{}", target, i.stream_sequence))
+            .unwrap_or_else(|_| format!("{}:unknown", target));
+        match self.states.get(&id).cloned() {
+            Some(State::Delivered) => {
+                if msg.ack().await.is_ok() {
+                    self.states.remove(&id);
+                    self.persist();
+                    true
+                } else {
+                    false
+                }
             }
-            self.unknown.remove(&body);
-            return msg.ack().await.is_ok();
-        }
-        let outcome = if target == "gpt" {
-            gpt.send(&body)
-        } else {
-            muse.send(&body)
-        };
-        match outcome {
-            SendOutcome::Delivered(_) => msg.ack().await.is_ok(),
-            SendOutcome::Unknown(_) => {
-                self.unknown.insert(body);
-                false
+            Some(State::Unknown(before)) => {
+                let after = if target == "gpt" {
+                    gpt.read_session().unwrap_or_default()
+                } else {
+                    muse.history().unwrap_or_default()
+                };
+                if confirm_delivery(&before, &after, &body) {
+                    self.states.insert(id.clone(), State::Delivered);
+                    self.persist();
+                    if msg.ack().await.is_ok() {
+                        self.states.remove(&id);
+                        self.persist();
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
             }
-            SendOutcome::Failed(_) => false,
+            None => {
+                let before = if target == "gpt" {
+                    gpt.read_session().unwrap_or_default()
+                } else {
+                    muse.history().unwrap_or_default()
+                };
+                let outcome = if target == "gpt" {
+                    gpt.send(&body)
+                } else {
+                    muse.send(&body)
+                };
+                match outcome {
+                    SendOutcome::Delivered(_) => {
+                        self.states.insert(id.clone(), State::Delivered);
+                        self.persist();
+                        if msg.ack().await.is_ok() {
+                            self.states.remove(&id);
+                            self.persist();
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    SendOutcome::Unknown(_) => {
+                        self.states.insert(id, State::Unknown(before));
+                        false
+                    }
+                    SendOutcome::Failed(_) => false,
+                }
+            }
         }
     }
 }

@@ -14,6 +14,8 @@ pub struct Runtime {
     patrol: Patrol,
     states: HashMap<String, State>,
     state_file: PathBuf,
+    load_failed: bool,
+    load_failed: bool,
 }
 impl Runtime {
     pub fn new() -> Self {
@@ -21,32 +23,50 @@ impl Runtime {
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("bridge-delivery-state.txt"));
         let mut states = HashMap::new();
-        if let Ok(s) = std::fs::read_to_string(&state_file) {
-            for line in s.lines() {
-                let mut p = line.splitn(2, '\t');
-                if let (Some(k), Some(v)) = (p.next(), p.next()) {
-                    if v == "delivered" {
-                        states.insert(k.to_string(), State::Delivered);
-                    } else if let Some(n) = v.strip_prefix("unknown:") {
-                        let count: usize = n.parse().unwrap_or(0);
-                        states.insert(
-                            k.to_string(),
-                            State::Unknown(vec![
-                                Turn {
-                                    role: "user".into(),
-                                    text: "\u{0}baseline".into()
-                                };
-                                count
-                            ]),
-                        );
+        let mut load_failed = false;
+        match std::fs::read_to_string(&state_file) {
+            Ok(content) => {
+                for line in content.lines() {
+                    let mut p = line.splitn(2, '\t');
+                    match (p.next(), p.next()) {
+                        (Some(k), Some("delivered")) => {
+                            states.insert(k.to_string(), State::Delivered);
+                        }
+                        (Some(k), Some(v)) if v.starts_with("unknown:") => {
+                            match serde_json::from_str::<Vec<(String, String)>>(&v[8..]) {
+                                Ok(pairs) => {
+                                    states.insert(
+                                        k.to_string(),
+                                        State::Unknown(
+                                            pairs
+                                                .into_iter()
+                                                .map(|(role, text)| Turn { role, text })
+                                                .collect(),
+                                        ),
+                                    );
+                                }
+                                Err(_) => {
+                                    load_failed = true;
+                                }
+                            }
+                        }
+                        _ => {
+                            load_failed = true;
+                        }
                     }
                 }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                load_failed = true;
             }
         }
         Self {
             patrol: Patrol::new(),
             states,
             state_file,
+            load_failed,
+            load_failed,
         }
     }
     fn persist(&self) -> bool {
@@ -55,20 +75,11 @@ impl Runtime {
             match v {
                 State::Delivered => out.push_str(&format!("{k}\tdelivered\n")),
                 State::Unknown(before) => {
-                    let enc = before
+                    let pairs: Vec<(String, String)> = before
                         .iter()
-                        .map(|t| {
-                            format!(
-                                "{}:{}",
-                                t.role,
-                                t.text
-                                    .replace('\\', "\\\\")
-                                    .replace('\n', "\\n")
-                                    .replace('\t', "\\t")
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\u{1f}");
+                        .map(|t| (t.role.clone(), t.text.clone()))
+                        .collect();
+                    let enc = serde_json::to_string(&pairs).unwrap_or_default();
                     out.push_str(&format!("{k}\tunknown:{enc}\n"));
                 }
             }
@@ -202,7 +213,15 @@ mod tests {
         rt.states.insert("muse:2".into(), State::Delivered);
         assert!(rt.persist());
         let rt2 = Runtime::new();
-        assert!(matches!(rt2.states.get("gpt:1"), Some(State::Unknown(_))));
+        match rt2.states.get("gpt:1") {
+            Some(State::Unknown(turns)) => {
+                assert_eq!(turns.len(), 1);
+                assert_eq!(turns[0].role, "user");
+                assert_eq!(turns[0].text, "x");
+                assert!(!confirm_delivery(turns, turns, "x"));
+            }
+            _ => panic!("unknown not restored"),
+        }
         assert!(matches!(rt2.states.get("muse:2"), Some(State::Delivered)));
     }
 }

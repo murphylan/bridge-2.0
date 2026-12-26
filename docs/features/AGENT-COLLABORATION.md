@@ -109,3 +109,52 @@ Bridge 自身研发采用 [总体架构](../ARCHITECTURE.md)、[工程质量规�
 
 0005 DoD：S1 与 S4 必须实际完成，S2/S3 的当前会话能力和实际协作须有证据，S5 至少静态方法走查及已有真实异常证据；无法安全完成的跨账号、离线初始化、真实 Agent 外部 Shell 请求通道及长期连续三任务验收标记未验证，保留至对应 Shell 集成/0018 或获准专项，不宣称产品整体 A01–A15 完成。S2/S3 当前会话真实能力若失败则报告首个阻塞，不伪造通过。纯文档变更按 QUALITY.md 核查影响范围，无新增 Rust 测试，不以无关 cargo test 数量代替实际 Skill 验收。最终由 GPT 终审并在用户已授权范围合并开发分支，Muse 同步及实测；无需重启生产服务。
 
+
+## 3.8 BRIDGE-2-0017 / 0215 弹性协作方法级设计（2026-12-26，GPT 冻结）
+
+### 3.8.1 已确认依据、当前基线和最小交付
+
+以 e801614b763aef072dbfbb1975fa91cf02034d03（0011 PR21）为代码基线；沿用本文件 §3.1–3.7、最终设计基线 §2/§3/§11、TASK-MANAGEMENT.md §3/§7、F01 自检、F02 最新通信裁决、AGENTS.md 与 QUALITY.md。0005 PR19 完整 Skill 已合并，0011 已交付 SQLite/真实 REST；Muse 用户侧报告真实项目18项（Completed14/Pending4）与 API 一致，本设计不独立声称已复验运行数据。GPT 已核查此 SHA 的 backend/src/api.rs 实际注册路由与 factory.rs::update 的 revision CAS / 可空字段更新；任务角色承接可复用 assignee、blocker、branch、prNumber、resolutionNote，无须新表或新 API。
+
+本任务只扩充既有 **skills/bridge/SKILL.md** 的 NEXT、EXECUTE/REVIEW、REFRESH、RECORD/RECOVER，明确弹性协作方法，并将该 Skill 里“0011 尚未实现”过时说明更新为实际可用的任务 API。保留完整 Skill 的八项行为契约、通信原协议及提交五项自检；不另建协作 Skill，不改 Rust/Web、数据库 schema、配置、PM/NATS/Heartbeat、任务状态或 sender，不新增协作引擎、锁/租约、角色/在线状态表、审批流程、任务调度器、自动接管、能力探测定时器、第二级编号、日志/状态文件。无需重启 Bridge。单 GPT + 单 Muse、单条研发主线；“弹性”是工作安排、已有授权内角色协助、任务内容与负责人调整，不是多 Agent 并行，也不是平台替代人的授权决策。
+
+### 3.8.2 原子任务接口的真实使用（复用0011）
+
+- 本机已获授权的 Agent 从可信配置获取 API 地址（默认 loopback 127.0.0.1:18765，实际端口按配置）、既有受权 Bearer 凭据，先 GET /api/v1/projects 核对项目 ID/root，GET /api/v1/tasks?projectId=... 获取真实列表，GET /api/v1/tasks/{id} 取完整任务/检查/revision。GPT 无 Mac loopback 访问能力时用现有 SEND 安排 Muse 执行读取/更新并回传精简真实证据，不能声称已直接操作或让用户反复执行已有工具。不得把 token、完整环境或私有路径写进通信帧/PR/Memory；请求只发往实际已确认的本地 API。不新增 curl 包装 CLI、MCP 或 shell 通道。
+- 仅在已有授权内更新实际字段：PATCH /api/v1/tasks/{id}，体为 {revision,patch:{assignee?,blocker?,branch?,prNumber?,resolutionNote?,priority?,milestoneId?,status?,...}}；只传确需修改的字段，null 清除可空字段；四态 Pending/InProgress/Completed/Cancelled 不新增 waiting/handed_over。调整 DoR/DoD 使用 PATCH /api/v1/tasks/{id}/checks，体为 {revision,changes:[{op:"upsert",id,kind?,text?,result?,evidence?} 或 {op:"remove",id}]}；变化定义的旧 PASS 不再有效。任务改负责人与状态没有自动关联；合法任务调整不得重派编号/重登记。
+- 每次写入以最新 GET revision 为依据、200 后回读该 ID 的实际字段与新 revision；409 先重新 GET 核对实际变化和他人写入，不覆盖/盲重试。503/请求超时回执不明先查询事实，同一写意图若已生效即结束，尚不明时报告真实阻塞，不造第二任务或直接改 SQLite。POST /api/v1/tasks 使用 {projectId,tasks:[{id,title,...}]} 仅在确需新增独立目标的授权场景；本轮协作不重登记已有18项。GET /api/v1/projects/{id}/task-metrics 用于真实总量核对，不能代表是否具备独立验收条件。
+- assignee 表示当前任务推进负责人，非永久 Agent 身份/独占锁、权限授予或消息路由。blocker 表示真实业务/能力阻塞，不是新状态。resolutionNote 可记录必要调整原因和已有 PR/commit 证据；实际详尽资料仍在原有任务 PR / 正式设计文档，不增加交接包。可复用已有状态字段，不另做任务绑定；不把 revision 当分配编号。任务 API 失败不影响已有通信；通信故障也不阻止获授权的独立任务查询。
+
+### 3.8.3 方法契约（Agent 行为，不是新增程序函数）
+
+| 方法 / 触发 | 输入 → 行为与调用顺序 → 输出 / 异常 |
+|---|---|
+| ASSESS_CAPABILITY（REFRESH、真实故障、用户调整） | 输入当前真实任务、冻结设计、实际分支/PR/HEAD、项目角色、最近真实工具/通信证据。复用 INIT/REFRESH/VERIFY 先查真实状态；区分 Agent 不可用、单个工具不可用、通信 Unknown、单一任务技术阻塞、设计缺失及明确用户裁决。以实际权限和能力判定可独立继续的部分，不能以未回复、客户端存活、ACK 或超时推测 Agent 已退出/任务已停。输出可执行下一动作或单一真实阻塞（任务/当前动作/原因/需要谁）；没有可靠信息则保留未知，不擅自迁移任务/权限。 |
+| CONTINUE_ALONE（另一方不可用或授权内临时角色调整） | 当前 Agent 在已确认冻结设计、明确授权、真实可用工具范围内继续有价值的工作；GPT 可推进已授权的设计、源代码/PR 审查、可行性验证等，不能假称 Mac shell、独立测试已完成；Muse 可推进已冻结设计的编码、测试或已有授权的本机验证，不能在 GPT 不可用时自行创建/冻结新设计或自签最终验收。可选可独立完成的下一已授权任务，优先单主线；同一任务疑似仍有人执行或 worktree 归属不清时先做只读工作，不能同时写同一分支/工作区。如果用户明确授权角色接管，依实际权限与手段执行，仍必须遵守设计先行及独立验收红线。输出可核实的进展、仍需独立验收的事实或唯一真正阻塞；允许暂停该部分，不因对方离线停摆所有可行工作。 |
+| PREPARE_HANDOFF（真实无法推进、角色变更、或项目约定的返修升级） | 先 REFRESH：GET 当前任务/revision、读取真实 PR、冻结设计路径/SHA、分支、本地/远端提交、测试及实机证据，说明未提交工作/正在运行操作及安全结束情况。主动交接方停止本任务的新代码操作、等待在途操作安全结束，已有修改按授权提交到同一任务分支/PR或明确保留位置，禁止 stash/reset/force-push 丢失他人工作；无仓库权限就只提供实际证据。交接内容：正式任务 ID、当前 revision、冻结设计 SHA、当前分支/PR/HEAD、已完成证据/未完成项、真实阻塞、明确下一动作及拟接手者。SEND 正常通信优先，使用短正文和 GitHub 引用；Unknown 不重发、未经接收方确认不得称交接成功。原执行者失联时不能构造它的确认；由获授权 Agent/用户根据现有证据指定安全范围并避免并发修改。 |
+| ACCEPT_HANDOFF（接收方确认接管） | 接收方核对项目/权限/冻结设计/任务 ID/最新 GET revision/分支 PR HEAD 与实际工作区；判断原操作是否停止，是否确能完成下一动作。若任务已被他人推进、已完成或版本已变，先 REFRESH，更新计划而非盲接原指令；未推送内容、未结束发送/进程等影响安全时只接安全的独立部分或报告阻塞。确认接管后，由具备既有任务写权限的一方执行一次 PATCH assignee（必要时真实 blocker/resolutionNote；branch/prNumber 仅事实已变时修改），保留 status、完成时间、DoR/DoD 与其余字段；回读 revision/owner 后发短实际确认（不是 NATS ACK）。开始指定下一动作，不创建新的任务/PR 来中转。原任务本已允许两轮返修升级时，按 AGENTS.md 和用户最新角色裁决由 GPT 集中技术裁决；接手具体编码须在其既有授权与工具能力内，Muse 后续独立测试；通用 Skill 不硬编码轮数/人名，也不要求例行工作反复审批。 |
+| ADJUST_WORK（用户调整优先级、负责人、范围或遇真实依赖） | 复用 NEXT 与实际 Task API；先读取影响任务、真实依赖和当前工作已提交证据，用户调整优先。允许更新 priority/assignee/milestoneId/description 等，合并取消原任务并说明目标 ID，拆分确有独立目标才 create；保留既有 ID/历史完成记录，变更 DoD 通过 checks 显式更新，旧证据不复用。重大目标、设计变更或权限扩展必须先用户裁决、GPT 方法级设计冻结；普通按现有 DoR/DoD 调整由 Agent 自主执行。不要自动退回状态、重新登记、级联、阻断通信；一次真实任务调整不等于自动抢占正在发生的安全操作。输出新的可执行优先顺序和实际更新回执。 |
+| RESUME_TEAM（通信/工具恢复、原执行者重新出现） | 双方各先 REFRESH，核对 Task API 实际 assignee/revision、PR 是否已合并、HEAD、最新设计、测试/部署结果；采用最新权威状态，丢弃旧计划中已完成动作。没有授权的并行写即停手，不重复派发、测试、重发 Unknown 或恢复原过时分支。若临时接手仍在执行，原执行者仅在双方确认安全交回后才按 PREPARE_HANDOFF/ACCEPT_HANDOFF 显式调整；默认不因恢复在线自动换回负责人。输出共享当前任务、实际下一动作、需补交的独立验收（如有）；仅在既有授权下继续。 |
+| VERIFY_INDEPENDENCE（实现、验收或接管结束） | 对照 EXECUTE/REVIEW 五项自检及当前冻结 DoD、实际 PR HEAD。区分实现者自测、独立 Agent 测试、GPT 源码裁决、合并、部署、真实生产验收；不可用独立角色不以自审填充。必要独立验收尚缺则保留 InProgress（若已完成子项可如实更新检查项），blocker 写明具体待谁/待何证据；不要新建审批或结项状态。只有授权的独立验收/必要裁决与 DoD 事实达成，才更新真实 Completed 并回读；合入开发分支不等同完成生产验证。依 NEXT 推进下一可行任务，不通过修改 DoD 降低质量或消除真实阻塞。 |
+
+### 3.8.4 决策边界与典型路径
+
+- 正常 GPT 设计冻结→Muse 实施及反馈→GPT 审查/裁决→Muse 独立实测/部署，已有承接权限照旧；并非每次正常评审都需要改 assignee，两者可以在单主线上按角色协作。只有实际推进责任发生转移才 PATCH 负责人。默认角色不是程序门禁，也不把任一 Agent 的不可用设成全局阻塞。
+- 通信异常：Agent 先核实可见事实，沿已有 SEND 备援（已授权相关 PR 的去重报告），不以 Unknown 猜测对方拒绝或退出；底层局部故障由 F02 已有恢复机制处理，不自动重启、不清账本、不绕过发送确认。无自动探测、自动转派、自动重试业务工作之代码。
+- GPT 暂不可用：Muse 继续获准且已有冻结设计的真实实现/测试或保留成果等待必要裁决；无设计不得重复原任务或自行设计。Muse 暂不可用：GPT 继续设计、源审查/可行性验证及其他实际可办工作；没有本地能力就明确 Mac 验收待 Muse，不能用远程读文件冒充实机。双方可单独推进不同可行工作，但共享分支写操作仍只一个实际执行者，避免共享工作区冲突。
+- 角色恢复并非新初始化：用 REFRESH 校准，一个明确接手方、一个已知真实 worktree/PR/HEAD；接管确认和责任变更不影响现有通信与任务状态。需要切换项目时重新定位，严禁将其他项目任务/权限/资料串入当前任务。
+- 正式完成的任务历史保留，新缺陷另建目标；原任务尚未完成且设计明确时沿原 PR 集中返修。平台不增加返修计数、审批/结项门禁，具体规则由项目与最新用户裁决决定。
+
+### 3.8.5 实施和验收（既有 Skill 一个文件、最多5组）
+
+Muse 修改 skills/bridge/SKILL.md：更新 Roles/VERIFY 中过时 0011 说明与 §3.8.2 真实 API 契约，将 ASSESS_CAPABILITY/CONTINUE_ALONE、PREPARE_HANDOFF/ACCEPT_HANDOFF、ADJUST_WORK/RESUME_TEAM、VERIFY_INDEPENDENCE 植入既有 REFRESH/NEXT/EXECUTE-REVIEW/RECORD-RECOVER，保留既有 SEND 和五项自检。不将上述方法变成新 Rust 函数、新 Skill 或新项目脚本；不要复制整个设计文档。保留产品通用角色措辞与 Bridge 自身项目的已确认默认分工。在正式引用指向本节；不硬编码当前任务数量、PID、token、分支 HEAD 或临时机器路径于通用 Skill。
+
+| 组 | 真实可观察的通过标准 |
+|---|---|
+| E01 静态契约与现有 API 可用性 | 实现 PR diff 仅既有 SKILL.md，逐项对照七种方法及 §3.8.2 实际路由、四态、授权、Unknown、安全边界；Muse 使用实际已授权本机任务 API GET 项目、一个本任务或实际可用任务，回传真实 ID/revision/assignee/状态（不传凭据）；GPT 核对远端源码与证据。无新模块/旧 TASKS.json。 |
+| E02 实际任务交接 | 以本任务正常设计冻结→Muse 实施→GPT 审查作为真实协作证据；选择已授权的非破坏性责任调整，在隔离测试项目或确实需要交接的真实任务上验证 PREPARE/ACCEPT：GET revision、明确接管者及原操作结束、PATCH assignee、回读 revision、其他字段保持，陈旧 revision 的并发变更不能覆盖。无须为了测试临时篡改18项真实任务或创建真实无用任务；隔离数据单列，不当作真实项目任务交付。 |
+| E03 单 Agent 继续与异常 | 对照已有真实通信/工具故障证据，验证一方不可用时仍可进行授权内的源码读取/设计或冻结项编码/本机验证、缺能力如实报告而不假独立验收。可用安全、明确说明的角色暂不可用演练，不关闭实际客户端/服务、不故意断开生产通信、不发重复消息；如果未真遇离线，明确为场景演练，不声称已真实离线恢复。 |
+| E04 动态调整与恢复 | 在获准的实际任务调整或隔离任务 API 上，复用 PATCH priority/assignee/milestoneId 或真实 checks 变更并读回，保证任务 ID 不变、状态不自动回退、无其他任务级联；模拟旧计划恢复的 REFRESH 先读真实现状、不得重派/重复登记。明确区分实际 API 证据和 Agent 行为演练。 |
+| E05 完成与独立性 | Muse 按冻结设计提交本任务独立 PR、五项自检；GPT 审查实际 diff/HEAD 做独立裁决；PASS 后合入 bridge2.0 并回读 SHA，Muse 同步并在实际 Agent 中读取执行更新的 Skill、回报现实任务状态。若缺独立角色或实机证据不得假 Completed；三个真实任务无人工催办、真实离线/跨账号、长期运行保留 0018 端到端验收。 |
+
+0017 DoD：E01/E02 的实际 API 与真实任务协作、E05 的实际交付必须有证据；E03/E04 至少有实际已知异常证据及可安全演练，无法安全执行真实离线明确列为后续验证，不伪造完成。本任务是文档实现，不新增 Rust 测试或用无关 cargo test 数字冒充行为证明；按 QUALITY.md 核查影响范围。项目角色、授权及范围冲突由 GPT/Murphy 裁决。采用上述现有接口字段/最小交接信息作为本轮落实细节，不引入额外架构变更。

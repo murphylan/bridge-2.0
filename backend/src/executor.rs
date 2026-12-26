@@ -10,6 +10,8 @@ fn resolve(prog: &str) -> Option<PathBuf> {
         "/bin",
         "/usr/sbin",
         "/Users/murphy/.cargo/bin",
+        "/Users/murphy/.nvm/versions/node/v24.18.0/bin",
+        "/Users/murphy/.nvm/versions/node/v24.18.0/bin",
     ] {
         let p = Path::new(d).join(prog);
         if p.exists() {

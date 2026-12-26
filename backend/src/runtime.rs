@@ -163,6 +163,26 @@ fn decode(value: &str, now: u64) -> Option<State> {
         _ => None,
     }
 }
+fn observation_state(state: &State) -> &'static str {
+    match state {
+        State::Attempting { .. } => "attempting",
+        State::Unknown { .. } => "unknown",
+        State::Parked { .. } => "parked",
+        State::Failed { .. } => "failed",
+        State::Delivered => "delivered",
+    }
+}
+fn observe_delivery(id: &str, state: &str, reason: Option<&str>) {
+    let nudge = id.starts_with("nudge:");
+    let target = if nudge { id.split(':').nth(1) } else { id.split(':').next() };
+    if let Some(target) = target {
+        if let Some(t) = crate::telemetry::global() {
+            let kind = if nudge { format!("nudge_{state}") } else { state.to_string() };
+            t.record(&kind, "runtime", Some(target), Some(id), reason);
+            t.recent_state(id, state, reason);
+        }
+    }
+}
 pub struct Runtime {
     states: Mutex<HashMap<String, State>>,
     state_file: PathBuf,
@@ -242,6 +262,14 @@ impl Runtime {
     /// atomic replace, then memory commit. Failure keeps old state.
     fn commit(&self, id: &str, state: Option<State>) -> bool {
         let mut states = self.states.lock().unwrap();
+        let previous = states.get(id).map(observation_state);
+        let next = state.as_ref().map(observation_state);
+        let reason = match state.as_ref() {
+            Some(State::Unknown { .. }) => Some("delivery_unconfirmed"),
+            Some(State::Parked { reason, .. }) if reason.starts_with("failed_exhausted:") => Some("failed_exhausted"),
+            Some(State::Parked { .. }) => Some("unknown_isolated"),
+            _ => None,
+        };
         let mut candidate = states.clone();
         match state {
             Some(s) => {
@@ -256,12 +284,19 @@ impl Runtime {
             return false;
         }
         *states = candidate;
+        drop(states);
+        if previous != next {
+            if let Some(kind @ ("delivered" | "unknown" | "parked")) = next {
+                observe_delivery(id, kind, reason);
+            }
+        }
         true
     }
     /// Shared send safety mechanism for normal delivery and nudge:
     /// one in-flight send per target, unfinished handle retained.
     async fn send_bounded(
         &self,
+        id: &str,
         target: &str,
         body: &str,
         before: &[Turn],
@@ -273,12 +308,27 @@ impl Runtime {
         }
         let (g, m, body, before) = (gpt.clone(), muse.clone(), body.to_string(), before.to_vec());
         let is_gpt = target == "gpt";
+        let id_owned = id.to_string();
+        let target_owned = target.to_string();
         let mut handle = tokio::task::spawn_blocking(move || {
-            if is_gpt {
+            if let Some(t) = crate::telemetry::global() {
+                let nudge = id_owned.starts_with("nudge:");
+                t.record(if nudge { "nudge_attempt" } else { "attempt" }, "runtime", Some(&target_owned), Some(&id_owned), None);
+                t.recent_upsert(&id_owned, &target_owned, if nudge { "nudge" } else { "normal" }, "attempting", &body, None);
+            }
+            let outcome = if is_gpt {
                 g.send(&body, &before)
             } else {
                 m.send(&body, &before)
+            };
+            if matches!(&outcome, SendOutcome::Failed(_)) {
+                if let Some(t) = crate::telemetry::global() {
+                    let kind = if id_owned.starts_with("nudge:") { "nudge_failed" } else { "failed" };
+                    t.record(kind, "runtime", Some(&target_owned), Some(&id_owned), Some("adapter_failed"));
+                    t.recent_state(&id_owned, "failed", Some("adapter_failed"));
+                }
             }
+            outcome
         });
         match tokio::time::timeout(Duration::from_secs(30), &mut handle).await {
             Ok(Ok(outcome)) => Some(outcome),
@@ -400,25 +450,22 @@ impl Runtime {
                             }
                         }
                     };
-                    if ch.consumer_info(agent.other().subject()).await.is_none() {
+                    let info = ch.consumer_info(agent.other().subject()).await;
+                    if let Some(t) = crate::telemetry::global() {
+                        t.channel(agent.other().subject(), info);
+                    }
+                    if info.is_none() {
                         eprintln!("channel degraded target={}", agent.other().subject());
                     }
+                    let read_ok = read.is_ok();
                     let published_now = patrol.tick_source(agent, read, &ch, &snap).await;
-                    crate::telemetry::record(
-                        "patrol_ok",
-                        "patrol",
-                        Some(agent.subject()),
-                        None,
-                        None,
-                    );
-                    if published_now > 0 {
-                        crate::telemetry::record(
-                            "published",
-                            "patrol",
-                            Some(agent.other().subject()),
-                            None,
-                            None,
-                        );
+                    if let Some(t) = crate::telemetry::global() {
+                        let (valid, observed, changed) = {
+                            let s = snap.lock().unwrap();
+                            (s.valid, s.observed_at_ms, s.last_changed_at_ms)
+                        };
+                        t.record(if read_ok { "patrol_ok" } else { "patrol_fail" }, "patrol", Some(agent.subject()), None, if read_ok { None } else { Some("read_failed") });
+                        t.agent_snapshot(agent.subject(), valid, observed, changed);
                     }
                     if published_now > 0 {
                         rt.note_legal_reply(agent.subject());
@@ -509,6 +556,8 @@ impl Runtime {
             if confirmed {
                 if !self.commit(&id, None) {
                     blocking = true;
+                } else {
+                    observe_delivery(&id, "delivered", None);
                 }
             } else if unknown_expired(since, now) && !self.send_still_running(target) {
                 if !self.commit(
@@ -608,13 +657,15 @@ impl Runtime {
             .lock()
             .expect("nudge lock")
             .insert(target.to_string(), now);
-        let Some(outcome) = self.send_bounded(target, "继续", &before, gpt, muse).await else {
+        let Some(outcome) = self.send_bounded(&id, target, "继续", &before, gpt, muse).await else {
             return;
         };
         eprintln!("nudge {target} outcome={outcome:?}");
         match outcome {
             SendOutcome::Delivered(_) => {
-                self.commit(&id, None);
+                if self.commit(&id, None) {
+                    observe_delivery(&id, "delivered", None);
+                }
             }
             SendOutcome::Unknown(reason) => {
                 if !self.commit(
@@ -633,11 +684,15 @@ impl Runtime {
             }
         }
     }
-    async fn ack(msg: &async_nats::jetstream::Message) -> bool {
-        tokio::time::timeout(Duration::from_secs(5), msg.double_ack())
+    async fn ack(msg: &async_nats::jetstream::Message, target: &str, id: &str) -> bool {
+        let ok = tokio::time::timeout(Duration::from_secs(5), msg.double_ack())
             .await
             .map(|r| r.is_ok())
-            .unwrap_or(false)
+            .unwrap_or(false);
+        if ok {
+            crate::telemetry::record("ack", "channel", Some(target), Some(id), None);
+        }
+        ok
     }
     pub async fn deliver_one(
         &self,
@@ -683,7 +738,7 @@ impl Runtime {
         match self.state_of(&id) {
             Some(State::Delivered) => {
                 // Terminal redelivery:补 ACK only, never resend.
-                if Self::ack(&msg).await {
+                if Self::ack(&msg, target, &id).await {
                     self.commit(&id, None);
                     DeliverResult::Done
                 } else {
@@ -696,7 +751,7 @@ impl Runtime {
                 reason,
                 ..
             }) => {
-                if Self::ack(&msg).await {
+                if Self::ack(&msg, target, &id).await {
                     self.commit(
                         &id,
                         Some(State::Parked {
@@ -735,7 +790,7 @@ impl Runtime {
                     }
                     eprintln!("deliver {target} seq={seq} outcome Delivered reconciled");
                     self.note_delivered(target);
-                    if Self::ack(&msg).await {
+                    if Self::ack(&msg, target, &id).await {
                         self.commit(&id, None);
                         DeliverResult::Done
                     } else {
@@ -753,7 +808,7 @@ impl Runtime {
                         return DeliverResult::Error("persist_parked".into());
                     }
                     eprintln!("deliver {target} seq={seq} outcome Parked reason={reason}");
-                    if Self::ack(&msg).await {
+                    if Self::ack(&msg, target, &id).await {
                         if let Some(State::Parked {
                             before,
                             first_unknown_ms,
@@ -806,7 +861,7 @@ impl Runtime {
                     // Intent not persisted: zero send.
                     return DeliverResult::Error("persist_attempting".into());
                 }
-                let Some(outcome) = self.send_bounded(target, &body, &before, gpt, muse).await
+                let Some(outcome) = self.send_bounded(&id, target, &body, &before, gpt, muse).await
                 else {
                     return DeliverResult::Waiting;
                 };
@@ -817,7 +872,7 @@ impl Runtime {
                         if !self.commit(&id, Some(State::Delivered)) {
                             return DeliverResult::Error("persist_delivered".into());
                         }
-                        if Self::ack(&msg).await {
+                        if Self::ack(&msg, target, &id).await {
                             self.commit(&id, None);
                             DeliverResult::Done
                         } else {
@@ -870,7 +925,7 @@ impl Runtime {
                                     if !self.commit(&id, Some(parked)) {
                                         return DeliverResult::Error("persist_parked".into());
                                     }
-                                    if Self::ack(&msg).await {
+                                    if Self::ack(&msg, target, &id).await {
                                         if let Some(State::Parked {
                                             before,
                                             first_unknown_ms,

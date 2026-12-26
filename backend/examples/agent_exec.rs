@@ -1,14 +1,17 @@
 use bridge_backend::executor::agent_run;
-use bridge_backend::factory::{Factory, Project};
+use bridge_backend::factory::{Factory, ProjectCreate};
 #[tokio::main]
 async fn main() {
-    let mut f = Factory::new();
-    f.add_project(Project {
-        id: "bridge-2".into(),
-        name: "Bridge".into(),
-        root: "/Users/murphy/work/projects/bridge-2.0".into(),
-    })
-    .unwrap();
+    let dir = std::env::temp_dir().join("bridge-agent-exec-example");
+    let f = Factory::open(&dir).await.unwrap();
+    let _ = f
+        .add_project(ProjectCreate {
+            id: "bridge-2".into(),
+            name: "Bridge".into(),
+            root: "/Users/murphy/work/projects/bridge-2.0".into(),
+            repository: None,
+        })
+        .await;
     for argv in [
         vec!["git", "--version"],
         vec!["node", "--version"],

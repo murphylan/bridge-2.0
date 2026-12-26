@@ -96,7 +96,10 @@ pub async fn agent_run(
     argv: &[String],
     timeout_secs: u64,
 ) -> Result<ExecResult, String> {
-    let p = factory.project(project_id).ok_or("unknown project")?;
+    let p = factory
+        .project(project_id)
+        .await
+        .map_err(|e| e.to_string())?;
     run_in(argv, timeout_secs, Path::new(&p.root)).await
 }
 #[cfg(test)]

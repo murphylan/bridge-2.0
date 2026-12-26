@@ -1,5 +1,7 @@
+use bridge_backend::api::{router, ApiState};
 use bridge_backend::channel::Channel;
 use bridge_backend::config::Config;
+use bridge_backend::factory::Factory;
 use bridge_backend::gpt_adapter::GptAdapter;
 use bridge_backend::heartbeat::Heartbeat;
 use bridge_backend::muse_adapter::MuseAdapter;
@@ -47,7 +49,36 @@ async fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     std::mem::forget(lock_file);
+    let runtime_token = tokio_util::sync::CancellationToken::new();
     let hb = std::sync::Arc::new(h);
+    // Task API: same backend, loopback only; failure is degraded,
+    // communication runtime below stays independent.
+    let factory = match Factory::open(&c.data_dir).await {
+        Ok(f) => Some(f),
+        Err(e) => {
+            eprintln!("task api degraded: factory open failed: {e}");
+            None
+        }
+    };
+    let api_state = ApiState {
+        factory: factory.clone(),
+        token: std::env::var("BRIDGE_API_TOKEN")
+            .ok()
+            .filter(|s| !s.is_empty()),
+    };
+    let api_token = runtime_token.clone();
+    let api_port = c.api_port;
+    let api_handle = tokio::spawn(async move {
+        match tokio::net::TcpListener::bind(("127.0.0.1", api_port)).await {
+            Ok(listener) => {
+                eprintln!("task api listening 127.0.0.1:{api_port}");
+                let _ = axum::serve(listener, router(api_state))
+                    .with_graceful_shutdown(async move { api_token.cancelled().await })
+                    .await;
+            }
+            Err(e) => eprintln!("task api degraded: bind {api_port} failed: {e}"),
+        }
+    });
     let mut runtime_handle = None;
     let runtime_token = tokio_util::sync::CancellationToken::new();
     if std::env::var("BRIDGE_RUNTIME").as_deref() == Ok("1") {
@@ -91,10 +122,14 @@ async fn main() -> ExitCode {
         signal = term.recv() => signal.is_some(),
         signal = interrupt.recv() => signal.is_some(),
     };
+    runtime_token.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(10), api_handle).await;
+    if let Some(f) = &factory {
+        f.close().await;
+    }
     if let Some(handle) = runtime_handle {
         // Cancel new ticks; run_ticks joins its four child tasks
         // after in-flight bounded sends actually exit.
-        runtime_token.cancel();
         let _ = tokio::time::timeout(Duration::from_secs(45), handle).await;
     }
     let shutdown = match std::sync::Arc::try_unwrap(hb) {

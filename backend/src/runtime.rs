@@ -170,6 +170,10 @@ pub struct Runtime {
     /// Unfinished blocking sends per target: while present and not
     /// finished, no isolation release and no new send (R02).
     pending_sends: Mutex<HashMap<String, tokio::task::JoinHandle<SendOutcome>>>,
+    /// Last delivered normal-communication receiver (1.6.2) and
+    /// last nudge send time per target (timer reset, 1.6.5).
+    last_receiver: Mutex<Option<String>>,
+    last_nudge_ms: Mutex<HashMap<String, u64>>,
 }
 impl Runtime {
     pub fn new() -> Self {
@@ -207,6 +211,8 @@ impl Runtime {
             state_file,
             load_failed,
             pending_sends: Mutex::new(HashMap::new()),
+            last_receiver: Mutex::new(None),
+            last_nudge_ms: Mutex::new(HashMap::new()),
         }
     }
     fn persist_map(&self, map: &HashMap<String, State>) -> bool {
@@ -251,6 +257,45 @@ impl Runtime {
         }
         *states = candidate;
         true
+    }
+    /// Shared send safety mechanism for normal delivery and nudge:
+    /// one in-flight send per target, unfinished handle retained.
+    async fn send_bounded(
+        &self,
+        target: &str,
+        body: &str,
+        before: &[Turn],
+        gpt: &Arc<GptAdapter>,
+        muse: &Arc<MuseAdapter>,
+    ) -> Option<SendOutcome> {
+        if self.send_still_running(target) {
+            return None;
+        }
+        let (g, m, body, before) = (gpt.clone(), muse.clone(), body.to_string(), before.to_vec());
+        let is_gpt = target == "gpt";
+        let mut handle = tokio::task::spawn_blocking(move || {
+            if is_gpt {
+                g.send(&body, &before)
+            } else {
+                m.send(&body, &before)
+            }
+        });
+        match tokio::time::timeout(Duration::from_secs(30), &mut handle).await {
+            Ok(Ok(outcome)) => Some(outcome),
+            Ok(Err(e)) => Some(SendOutcome::Unknown(format!("send_join:{e}"))),
+            Err(_) => match tokio::time::timeout(Duration::from_secs(10), &mut handle).await {
+                Ok(Ok(outcome)) => Some(outcome),
+                Ok(Err(e)) => Some(SendOutcome::Unknown(format!("send_join:{e}"))),
+                Err(_) => {
+                    eprintln!("deliver paused target={target} reason=send_not_stopped");
+                    self.pending_sends
+                        .lock()
+                        .expect("pending lock")
+                        .insert(target.to_string(), handle);
+                    None
+                }
+            },
+        }
     }
     fn send_still_running(&self, target: &str) -> bool {
         let mut pending = self.pending_sends.lock().expect("pending lock");
@@ -378,8 +423,9 @@ impl Runtime {
                             _ => break,
                         }
                     }
-                    if idle && target == "gpt" {
-                        rt.maybe_nudge(&ch, &gpt, &snap, heartbeat_ms).await;
+                    if idle {
+                        rt.maybe_nudge(target, &ch, &gpt, &muse, &snap, heartbeat_ms)
+                            .await;
                     }
                 }
             }));
@@ -388,100 +434,160 @@ impl Runtime {
             let _ = h.await;
         }
     }
-    /// 0006 nudge: GPT idle 30s, no pending, no unknown, direct
-    /// send "继续" (not via Channel). Unknown reconciles read-only
-    /// and never blind-resends; no nudge count cap.
+    /// Reconcile unconfirmed nudge intents for a target. Returns
+    /// true while an intent is still unconfirmed and unexpired:
+    /// no normal send and no new nudge on that target. Expired
+    /// intents park under their unique key, never overwritten.
+    fn nudge_intent_blocking(&self, target: &str, snap: &Snapshot, heartbeat_ms: u64) -> bool {
+        let now = now_ms();
+        let prefix = format!("nudge:{target}:");
+        let intents: Vec<(String, State)> = self
+            .states
+            .lock()
+            .expect("states lock")
+            .iter()
+            .filter(|(id, s)| {
+                id.starts_with(&prefix)
+                    && matches!(s, State::Attempting { .. } | State::Unknown { .. })
+            })
+            .map(|(id, s)| (id.clone(), s.clone()))
+            .collect();
+        let mut blocking = false;
+        for (id, state) in intents {
+            let (before, since) = match &state {
+                State::Attempting { before, started_ms } => (before.clone(), *started_ms),
+                State::Unknown {
+                    before,
+                    first_unknown_ms,
+                    ..
+                } => (before.clone(), *first_unknown_ms),
+                _ => unreachable!(),
+            };
+            let confirmed = snap.valid
+                && snap.fresh(now, heartbeat_ms)
+                && confirm_delivery(&before, &snap.turns, "继续");
+            if confirmed {
+                if !self.commit(&id, None) {
+                    blocking = true;
+                }
+            } else if unknown_expired(since, now) && !self.send_still_running(target) {
+                if !self.commit(
+                    &id,
+                    Some(State::Parked {
+                        before,
+                        first_unknown_ms: since,
+                        reason: "nudge_unknown".into(),
+                        ack_confirmed: true,
+                    }),
+                ) {
+                    blocking = true;
+                }
+            } else {
+                blocking = true;
+            }
+        }
+        blocking
+    }
+    /// 0006 nudge (1.6.2/1.6.3): receiver of last delivered normal
+    /// communication, plus GPT independent advancement. Direct send
+    /// in the target's own deliver task, shared send mechanism,
+    /// normal communication priority, no count cap.
     async fn maybe_nudge(
         &self,
+        target: &str,
         ch: &Channel,
         gpt: &Arc<GptAdapter>,
+        muse: &Arc<MuseAdapter>,
         snapshot: &Arc<Mutex<Snapshot>>,
         heartbeat_ms: u64,
     ) {
         let enabled = std::env::var("BRIDGE_PM_NUDGE").as_deref() == Ok("1");
-        let now = now_ms();
-        let snap = snapshot.lock().expect("snapshot lock").clone();
-        // Reconcile a previous nudge Unknown first.
-        if let Some(State::Unknown {
-            before,
-            first_unknown_ms,
-            ..
-        }) = self.state_of("nudge:gpt")
-        {
-            if snap.valid && crate::gpt_adapter::confirm_delivery(&before, &snap.turns, "继续") {
-                self.commit("nudge:gpt", None);
-            } else if unknown_expired(first_unknown_ms, now) {
-                self.commit(
-                    "nudge:gpt",
-                    Some(State::Parked {
-                        before,
-                        first_unknown_ms,
-                        reason: "nudge_unknown".into(),
-                        ack_confirmed: true,
-                    }),
-                );
-            }
+        if !enabled {
             return;
         }
-        let pending = match ch.consumer_info("gpt").await {
+        let eligible = target == "gpt"
+            || self.last_receiver.lock().expect("receiver lock").as_deref() == Some(target);
+        if !eligible {
+            return;
+        }
+        let pending = match ch.consumer_info(target).await {
             Some((p, a)) => p + a > 0,
             None => true,
         };
-        let unknown = self.send_still_running("gpt")
+        // Fresh snapshot and time after the network query.
+        let snap = snapshot.lock().expect("snapshot lock").clone();
+        let now = now_ms();
+        if self.nudge_intent_blocking(target, &snap, heartbeat_ms) {
+            return;
+        }
+        let unknown = self.send_still_running(target)
             || self
                 .states
                 .lock()
                 .expect("states lock")
                 .iter()
                 .any(|(id, s)| {
-                    id.starts_with("gpt:")
+                    id.starts_with(&format!("{target}:"))
                         && matches!(s, State::Unknown { .. } | State::Attempting { .. })
                 });
-        if !crate::nudge::should_nudge(
-            enabled,
-            snap.valid,
-            snap.fresh(now, heartbeat_ms),
-            now,
-            snap.last_changed_at_ms,
-            pending,
-            unknown,
-        ) {
+        let last_nudge = self
+            .last_nudge_ms
+            .lock()
+            .expect("nudge lock")
+            .get(target)
+            .copied()
+            .unwrap_or(0);
+        if now.saturating_sub(last_nudge) < 30_000
+            || !crate::nudge::should_nudge(
+                true,
+                snap.valid,
+                snap.fresh(now, heartbeat_ms),
+                now,
+                snap.last_changed_at_ms,
+                pending,
+                unknown,
+            )
+        {
             return;
         }
         let before = snap.turns.clone();
+        let id = format!("nudge:{target}:{now}");
         if !self.commit(
-            "nudge:gpt",
+            &id,
             Some(State::Attempting {
                 before: before.clone(),
                 started_ms: now,
             }),
         ) {
+            eprintln!("nudge persist failed target={target}");
             return;
         }
-        let g = gpt.clone();
-        let handle = tokio::task::spawn_blocking(move || g.send("继续", &before));
-        let outcome = match tokio::time::timeout(Duration::from_secs(30), handle).await {
-            Ok(Ok(o)) => o,
-            _ => SendOutcome::Unknown("nudge_timeout".into()),
+        self.last_nudge_ms
+            .lock()
+            .expect("nudge lock")
+            .insert(target.to_string(), now);
+        let Some(outcome) = self.send_bounded(target, "继续", &before, gpt, muse).await else {
+            return;
         };
-        eprintln!("nudge gpt outcome={outcome:?}");
+        eprintln!("nudge {target} outcome={outcome:?}");
         match outcome {
             SendOutcome::Delivered(_) => {
-                self.commit("nudge:gpt", None);
+                self.commit(&id, None);
             }
             SendOutcome::Unknown(reason) => {
-                self.commit(
-                    "nudge:gpt",
+                if !self.commit(
+                    &id,
                     Some(State::Unknown {
-                        before: snap.turns,
+                        before,
                         first_unknown_ms: now_ms(),
                         reason,
                     }),
-                );
+                ) {
+                    eprintln!("nudge persist unknown failed target={target}");
+                }
             }
             SendOutcome::Failed(_) => {
-                // Busy/draft/environment: wait for next idle window.
-                self.commit("nudge:gpt", None);
+                self.commit(&id, None);
             }
         }
     }
@@ -505,6 +611,12 @@ impl Runtime {
         }
         if self.send_still_running(target) {
             return DeliverResult::Waiting;
+        }
+        {
+            let snap = snapshot.lock().expect("snapshot lock").clone();
+            if self.nudge_intent_blocking(target, &snap, heartbeat_ms) {
+                return DeliverResult::Waiting;
+            }
         }
         let consumer = match ch.consumer(target).await {
             Ok(c) => c,
@@ -651,43 +763,15 @@ impl Runtime {
                     // Intent not persisted: zero send.
                     return DeliverResult::Error("persist_attempting".into());
                 }
-                let (g, m, b, bf) = (gpt.clone(), muse.clone(), body.clone(), before.clone());
-                let is_gpt = target == "gpt";
-                let mut handle = tokio::task::spawn_blocking(move || {
-                    if is_gpt {
-                        g.send(&b, &bf)
-                    } else {
-                        m.send(&b, &bf)
-                    }
-                });
-                let outcome = match tokio::time::timeout(Duration::from_secs(30), &mut handle).await
-                {
-                    Ok(Ok(o)) => o,
-                    Ok(Err(e)) => SendOutcome::Unknown(format!("send_join:{e}")),
-                    Err(_) => {
-                        // Confirm the original send stopped before any
-                        // new send on this target; other tasks continue.
-                        // Adapter subprocesses are bounded, so this reap
-                        // is short; if it still cannot stop, this
-                        // direction pauses in Attempting reconciliation.
-                        match tokio::time::timeout(Duration::from_secs(10), &mut handle).await {
-                            Ok(joined) => {
-                                joined.unwrap_or(SendOutcome::Unknown("send_join".into()))
-                            }
-                            Err(_) => {
-                                eprintln!("deliver paused target={target} reason=send_not_stopped");
-                                self.pending_sends
-                                    .lock()
-                                    .expect("pending lock")
-                                    .insert(target.to_string(), handle);
-                                return DeliverResult::Waiting;
-                            }
-                        }
-                    }
+                let Some(outcome) = self.send_bounded(target, &body, &before, gpt, muse).await
+                else {
+                    return DeliverResult::Waiting;
                 };
                 match outcome {
                     SendOutcome::Delivered(reason) => {
                         eprintln!("deliver {target} seq={seq} outcome Delivered {reason}");
+                        *self.last_receiver.lock().expect("receiver lock") =
+                            Some(target.to_string());
                         if !self.commit(&id, Some(State::Delivered)) {
                             return DeliverResult::Error("persist_delivered".into());
                         }
@@ -908,6 +992,42 @@ mod tests {
         let back = Runtime::load(PathBuf::from(&name));
         assert_eq!(back.state_of("gpt:1"), Some(State::Delivered));
         let _ = std::fs::remove_file(&name);
+    }
+    #[test]
+    fn nudge_intent_reconcile_and_isolation() {
+        // Unexpired intent blocks; expired parks uniquely; other
+        // target unaffected; confirmed intent clears.
+        let rt = Runtime::load(tmp_state("nudge-intent"));
+        let now = now_ms();
+        assert!(rt.commit(
+            &format!("nudge:gpt:{now}"),
+            Some(State::Unknown {
+                before: vec![],
+                first_unknown_ms: now,
+                reason: "x".into(),
+            }),
+        ));
+        let snap = Snapshot {
+            turns: vec![],
+            observed_at_ms: now,
+            last_changed_at_ms: now,
+            valid: true,
+        };
+        assert!(rt.nudge_intent_blocking("gpt", &snap, 5_000));
+        assert!(!rt.nudge_intent_blocking("muse", &snap, 5_000));
+        let old = now - 31_000;
+        assert!(rt.commit(
+            &format!("nudge:muse:{old}"),
+            Some(State::Attempting {
+                before: vec![],
+                started_ms: old,
+            }),
+        ));
+        assert!(!rt.nudge_intent_blocking("muse", &snap, 5_000));
+        assert!(matches!(
+            rt.state_of(&format!("nudge:muse:{old}")),
+            Some(State::Parked { .. })
+        ));
     }
     #[test]
     fn historical_same_body_protection() {

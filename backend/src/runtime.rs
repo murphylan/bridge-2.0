@@ -2,6 +2,7 @@ use crate::channel::{next_body, Channel};
 use crate::gpt_adapter::{confirm_delivery, GptAdapter, SendOutcome, Turn};
 use crate::heartbeat::Heartbeat;
 use crate::muse_adapter::MuseAdapter;
+use crate::nudge::Nudge;
 use crate::patrol::Patrol;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -15,6 +16,7 @@ pub struct Runtime {
     states: HashMap<String, State>,
     state_file: PathBuf,
     load_failed: bool,
+    nudges: std::collections::HashMap<String, Nudge>,
 }
 impl Runtime {
     pub fn new() -> Self {
@@ -65,6 +67,7 @@ impl Runtime {
             states,
             state_file,
             load_failed,
+            nudges: std::collections::HashMap::new(),
         }
     }
     fn persist(&self) -> bool {

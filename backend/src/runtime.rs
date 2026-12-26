@@ -37,14 +37,14 @@ impl Runtime {
             state_file,
         }
     }
-    fn persist(&self) {
+    fn persist(&self) -> bool {
         let mut out = String::new();
         for (k, v) in &self.states {
             if matches!(v, State::Delivered) {
                 out.push_str(&format!("{k}\tdelivered\n"));
             }
         }
-        let _ = std::fs::write(&self.state_file, out);
+        std::fs::write(&self.state_file, out).is_ok()
     }
     pub async fn run_ticks(
         &mut self,
@@ -71,8 +71,9 @@ impl Runtime {
         };
         let id = msg
             .info()
-            .map(|i| format!("{}:{}", target, i.stream_sequence))
-            .unwrap_or_else(|_| format!("{}:unknown", target));
+            .map(|i| format!("{}:{}", target, i.stream_sequence));
+        let Ok(info) = msg.info() else { return false };
+        let id = format!("{}:{}", target, info.stream_sequence);
         match self.states.get(&id).cloned() {
             Some(State::Delivered) => {
                 if msg.ack().await.is_ok() {

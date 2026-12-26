@@ -48,14 +48,14 @@ impl<B:AxBackend> Sender<B>{
    }
    if Instant::now()>=deadline{return Err(postwrite("prepress_timeout"));}
   }
-  let next=press_handle.unwrap();if !self.pause.is_file(){return Err(postwrite("pause_lost"));}
+  let next=press_handle.unwrap();if Instant::now()>=deadline{return Err(postwrite("prepress_timeout"));}if !self.pause.is_file(){return Err(postwrite("pause_lost"));}
   let _pressed=self.backend.press(&next.handle);
   let deadline=Instant::now()+Duration::from_secs(10);
   loop{
    if Instant::now()>=deadline{break;}
    self.backend.wait(STEP);
    if let Ok(obs)=self.backend.scan(){
-    if self.backend.same_window(&initial.handle,&obs.handle)&&obs.data.session==s.session&&unique_tail(before,&obs.data.rows,message){return Ok(true);}
+    if self.backend.same_window(&initial.handle,&obs.handle)&&obs.data.session==s.session&&unique_tail(&s.rows,&obs.data.rows,message){return Ok(true);}
    }
   }
   Err(postwrite("echo_missing"))

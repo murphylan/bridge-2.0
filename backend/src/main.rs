@@ -33,7 +33,7 @@ async fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-    let mut h = match Heartbeat::start(Duration::from_secs(c.heartbeat_secs)) {
+    let h = match Heartbeat::start(Duration::from_secs(c.heartbeat_secs)) {
         Ok(h) => h,
         Err(e) => {
             eprintln!("{e}");
@@ -47,36 +47,61 @@ async fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     std::mem::forget(lock_file);
+    let hb = std::sync::Arc::new(h);
+    let mut runtime_handle = None;
+    let runtime_token = tokio_util::sync::CancellationToken::new();
     if std::env::var("BRIDGE_RUNTIME").as_deref() == Ok("1") {
         let pause_ok = std::env::var("PM_PAUSE_FILE")
-            .map(|p| std::path::Path::new(&p).is_absolute() && std::path::Path::new(&p).exists())
+            .map(|p| std::path::Path::new(&p).is_absolute() && std::path::Path::new(&p).is_file())
             .unwrap_or(false);
         if !pause_ok {
             eprintln!(
                 "PM_PAUSE_FILE missing or invalid: GPT send will be rejected (prewrite_code=17)"
             );
         }
-        if let Ok(ch) = Channel::connect(&c.nats_url).await {
-            let gpt = GptAdapter::from_env();
-            let muse = MuseAdapter::from_env();
-            tokio::spawn(async move {
-                let hb2 = Heartbeat::start(Duration::from_secs(5)).expect("hb");
-                let mut rt = runtime::Runtime::new();
-                loop {
-                    rt.run_ticks(&hb2, &gpt, &muse, &ch, 1).await;
-                    let _ = rt.deliver_one(&ch, "gpt", &gpt, &muse).await;
-                    let _ = rt.deliver_one(&ch, "muse", &gpt, &muse).await;
+        // Unique Heartbeat shared by patrol + both deliver tasks.
+        // NATS connect failure is degraded, retried each heartbeat;
+        // execution units are created once, after connect succeeds.
+        let hb = hb.clone();
+        let heartbeat_ms = c.heartbeat_secs * 1000;
+        let url = c.nats_url.clone();
+        let token = runtime_token.clone();
+        runtime_handle = Some(tokio::spawn(async move {
+            let gpt = std::sync::Arc::new(GptAdapter::from_env());
+            let muse = std::sync::Arc::new(MuseAdapter::from_env());
+            let rt = std::sync::Arc::new(runtime::Runtime::new());
+            loop {
+                let connected = Channel::connect(&url).await.map_err(|e| e.to_string());
+                match connected {
+                    Ok(ch) => {
+                        let ch = std::sync::Arc::new(ch);
+                        rt.run_ticks(&hb, &gpt, &muse, &ch, 0, heartbeat_ms, token)
+                            .await;
+                        break;
+                    }
+                    Err(e) => {
+                        eprintln!("runtime degraded: channel connect failed url={url} reason={e}");
+                        tokio::time::sleep(Duration::from_millis(heartbeat_ms)).await;
+                    }
                 }
-            });
-        } else {
-            eprintln!("runtime channel connect failed url={}", c.nats_url);
-        }
+            }
+        }));
     }
     let stopped_by_signal = tokio::select! {
         signal = term.recv() => signal.is_some(),
         signal = interrupt.recv() => signal.is_some(),
     };
-    match h.shutdown().await {
+    if let Some(handle) = runtime_handle {
+        // Cancel new ticks; run_ticks joins its four child tasks
+        // after in-flight bounded sends actually exit.
+        runtime_token.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(45), handle).await;
+    }
+    let shutdown = match std::sync::Arc::try_unwrap(hb) {
+        Ok(mut h) => h.shutdown().await,
+        Err(_) => Ok(()),
+    };
+    match shutdown {
         Ok(()) if stopped_by_signal => ExitCode::SUCCESS,
         Ok(()) => {
             eprintln!("signal listener closed");

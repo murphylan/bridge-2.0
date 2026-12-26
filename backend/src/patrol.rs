@@ -2,7 +2,39 @@ use crate::channel::Channel;
 use crate::gpt_adapter::{parse_frames, GptAdapter, SendOutcome, Turn};
 use crate::heartbeat::Heartbeat;
 use crate::muse_adapter::MuseAdapter;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+/// Per-target read-only session snapshot (D01-D05). A failed read
+/// marks it invalid immediately; an empty snapshot is never a
+/// new baseline.
+#[derive(Clone, Default)]
+pub struct Snapshot {
+    pub turns: Vec<Turn>,
+    pub observed_at_ms: u64,
+    pub last_changed_at_ms: u64,
+    pub valid: bool,
+}
+impl Snapshot {
+    pub fn fresh(&self, now: u64, heartbeat_ms: u64) -> bool {
+        self.valid && now.saturating_sub(self.observed_at_ms) <= heartbeat_ms
+    }
+    pub fn observe(&mut self, turns: Vec<Turn>, now: u64) {
+        if !self.valid || turns != self.turns {
+            self.last_changed_at_ms = now;
+        }
+        self.turns = turns;
+        self.observed_at_ms = now;
+        self.valid = true;
+    }
+    pub fn invalidate(&mut self) {
+        self.valid = false;
+    }
+}
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Agent {
     Gpt,
@@ -28,17 +60,19 @@ impl Agent {
         }
     }
 }
+/// Baseline belongs to the source direction: each source
+/// initializes, collects and advances independently (D02).
 pub struct Patrol {
     pub interval: Duration,
     seen: [Vec<String>; 2],
-    initialized: bool,
+    initialized: [bool; 2],
 }
 impl Patrol {
     pub fn new() -> Self {
         Self {
             interval: Duration::from_secs(5),
             seen: [vec![], vec![]],
-            initialized: false,
+            initialized: [false, false],
         }
     }
     fn idx(a: Agent) -> usize {
@@ -56,10 +90,10 @@ impl Patrol {
     pub fn init_baseline(&mut self, gpt: &[Turn], muse: &[Turn]) {
         self.seen[0] = Self::frames(Agent::Gpt, gpt);
         self.seen[1] = Self::frames(Agent::Muse, muse);
-        self.initialized = true;
+        self.initialized = [true, true];
     }
     pub fn new_frames(&self, from: Agent, turns: &[Turn]) -> Vec<String> {
-        if !self.initialized {
+        if !self.initialized[Self::idx(from)] {
             return vec![];
         }
         let cur = Self::frames(from, turns);
@@ -78,6 +112,42 @@ impl Patrol {
     pub fn should_ack(outcome: &SendOutcome) -> bool {
         matches!(outcome, SendOutcome::Delivered(_))
     }
+    /// One source direction. Read failure neither initializes nor
+    /// advances this source and never blocks the other source.
+    pub async fn tick_source(
+        &mut self,
+        agent: Agent,
+        read: Result<Vec<Turn>, String>,
+        ch: &Channel,
+        snapshot: &std::sync::Mutex<Snapshot>,
+    ) -> usize {
+        let turns = match read {
+            Ok(t) => t,
+            Err(e) => {
+                snapshot.lock().unwrap().invalidate();
+                eprintln!("patrol read failed source={} reason={e}", agent.subject());
+                return 0;
+            }
+        };
+        snapshot.lock().unwrap().observe(turns.clone(), now_ms());
+        let idx = Self::idx(agent);
+        if !self.initialized[idx] {
+            self.seen[idx] = Self::frames(agent, &turns);
+            self.initialized[idx] = true;
+            return 0;
+        }
+        let mut published = 0;
+        for body in self.new_frames(agent, &turns) {
+            if ch.publish(agent.other().subject(), &body).await.is_ok() {
+                self.advance(agent, &body);
+                published += 1;
+            } else {
+                eprintln!("patrol publish failed source={}", agent.subject());
+                break;
+            }
+        }
+        published
+    }
     pub async fn tick(
         &mut self,
         _hb: &Heartbeat,
@@ -85,23 +155,19 @@ impl Patrol {
         muse: &MuseAdapter,
         ch: &Channel,
     ) -> usize {
+        let snap = std::sync::Mutex::new(Snapshot::default());
         let mut published = 0;
-        for (agent, turns) in [
-            (Agent::Gpt, gpt.read_session().unwrap_or_default()),
-            (Agent::Muse, muse.history().unwrap_or_default()),
-        ] {
-            if !self.initialized {
-                continue;
-            }
-            for body in self.new_frames(agent, &turns) {
-                if ch.publish(agent.other().subject(), &body).await.is_ok() {
-                    self.advance(agent, &body);
-                    published += 1;
-                } else {
-                    break;
-                }
-            }
-        }
+        published += self
+            .tick_source(
+                Agent::Gpt,
+                gpt.read_session().map_err(|e| e.to_string()),
+                ch,
+                &snap,
+            )
+            .await;
+        published += self
+            .tick_source(Agent::Muse, muse.history(), ch, &snap)
+            .await;
         published
     }
     pub async fn run(
@@ -115,14 +181,12 @@ impl Patrol {
         let mut rx = hb.subscribe().expect("heartbeat");
         let mut total = 0;
         for _ in 0..ticks {
-            if rx.recv().await.is_err() {
-                break;
-            }
-            if !self.initialized {
-                if let (Ok(g), Ok(m)) = (gpt.read_session(), muse.history()) {
-                    self.init_baseline(&g, &m);
+            loop {
+                match rx.recv().await {
+                    Ok(_) => break,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return total,
                 }
-                continue;
             }
             total += self.tick(hb, gpt, muse, ch).await;
             let _ = self.channel_ok(ch).await;
@@ -155,5 +219,27 @@ mod tests {
         assert_eq!(p.new_frames(Agent::Gpt, &cur), vec!["old".to_string()]);
         p.advance(Agent::Gpt, "old");
         assert!(p.new_frames(Agent::Gpt, &cur).is_empty());
+    }
+    #[test]
+    fn source_baseline_independent() {
+        // D02: one source uninitialized must not block the other.
+        let mut p = Patrol::new();
+        let hist = vec![turn("BRIDGE-BEGIN-MUSE\nold\nBRIDGE-END-MUSE")];
+        p.seen[0] = Patrol::frames(Agent::Gpt, &hist);
+        p.initialized[0] = true;
+        let cur = vec![
+            turn("BRIDGE-BEGIN-MUSE\nold\nBRIDGE-END-MUSE"),
+            turn("BRIDGE-BEGIN-MUSE\nnew\nBRIDGE-END-MUSE"),
+        ];
+        assert_eq!(p.new_frames(Agent::Gpt, &cur), vec!["new".to_string()]);
+        assert!(p.new_frames(Agent::Muse, &cur).is_empty());
+        let mut s = Snapshot::default();
+        assert!(!s.fresh(1000, 5000));
+        s.observe(hist, 1000);
+        assert!(s.fresh(6000, 5000));
+        assert!(!s.fresh(6001, 5000));
+        assert_eq!(s.last_changed_at_ms, 1000);
+        s.invalidate();
+        assert!(!s.fresh(1000, 5000));
     }
 }

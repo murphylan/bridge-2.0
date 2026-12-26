@@ -16,7 +16,7 @@
 ## 7 方法级设计基线
 - Heartbeat：Tokio interval/broadcast，默认5秒，start/subscribe/status/shutdown；跳过过期 tick，独立订阅，无持久化。
 - Adapter：read/send/confirm_delivery/status；GPT AX 静态文本最后5 turn，不滚动抢焦点；Muse CLI。校验会话、busy、空草稿、写入回读、单次发送、fresh_echo。未知不盲重发。授权继承既有合法方式，实际替代实现待验证。
-- Message Channel：publish/consume/deliver/status；JetStream 每目标独立 FIFO，持久化、显式 ACK、max_ack_pending=1；先记录发送意图，实际确认后记录结果再 ACK；不确定先核实，另一目标独立。不建第二队列或 GitHub 自动备援。
+- Message Channel：publish/consume/deliver/status；JetStream 每目标独立 FIFO，持久化、显式 ACK、max_ack_pending=1；先记录发送意图，实际确认后记录 Delivered 再 ACK；Unknown 按 [F02 最新通信容错裁决](features/F02-PATROL.md) 默认30秒有界只读对账，未确认则持久化隔离状态/原因再 ACK，消费处置不代表送达，终态重投只补 ACK。巡检及两目标独立有界推进，单条异常不得永久阻塞队头，局部故障降级且可见；不建第二队列或 GitHub 自动备援。
 - PM：patrol_agent/patrol_channel/check_nudge/set_mode；巡检 Agent 与消息通道，后者只读；V3 独立行帧，启动不追溯，成功发布后推进基线。off/patrol/patrol+nudge 热切换；已送达无回复30秒催办“继续”，最多10次，关闭或闭环取消，不按任务阶段判断。
 - Shell：discover_tools/validate/execute/terminate/status；project_id 解析注册目录，不接受任意 cwd；结构化 argv、受控命令、必要环境、超时进程组终止、并发读取输出、截断、去重、真实退出码；结果通过 MC，未知不重执行。无累计预算或独立设置模块。
 - Task：create/get/list/update/update_check/metrics；Pending/InProgress/Completed/Cancelled，DoR/DoD 灵活约定，允许新增修改合并拆分取消，不设固定转换及依赖门禁；历史完成记录保留，新缺陷另建任务。SQLite tasks/task_checks，必要 message_deliveries/shell_executions；无 task_stage_history。

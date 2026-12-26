@@ -1,5 +1,6 @@
 use crate::gpt_adapter::{confirm_delivery, SendOutcome, Turn};
-use std::process::Command;
+use std::os::unix::process::CommandExt;
+use std::process::{Command, Stdio};
 /// Muse Adapter (0206): proven muse-cli protocol
 ///   <cli> status  --thread <session>
 ///   <cli> history --thread <session> --limit 50
@@ -22,29 +23,103 @@ impl MuseAdapter {
         }
     }
     fn run(&self, op: &str, extra: &[&str]) -> Result<String, String> {
+        let secs = if op == "send" { 22 } else { 5 };
+        self.run_bounded(op, extra, secs)
+    }
+    /// Bounded subprocess (D05): timeout kills and reaps the
+    /// whole process group.
+    fn run_bounded(&self, op: &str, extra: &[&str], timeout_secs: u64) -> Result<String, String> {
+        use std::io::Read;
+        use std::os::unix::process::CommandExt;
         if self.cli.is_empty() || self.session_id.trim().is_empty() {
             return Err("identity".into());
         }
-        let out = Command::new(&self.cli[0])
+        let mut child = Command::new(&self.cli[0])
             .args(&self.cli[1..])
             .args([op, "--thread", &self.session_id])
             .args(extra)
-            .output()
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()
             .map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            return Err(format!("exit={:?}", out.status.code()));
+        let pid = child.id();
+        let mut stdout = child.stdout.take().ok_or("stdout")?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = stdout.read_to_string(&mut buf);
+            let _ = tx.send(buf);
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(s)) => break s,
+                Ok(None) if std::time::Instant::now() >= deadline => {
+                    let _ = Command::new("kill")
+                        .args(["-KILL", &format!("-{pid}")])
+                        .status();
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("timeout".into());
+                }
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+                Err(e) => return Err(e.to_string()),
+            }
+        };
+        if !status.success() {
+            return Err(format!("exit={:?}", status.code()));
         }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+            .map_err(|_| "stdout_timeout".to_string())
     }
     pub fn status_ok(&self) -> bool {
         if self.cli.is_empty() || self.session_id.trim().is_empty() {
             return false;
         }
+        // status+threads share one 5s absolute budget; stdout is
+        // drained concurrently so a full pipe cannot block exit.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let run = |op: &str| {
-            Command::new(&self.cli[0])
+            use std::io::Read;
+            let mut child = Command::new(&self.cli[0])
                 .args(&self.cli[1..])
                 .arg(op)
-                .output()
+                .stdout(Stdio::piped())
+                .process_group(0)
+                .spawn()?;
+            let mut stdout = child.stdout.take().expect("stdout");
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = stdout.read_to_end(&mut buf);
+                let _ = tx.send(buf);
+            });
+            let status = loop {
+                match child.try_wait()? {
+                    Some(s) => break s,
+                    None if std::time::Instant::now() >= deadline => {
+                        let _ = Command::new("kill")
+                            .args(["-KILL", &format!("-{}", child.id())])
+                            .status();
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "status_timeout",
+                        ));
+                    }
+                    None => std::thread::sleep(std::time::Duration::from_millis(50)),
+                }
+            };
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let out = rx
+                .recv_timeout(remaining.max(std::time::Duration::from_millis(100)))
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "stdout"))?;
+            Ok(std::process::Output {
+                status,
+                stdout: out,
+                stderr: vec![],
+            })
         };
         let Ok(out) = run("status") else { return false };
         if !out.status.success() {
@@ -69,25 +144,28 @@ impl MuseAdapter {
             .any(|t| t["session_id"].as_str() == Some(self.session_id.as_str()))
     }
     pub fn history(&self) -> Result<Vec<Turn>, String> {
-        let raw = self.run("history", &["--limit", "50"])?;
+        self.history_bounded(5)
+    }
+    fn history_bounded(&self, secs: u64) -> Result<Vec<Turn>, String> {
+        let raw = self.run_bounded("history", &["--limit", "50"], secs)?;
         parse_history(&raw)
     }
-    pub fn send(&self, body: &str) -> SendOutcome {
+    pub fn send(&self, body: &str, before: &[Turn]) -> SendOutcome {
+        // Absolute 30s budget starts before status checks.
+        let started = std::time::Instant::now();
         if body.trim().is_empty() || !self.status_ok() {
             return SendOutcome::Failed("identity".into());
         }
-        let before = match self.history() {
-            Ok(h) => h,
-            Err(e) => return SendOutcome::Failed(e),
-        };
         let mut extra = vec!["--wait", "15"];
         if body.starts_with('-') {
             extra.push("--");
         }
         extra.push(body);
         match self.run("send", &extra) {
-            Ok(_) => match self.history() {
-                Ok(after) if confirm_delivery(&before, &after, body) => {
+            Ok(_) => match self
+                .history_bounded(30u64.saturating_sub(started.elapsed().as_secs()).max(1))
+            {
+                Ok(after) if confirm_delivery(before, &after, body) => {
                     SendOutcome::Delivered("history_fresh_echo".into())
                 }
                 _ => SendOutcome::Unknown("no_history_echo".into()),
@@ -134,6 +212,6 @@ mod tests {
             cli: vec![],
             session_id: String::new(),
         };
-        assert!(matches!(a.send("hi"), SendOutcome::Failed(_)));
+        assert!(matches!(a.send("hi", &[]), SendOutcome::Failed(_)));
     }
 }

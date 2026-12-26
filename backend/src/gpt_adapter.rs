@@ -105,8 +105,6 @@ pub fn classify(echo: bool, strong: bool, reread: bool, proof: String) -> SendOu
     else if echo { SendOutcome::Unknown(proof) }
     else { SendOutcome::Unknown("no_echo".into()) }
 }
-#[derive(Debug, PartialEq)]
-pub enum SendOutcome { Delivered(String), Unknown(String), Failed(String) }
 pub fn classify(echo: bool, strong: bool, reread: bool, proof: String) -> SendOutcome {
     if echo && (strong || reread) { SendOutcome::Delivered(proof) }
     else if echo { SendOutcome::Unknown(proof) }
@@ -174,12 +172,6 @@ mod tests {
             Err(AdapterError::Busy)
         );
         assert!(check_send(AdapterState::Idle, "", "x", "x").is_ok());
-    }
-    #[test]
-    fn tri_state() {
-        assert_eq!(classify(true, true, false, "full_history".into()), SendOutcome::Delivered("full_history".into()));
-        assert_eq!(classify(true, false, false, "weak_native".into()), SendOutcome::Unknown("weak_native".into()));
-        assert_eq!(classify(true, false, true, "weak_native".into()), SendOutcome::Delivered("weak_native".into()));
     }
     #[test]
     fn tri_state() {

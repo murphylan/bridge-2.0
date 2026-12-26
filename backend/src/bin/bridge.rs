@@ -144,7 +144,9 @@ fn spawn_logged(cmd: &mut Command, log: &PathBuf) -> Option<u32> {
     cmd.stdin(Stdio::null()).stdout(f).stderr(f2);
     cmd.spawn().ok().map(|ch| ch.id())
 }
-fn start(c: &Config) -> ExitCode {
+fn cmd_lock(c:&Config)->Option<PathBuf>{let _=fs::create_dir_all(&c.data_dir);let p=c.data_dir.join("cli.lock");match fs::OpenOptions::new().write(true).create_new(true).open(&p){Ok(_)=>Some(p),Err(_)=>None}}
+fn start(c: &Config) -> ExitCode { let _lock=match cmd_lock(c){Some(p)=>p,None=>{eprintln!("another CLI command running");return ExitCode::FAILURE}}; let r=start_inner(c); let _=fs::remove_file(&_lock); r }
+fn start_inner(c: &Config) -> ExitCode { if c.services.nats_bin.is_none()||c.services.node_bin.is_none()||c.services.web_dir.is_none(){eprintln!("services config incomplete");return ExitCode::FAILURE}
     for s in svcs(c) {
         match state(c, &s) {
             St::Unmanaged | St::Unknown => {
@@ -296,7 +298,8 @@ fn start(c: &Config) -> ExitCode {
     }
     status(c)
 }
-fn stop(c: &Config) -> ExitCode {
+fn stop(c: &Config) -> ExitCode { let _lock=match cmd_lock(c){Some(p)=>p,None=>{eprintln!("another CLI command running");return ExitCode::FAILURE}}; let r=stop_inner(c); let _=fs::remove_file(&_lock); r }
+fn stop_inner(c: &Config) -> ExitCode {
     let list = svcs(c);
     for s in &list {
         if matches!(state(c, s), St::Unmanaged | St::Unknown) {

@@ -17,7 +17,7 @@ fn unique_tail(before:&[Row],obs:&[Row],m:&str)->bool{let old:Vec<&str>=before.i
 fn postwrite(reason:&str)->i32{println!("{}",json!({"postwrite_check":reason}));16}
 struct Sender<B>{backend:B,pause:PathBuf}
 impl<B:AxBackend> Sender<B>{
- fn send_message(&mut self,message:&str,before:&[Row])->Result<bool,i32>{
+ fn send_message(&mut self,message:&str,before:&[Row])->Result<bool,i32>{let total_deadline=Instant::now()+Duration::from_secs(22);
   if strip(message).is_empty()||before.is_empty(){return Err(31);}
   if !self.pause.is_file(){return Err(17);}
   let initial=self.backend.scan()?;let s=&initial.data;
@@ -27,11 +27,11 @@ impl<B:AxBackend> Sender<B>{
   let draft=s.draft.as_deref().ok_or(33)?;
   if !strip(draft).is_empty(){return Err(34);}
   if !s.rows.ends_with(before)||!self.backend.current_window(&initial.handle){return Err(32);}
-  let total_deadline=Instant::now()+Duration::from_secs(22);let before_echoes=echo_count(&s.rows,message);
+  let before_echoes=echo_count(&s.rows,message);
   if !self.pause.is_file(){return Err(17);}
   if !self.backend.set_value(&initial.handle,message){return Err(postwrite("input_failed"));}
   // 8s prepress recovery: rescan same window/session/draft, press once.
-  let deadline=Instant::now()+Duration::from_secs(8);
+  let deadline=std::cmp::min(Instant::now()+Duration::from_secs(8),total_deadline);
   let mut press_handle=None;
   loop{
    self.backend.wait(STEP);

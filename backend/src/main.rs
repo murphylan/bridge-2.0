@@ -1,5 +1,9 @@
+use bridge_backend::channel::Channel;
 use bridge_backend::config::Config;
+use bridge_backend::gpt_adapter::GptAdapter;
 use bridge_backend::heartbeat::Heartbeat;
+use bridge_backend::muse_adapter::MuseAdapter;
+use bridge_backend::runtime;
 use std::process::ExitCode;
 use std::time::Duration;
 #[tokio::main]
@@ -37,6 +41,20 @@ async fn main() -> ExitCode {
         }
     };
     println!("bridge-backend api={} web={}", c.api_port, c.web_port);
+    if std::env::var("BRIDGE_RUNTIME").as_deref() == Ok("1") {
+        if let Ok(ch) = Channel::connect(&c.nats_url).await {
+            let gpt = GptAdapter::from_env();
+            let muse = MuseAdapter::from_env();
+            tokio::spawn(async move {
+                let hb2 = Heartbeat::start(Duration::from_secs(5)).expect("hb");
+                loop {
+                    runtime::run_ticks(&hb2, &gpt, &muse, &ch, 1).await;
+                    let _ = runtime::deliver_one(&ch, "gpt", &gpt, &muse).await;
+                    let _ = runtime::deliver_one(&ch, "muse", &gpt, &muse).await;
+                }
+            });
+        }
+    }
     let stopped_by_signal = tokio::select! {
         signal = term.recv() => signal.is_some(),
         signal = interrupt.recv() => signal.is_some(),

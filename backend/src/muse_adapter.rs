@@ -1,86 +1,112 @@
-use crate::gpt_adapter::SendOutcome;
-use std::io::Write;
-use std::process::{Command, Stdio};
-/// Muse Adapter (0206): reuse validated muse-cli session channel.
-/// Identity = configured session id; delivery proof = exact fresh echo
-/// of the sent body in CLI output, otherwise Unknown (never resend).
+use crate::gpt_adapter::{confirm_delivery, SendOutcome, Turn};
+use std::process::Command;
+/// Muse Adapter (0206): proven muse-cli protocol
+///   <cli> status  --thread <session>
+///   <cli> history --thread <session> --limit 50
+///   <cli> send    --thread <session> --wait 15 [--] <body>
+/// Delivered only when target-session history gains the exact body;
+/// CLI stdout echo is never delivery evidence. Unknown never resends.
 pub struct MuseAdapter {
-    pub cli_cmd: String,
+    pub cli: Vec<String>,
     pub session_id: String,
 }
 impl MuseAdapter {
     pub fn from_env() -> Self {
         Self {
-            cli_cmd: std::env::var("BRIDGE_MUSE_CLI_CMD").unwrap_or_default(),
+            cli: std::env::var("BRIDGE_MUSE_CLI_CMD")
+                .unwrap_or_default()
+                .split_whitespace()
+                .map(String::from)
+                .collect(),
             session_id: std::env::var("BRIDGE_MUSE_CLI_SESSION_ID").unwrap_or_default(),
         }
     }
-    pub fn identity_ok(&self) -> bool {
-        !self.cli_cmd.is_empty() && self.session_id.len() >= 8
+    fn run(&self, op: &str, extra: &[&str]) -> Result<String, String> {
+        if self.cli.is_empty() || self.session_id.trim().is_empty() {
+            return Err("identity".into());
+        }
+        let out = Command::new(&self.cli[0])
+            .args(&self.cli[1..])
+            .args([op, "--thread", &self.session_id])
+            .args(extra)
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(format!("exit={:?}", out.status.code()));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+    pub fn status_ok(&self) -> bool {
+        self.run("status", &[])
+            .map(|s| s.contains(&self.session_id))
+            .unwrap_or(false)
+    }
+    pub fn history(&self) -> Result<Vec<Turn>, String> {
+        let raw = self.run("history", &["--limit", "50"])?;
+        parse_history(&raw)
     }
     pub fn send(&self, body: &str) -> SendOutcome {
-        if !self.identity_ok() || body.trim().is_empty() {
+        if body.trim().is_empty() || !self.status_ok() {
             return SendOutcome::Failed("identity".into());
         }
-        let mut child = match Command::new("sh")
-            .arg("-c")
-            .arg(&self.cli_cmd)
-            .env("BRIDGE_MUSE_CLI_SESSION_ID", &self.session_id)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-        {
-            Ok(c) => c,
-            Err(e) => return SendOutcome::Failed(e.to_string()),
+        let before = match self.history() {
+            Ok(h) => h,
+            Err(e) => return SendOutcome::Failed(e),
         };
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(body.as_bytes());
+        let mut extra = vec!["--wait", "15"];
+        if body.starts_with('-') {
+            extra.push("--");
         }
-        match child.wait_with_output() {
-            Ok(out) if out.status.success() => {
-                let text = String::from_utf8_lossy(&out.stdout);
-                if text.lines().any(|l| l.trim() == body.trim()) {
-                    SendOutcome::Delivered("fresh_echo".into())
-                } else {
-                    SendOutcome::Unknown("no_fresh_echo".into())
+        extra.push(body);
+        match self.run("send", &extra) {
+            Ok(_) => match self.history() {
+                Ok(after) if confirm_delivery(&before, &after, body) => {
+                    SendOutcome::Delivered("history_fresh_echo".into())
                 }
-            }
-            Ok(out) => SendOutcome::Unknown(format!("exit={:?}", out.status.code())),
-            Err(e) => SendOutcome::Unknown(e.to_string()),
+                _ => SendOutcome::Unknown("no_history_echo".into()),
+            },
+            Err(e) => SendOutcome::Unknown(e),
         }
     }
+}
+pub fn parse_history(raw: &str) -> Result<Vec<Turn>, String> {
+    let v: serde_json::Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+    let list = v
+        .as_array()
+        .cloned()
+        .or_else(|| {
+            ["messages", "entries", "history", "items"]
+                .iter()
+                .find_map(|k| v[*k].as_array().cloned())
+        })
+        .ok_or("history_shape")?;
+    Ok(list
+        .iter()
+        .map(|m| Turn {
+            role: m["role"].as_str().unwrap_or_default().into(),
+            text: m["text"]
+                .as_str()
+                .or_else(|| m["content"].as_str())
+                .unwrap_or_default()
+                .into(),
+        })
+        .collect())
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn identity() {
-        assert!(!MuseAdapter {
-            cli_cmd: String::new(),
-            session_id: String::new()
-        }
-        .identity_ok());
-        assert!(MuseAdapter {
-            cli_cmd: "cat".into(),
-            session_id: "12345678".into()
-        }
-        .identity_ok());
+    fn parse() {
+        let h = parse_history(r#"[{"role":"user","text":"hi"}]"#).unwrap();
+        assert_eq!(h.len(), 1);
+        assert!(parse_history("not json").is_err());
     }
     #[test]
-    fn echo_delivered() {
+    fn identity_failed() {
         let a = MuseAdapter {
-            cli_cmd: "cat".into(),
-            session_id: "12345678".into(),
+            cli: vec![],
+            session_id: String::new(),
         };
-        assert_eq!(a.send("hello"), SendOutcome::Delivered("fresh_echo".into()));
-    }
-    #[test]
-    fn no_echo_unknown() {
-        let a = MuseAdapter {
-            cli_cmd: "true".into(),
-            session_id: "12345678".into(),
-        };
-        assert!(matches!(a.send("hello"), SendOutcome::Unknown(_)));
+        assert!(matches!(a.send("hi"), SendOutcome::Failed(_)));
     }
 }

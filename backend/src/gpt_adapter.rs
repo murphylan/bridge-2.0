@@ -87,23 +87,47 @@ pub struct GptAdapter {
 }
 fn run_worker(bin: &PathBuf, bundle: &str, input: &str) -> Result<String, AdapterError> {
     let mut child = Command::new(bin)
-        .env("BRIDGE_GPT_BUNDLE_ID", bundle).env("PM_PAUSE_FILE", std::env::var("PM_PAUSE_FILE").unwrap_or_default()).env("PM_PAUSE_FILE", std::env::var("PM_PAUSE_FILE").unwrap_or_default())
+        .env("BRIDGE_GPT_BUNDLE_ID", bundle)
+        .env(
+            "PM_PAUSE_FILE",
+            std::env::var("PM_PAUSE_FILE").unwrap_or_default(),
+        )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
         .map_err(|_| AdapterError::Unknown)?;
-    child.stdin.take().ok_or(AdapterError::Unknown)?.write_all(input.as_bytes()).map_err(|_| AdapterError::Unknown)?;
-    let out = child.wait_with_output().map_err(|_| AdapterError::Unknown)?;
+    child
+        .stdin
+        .take()
+        .ok_or(AdapterError::Unknown)?
+        .write_all(input.as_bytes())
+        .map_err(|_| AdapterError::Unknown)?;
+    let out = child
+        .wait_with_output()
+        .map_err(|_| AdapterError::Unknown)?;
     let text = String::from_utf8(out.stdout).map_err(|_| AdapterError::Unknown)?;
-    if !out.status.success() { return Err(AdapterError::WorkerFailed(out.status.code().unwrap_or(-1), text)); }
+    if !out.status.success() {
+        return Err(AdapterError::WorkerFailed(
+            out.status.code().unwrap_or(-1),
+            text,
+        ));
+    }
     Ok(text)
 }
 #[derive(Debug, PartialEq)]
-pub enum SendOutcome { Delivered(String), Unknown(String), Failed(String) }
+pub enum SendOutcome {
+    Delivered(String),
+    Unknown(String),
+    Failed(String),
+}
 pub fn classify(echo: bool, strong: bool, reread: bool, proof: String) -> SendOutcome {
-    if echo && (strong || reread) { SendOutcome::Delivered(proof) }
-    else if echo { SendOutcome::Unknown(proof) }
-    else { SendOutcome::Unknown("no_echo".into()) }
+    if echo && (strong || reread) {
+        SendOutcome::Delivered(proof)
+    } else if echo {
+        SendOutcome::Unknown(proof)
+    } else {
+        SendOutcome::Unknown("no_echo".into())
+    }
 }
 impl GptAdapter {
     pub fn from_env() -> Self {
@@ -111,40 +135,75 @@ impl GptAdapter {
         Self {
             ax_bin: PathBuf::from(&dir).join("bridge-ax"),
             sender_bin: PathBuf::from(&dir).join("bridge-gpt-send"),
-            bundle_id: std::env::var("BRIDGE_GPT_BUNDLE_ID").unwrap_or_else(|_| "com.openai.codex".into()),
+            bundle_id: std::env::var("BRIDGE_GPT_BUNDLE_ID")
+                .unwrap_or_else(|_| "com.openai.codex".into()),
         }
     }
     pub fn read_session(&self) -> Result<Vec<Turn>, AdapterError> {
-        if self.bundle_id.split('.').count() < 2 { return Err(AdapterError::Unknown); }
+        if self.bundle_id.split('.').count() < 2 {
+            return Err(AdapterError::Unknown);
+        }
         let raw = run_worker(&self.ax_bin, &self.bundle_id, "{}")?;
-        let rows: Vec<serde_json::Value> = serde_json::from_str(&raw).map_err(|_| AdapterError::Unknown)?;
-        if rows.is_empty() { return Err(AdapterError::Unknown); }
-        Ok(rows.iter().map(|r| Turn {
-            role: r["role"].as_str().unwrap_or_default().into(),
-            text: r["text"].as_str().unwrap_or_default().into(),
-        }).collect())
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_str(&raw).map_err(|_| AdapterError::Unknown)?;
+        if rows.is_empty() {
+            return Err(AdapterError::Unknown);
+        }
+        Ok(rows
+            .iter()
+            .map(|r| Turn {
+                role: r["role"].as_str().unwrap_or_default().into(),
+                text: r["text"].as_str().unwrap_or_default().into(),
+            })
+            .collect())
     }
     pub fn send(&self, body: &str) -> SendOutcome {
-        let before = match self.read_session() { Ok(b) => b, Err(_) => return SendOutcome::Failed("read_session".into()) };
-        if recent_turns(&before).iter().any(|t| t.role == "user" && t.text.contains(body)) {
+        let before = match self.read_session() {
+            Ok(b) => b,
+            Err(_) => return SendOutcome::Failed("read_session".into()),
+        };
+        if recent_turns(&before)
+            .iter()
+            .any(|t| t.role == "user" && t.text.contains(body))
+        {
             return SendOutcome::Unknown("already_in_recent".into());
         }
         let req = serde_json::json!({"send": body, "before": before.iter().map(|t| serde_json::json!({"role": t.role, "text": t.text})).collect::<Vec<_>>()});
         match run_worker(&self.sender_bin, &self.bundle_id, &req.to_string()) {
             Ok(raw) => {
                 let receipt: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
-                let proof = receipt["ledger_echo_proof"].as_str().unwrap_or("none").to_string();
+                let proof = receipt["ledger_echo_proof"]
+                    .as_str()
+                    .unwrap_or("none")
+                    .to_string();
                 let strong = receipt["ledger_fresh_echo"].as_bool() == Some(true);
-                let reread = self.read_session().map(|a| confirm_delivery(&before, &a, body)).unwrap_or(false);
-                classify(receipt["sent"].as_bool() == Some(true) && receipt["echo_confirmed"].as_bool() == Some(true), strong, reread, proof)
+                let reread = self
+                    .read_session()
+                    .map(|a| confirm_delivery(&before, &a, body))
+                    .unwrap_or(false);
+                classify(
+                    receipt["sent"].as_bool() == Some(true)
+                        && receipt["echo_confirmed"].as_bool() == Some(true),
+                    strong,
+                    reread,
+                    proof,
+                )
             }
-            Err(AdapterError::WorkerFailed(code, _)) if matches!(code, 12 | 17 | 30 | 31 | 32 | 33 | 34) => {
+            Err(AdapterError::WorkerFailed(code, _))
+                if matches!(code, 12 | 17 | 30 | 31 | 32 | 33 | 34) =>
+            {
                 SendOutcome::Failed(format!("prewrite_code={code}"))
             }
             Err(e) => {
-                if self.read_session().map(|a| confirm_delivery(&before, &a, body)).unwrap_or(false) {
+                if self
+                    .read_session()
+                    .map(|a| confirm_delivery(&before, &a, body))
+                    .unwrap_or(false)
+                {
                     SendOutcome::Delivered("reread".into())
-                } else { SendOutcome::Unknown(e.to_string()) }
+                } else {
+                    SendOutcome::Unknown(e.to_string())
+                }
             }
         }
     }
@@ -170,9 +229,26 @@ mod tests {
     }
     #[test]
     fn tri_state() {
-        assert_eq!(classify(true, true, false, "full_history".into()), SendOutcome::Delivered("full_history".into()));
-        assert_eq!(classify(true, false, false, "weak_native".into()), SendOutcome::Unknown("weak_native".into()));
-        assert_eq!(classify(true, false, true, "weak_native".into()), SendOutcome::Delivered("weak_native".into()));
+        assert_eq!(
+            classify(true, true, false, "full_history".into()),
+            SendOutcome::Delivered("full_history".into())
+        );
+        assert_eq!(
+            classify(true, false, false, "weak_native".into()),
+            SendOutcome::Unknown("weak_native".into())
+        );
+        assert_eq!(
+            classify(true, false, true, "weak_native".into()),
+            SendOutcome::Delivered("weak_native".into())
+        );
+    }
+    #[test]
+    fn historical_same_body_not_delivered() {
+        let t = vec![Turn {
+            role: "user".into(),
+            text: "same".into(),
+        }];
+        assert!(!confirm_delivery(&t, &t, "same"));
     }
     #[test]
     fn echo() {

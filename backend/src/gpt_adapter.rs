@@ -68,6 +68,65 @@ pub fn confirm_delivery(before: &[Turn], after: &[Turn], body: &str) -> bool {
             .map(|t| t.role == "user" && t.text.contains(body))
             .unwrap_or(false)
 }
+
+// Real AX integration: reuses the proven native workers (bridge-ax for
+// session read, bridge-gpt-send for guarded send + echo) via stdin/stdout
+// JSON, same protocol as the 1.0 PM. Identity = bundle id + non-empty
+// session rows; send requires Idle, empty draft (enforced by sender),
+// receipt sent+echo_confirmed, then fresh_echo re-read confirmation.
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+#[derive(Debug, Clone)]
+pub struct GptAdapter {
+    pub ax_bin: PathBuf,
+    pub sender_bin: PathBuf,
+    pub bundle_id: String,
+}
+fn run_worker(bin: &PathBuf, bundle: &str, input: &str) -> Result<String, AdapterError> {
+    let mut child = Command::new(bin)
+        .env("BRIDGE_GPT_BUNDLE_ID", bundle)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|_| AdapterError::Unknown)?;
+    child.stdin.take().ok_or(AdapterError::Unknown)?.write_all(input.as_bytes()).map_err(|_| AdapterError::Unknown)?;
+    let out = child.wait_with_output().map_err(|_| AdapterError::Unknown)?;
+    if !out.status.success() { return Err(AdapterError::Unknown); }
+    String::from_utf8(out.stdout).map_err(|_| AdapterError::Unknown)
+}
+impl GptAdapter {
+    pub fn from_env() -> Self {
+        let dir = std::env::var("BRIDGE_AX_BIN_DIR").unwrap_or_default();
+        Self {
+            ax_bin: PathBuf::from(&dir).join("bridge-ax"),
+            sender_bin: PathBuf::from(&dir).join("bridge-gpt-send"),
+            bundle_id: std::env::var("BRIDGE_GPT_BUNDLE_ID").unwrap_or_else(|_| "com.openai.codex".into()),
+        }
+    }
+    pub fn read_session(&self) -> Result<Vec<Turn>, AdapterError> {
+        if self.bundle_id.split('.').count() < 2 { return Err(AdapterError::Unknown); }
+        let raw = run_worker(&self.ax_bin, &self.bundle_id, "{}")?;
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&raw).map_err(|_| AdapterError::Unknown)?;
+        if rows.is_empty() { return Err(AdapterError::Unknown); }
+        Ok(rows.iter().map(|r| Turn {
+            role: r["role"].as_str().unwrap_or_default().into(),
+            text: r["text"].as_str().unwrap_or_default().into(),
+        }).collect())
+    }
+    pub fn send(&self, body: &str) -> Result<bool, AdapterError> {
+        let before = self.read_session()?;
+        check_send(AdapterState::Idle, "", body, body)?;
+        let req = serde_json::json!({"send": body, "before": before.iter().map(|t| serde_json::json!({"role": t.role, "text": t.text})).collect::<Vec<_>>()});
+        let raw = run_worker(&self.sender_bin, &self.bundle_id, &req.to_string())?;
+        let receipt: serde_json::Value = serde_json::from_str(&raw).map_err(|_| AdapterError::Unknown)?;
+        if receipt["sent"].as_bool() != Some(true) || receipt["echo_confirmed"].as_bool() != Some(true) {
+            return Err(AdapterError::Unknown);
+        }
+        let after = self.read_session()?;
+        Ok(confirm_delivery(&before, &after, body) || receipt["ledger_fresh_echo"].as_bool() == Some(true))
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

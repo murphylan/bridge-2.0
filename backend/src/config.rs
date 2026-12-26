@@ -1,5 +1,21 @@
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct Services {
+    pub nats_bin: Option<PathBuf>,
+    pub nats_store_dir: Option<PathBuf>,
+    pub node_bin: Option<PathBuf>,
+    pub web_dir: Option<PathBuf>,
+    pub state_file: Option<PathBuf>,
+    pub runtime_enabled: Option<bool>,
+    pub nudge_enabled: Option<bool>,
+    pub ax_bin_dir: Option<PathBuf>,
+    pub gpt_bundle_id: Option<String>,
+    pub muse_cli_cmd: Option<String>,
+    pub muse_session_id: Option<String>,
+    pub pm_pause_file: Option<PathBuf>,
+    pub api_token_file: Option<PathBuf>,
+}
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct Config {
     pub data_dir: PathBuf,
@@ -7,6 +23,8 @@ pub struct Config {
     pub web_port: u16,
     pub nats_url: String,
     pub heartbeat_secs: u64,
+    #[serde(default)]
+    pub services: Services,
 }
 #[derive(Debug, Default, Deserialize)]
 struct ConfigOverrides {
@@ -15,6 +33,7 @@ struct ConfigOverrides {
     web_port: Option<u16>,
     nats_url: Option<String>,
     heartbeat_secs: Option<u64>,
+    services: Option<Services>,
 }
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -32,10 +51,32 @@ impl Config {
             std::env::var_os("HOME").map(PathBuf::from),
         )
     }
+    // Match the CLI and Backend: explicit config must exist; otherwise
+    // consult the stable default location before falling back to base defaults.
+    pub fn effective_path() -> Result<Option<PathBuf>, ConfigError> {
+        if let Some(p) = std::env::var_os("BRIDGE_CONFIG") {
+            return Ok(Some(std::fs::canonicalize(PathBuf::from(p))?));
+        }
+        let p = Self::defaults()?.data_dir.join("bridge.toml");
+        if p.try_exists()? { Ok(Some(std::fs::canonicalize(p)?)) } else { Ok(None) }
+    }
+    pub fn load_effective() -> Result<Self, ConfigError> {
+        match Self::effective_path()? {
+            Some(p) => Self::load(&p),
+            None => Self::defaults(),
+        }
+    }
+    pub fn managed_nats_port(&self) -> Result<u16, ConfigError> {
+        let port = self.nats_url.strip_prefix("nats://127.0.0.1:")
+            .or_else(|| self.nats_url.strip_prefix("nats://localhost:"))
+            .and_then(|s| s.parse::<u16>().ok())
+            .filter(|p| *p != 0 && *p != self.api_port && *p != self.web_port)
+            .ok_or_else(|| ConfigError::Invalid("managed NATS requires a distinct loopback port".into()))?;
+        Ok(port)
+    }
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let overrides = match std::fs::read_to_string(path) {
             Ok(c) => toml::from_str(&c)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => ConfigOverrides::default(),
             Err(e) => return Err(e.into()),
         };
         Self::resolve(overrides, std::env::var_os("HOME").map(PathBuf::from))
@@ -61,6 +102,7 @@ impl Config {
                 .nats_url
                 .unwrap_or_else(|| "nats://127.0.0.1:14222".into()),
             heartbeat_secs: overrides.heartbeat_secs.unwrap_or(5),
+            services: overrides.services.unwrap_or_default(),
         };
         config.validate()?;
         Ok(config)
@@ -81,6 +123,14 @@ impl Config {
                 "nats_url must start with nats://".into(),
             ));
         }
+        for p in [&self.services.nats_bin, &self.services.nats_store_dir,
+            &self.services.node_bin, &self.services.web_dir, &self.services.state_file,
+            &self.services.ax_bin_dir, &self.services.pm_pause_file, &self.services.api_token_file]
+            .into_iter().flatten() {
+            if !p.is_absolute() {
+                return Err(ConfigError::Invalid("service paths must be absolute".into()));
+            }
+        }
         if self.heartbeat_secs == 0 {
             return Err(ConfigError::Invalid("heartbeat_secs must be > 0".into()));
         }
@@ -98,6 +148,12 @@ mod tests {
         let c = resolve("", Some("/home/test")).unwrap();
         assert_eq!(c.data_dir, PathBuf::from("/home/test/.bridge-2.0"));
         assert_eq!(c.api_port, 18765);
+        assert_eq!(c.managed_nats_port().unwrap(), 14222);
+        let mut invalid = c.clone();
+        invalid.nats_url = "nats://example.com:14222".into();
+        assert!(invalid.managed_nats_port().is_err());
+        invalid.nats_url = format!("nats://127.0.0.1:{}", c.api_port);
+        assert!(invalid.managed_nats_port().is_err());
     }
     #[test]
     fn missing_home_returns_error() {
@@ -131,6 +187,7 @@ mod tests {
             "api_port = 0",
             "api_port = 1\nweb_port = 1",
             "heartbeat_secs = 0",
+            "[services]\nnode_bin = 'relative'",
             "nats_url = 'invalid'",
         ] {
             assert!(resolve(content, Some("/home/test")).is_err(), "{content}");
@@ -144,14 +201,10 @@ mod tests {
         ));
     }
     #[test]
-    fn missing_file_uses_validated_defaults() {
-        let path =
-            std::env::temp_dir().join(format!("bridge-config-missing-{}.toml", std::process::id()));
+    fn missing_file_returns_error() {
+        let path = std::env::temp_dir().join(format!("bridge-config-missing-{}.toml", std::process::id()));
         assert!(!path.exists());
-        match Config::defaults() {
-            Ok(e) => assert_eq!(Config::load(&path).unwrap(), e),
-            Err(_) => assert!(Config::load(&path).is_err()),
-        }
+        assert!(Config::load(&path).is_err());
     }
     #[test]
     fn io_error_not_default() {

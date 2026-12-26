@@ -43,8 +43,11 @@ async fn main() -> ExitCode {
         }
     };
     println!("bridge-backend api={} web={}", c.api_port, c.web_port);
-    let lock_path =
-        std::env::var("BRIDGE_LOCK_FILE").unwrap_or_else(|_| "/tmp/bridge2.lock".into());
+    let lock_path = if std::env::var("BRIDGE_RUNTIME").as_deref() == Ok("1") {
+        "/tmp/bridge2.lock".to_string()
+    } else {
+        std::env::var("BRIDGE_LOCK_FILE").unwrap_or_else(|_| "/tmp/bridge2.lock".into())
+    };
     let lock_file = std::fs::File::create(&lock_path).expect("lock");
     if lock_file.try_lock().is_err() {
         eprintln!("already running");

@@ -198,14 +198,13 @@ async fn t04_concurrency_auth_and_errors() {
     f.create("a", vec![task("one")]).await.unwrap();
     let p1: TaskPatch = serde_json::from_value(serde_json::json!({"title":"w1"})).unwrap();
     let p2: TaskPatch = serde_json::from_value(serde_json::json!({"title":"w2"})).unwrap();
-    assert!(f.update("one", 1, p1).await.is_ok());
-    assert!(matches!(
-        f.update("one", 1, p2).await,
-        Err(FactoryError::Conflict {
-            current_revision: Some(2),
-            ..
-        })
-    ));
+    let (r1, r2) = tokio::join!(f.update("one", 1, p1), f.update("one", 1, p2));
+    assert_eq!(
+        [&r1, &r2].iter().filter(|r| r.is_ok()).count(),
+        1,
+        "{r1:?} {r2:?}"
+    );
+    assert_eq!(f.get("one").await.unwrap().task.revision, 2);
     let port = serve(Some(f.clone()), Some("secret".into())).await;
     assert_eq!(
         http(port, "GET", "/api/v1/projects", None, None).await.0,
@@ -235,6 +234,21 @@ async fn t04_concurrency_auth_and_errors() {
     assert!(body.contains("bearer"), "{body}");
     assert!(body.contains("Problem"));
     assert!(body.contains("projectId"));
+    let doc: serde_json::Value =
+        serde_json::from_str(body.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert!(doc["components"]["schemas"].get("Problem").is_some());
+    assert!(doc["components"]["securitySchemes"].get("bearer").is_some());
+    assert!(doc["paths"]["/api/v1/tasks/{id}"]["get"]["responses"]
+        .get("404")
+        .is_some());
+    assert!(doc["paths"]["/api/v1/tasks/{id}"]["patch"]["responses"]
+        .get("409")
+        .is_some());
+    assert!(
+        doc["paths"]["/api/v1/tasks/{id}/checks"]["patch"]["responses"]
+            .get("400")
+            .is_some()
+    );
     // invalid enum / unknown field -> 400 problem+json, not 422
     let (st, body) = http(
         port,

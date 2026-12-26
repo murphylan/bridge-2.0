@@ -30,6 +30,7 @@ pub struct ApiState {
         task_metrics
     ),
     components(schemas(
+        Problem,
         Project,
         ProjectCreate,
         Task,
@@ -302,7 +303,7 @@ async fn list_tasks(State(st): State<ApiState>, ApiQuery(q): ApiQuery<TaskQuery>
         Err(e) => map_err(e),
     }
 }
-#[utoipa::path(get, path="/api/v1/tasks/{id}", params(("id"=String,Path)), responses((status=200, body=TaskDetail)))]
+#[utoipa::path(get, path="/api/v1/tasks/{id}", params(("id"=String,Path)), responses((status=200, body=TaskDetail),(status=400, body=Problem),(status=401, body=Problem),(status=404, body=Problem),(status=409, body=Problem),(status=413, body=Problem),(status=503, body=Problem)))]
 async fn get_task(State(st): State<ApiState>, Path(id): Path<String>) -> Response {
     let f = match factory(&st) {
         Ok(f) => f,
@@ -313,7 +314,7 @@ async fn get_task(State(st): State<ApiState>, Path(id): Path<String>) -> Respons
         Err(e) => map_err(e),
     }
 }
-#[utoipa::path(patch, path="/api/v1/tasks/{id}", params(("id"=String,Path)), request_body=PatchTaskRequest, responses((status=200, body=TaskDetail)))]
+#[utoipa::path(patch, path="/api/v1/tasks/{id}", params(("id"=String,Path)), request_body=PatchTaskRequest, responses((status=200, body=TaskDetail),(status=400, body=Problem),(status=401, body=Problem),(status=404, body=Problem),(status=409, body=Problem),(status=413, body=Problem),(status=503, body=Problem)))]
 async fn patch_task(
     State(st): State<ApiState>,
     Path(id): Path<String>,
@@ -328,7 +329,7 @@ async fn patch_task(
         Err(e) => map_err(e),
     }
 }
-#[utoipa::path(patch, path="/api/v1/tasks/{id}/checks", params(("id"=String,Path)), request_body=PatchChecksRequest, responses((status=200, body=TaskDetail)))]
+#[utoipa::path(patch, path="/api/v1/tasks/{id}/checks", params(("id"=String,Path)), request_body=PatchChecksRequest, responses((status=200, body=TaskDetail),(status=400, body=Problem),(status=401, body=Problem),(status=404, body=Problem),(status=409, body=Problem),(status=413, body=Problem),(status=503, body=Problem)))]
 async fn patch_checks(
     State(st): State<ApiState>,
     Path(id): Path<String>,

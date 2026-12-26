@@ -70,7 +70,16 @@ async fn main() -> ExitCode {
                 None
             }
         };
+    let telemetry = bridge_backend::telemetry::Telemetry::new();
+    bridge_backend::telemetry::init(telemetry.clone());
     let api_state = ApiState {
+        telemetry: Some(telemetry),
+        heartbeat: Some(hb.clone()),
+        heartbeat_secs: c.heartbeat_secs,
+        system: Some(std::sync::Arc::new(
+            bridge_backend::system::SystemSampler::new(),
+        )),
+
         factory: factory.clone(),
         token: std::env::var("BRIDGE_API_TOKEN")
             .ok()

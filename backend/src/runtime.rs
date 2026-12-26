@@ -54,10 +54,27 @@ impl Runtime {
         for (k, v) in &self.states {
             match v {
                 State::Delivered => out.push_str(&format!("{k}\tdelivered\n")),
-                State::Unknown(before) => out.push_str(&format!("{k}\tunknown:{}\n", before.len())),
+                State::Unknown(before) => {
+                    let enc = before
+                        .iter()
+                        .map(|t| {
+                            format!(
+                                "{}:{}",
+                                t.role,
+                                t.text
+                                    .replace('\\', "\\\\")
+                                    .replace('\n', "\\n")
+                                    .replace('\t', "\\t")
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\u{1f}");
+                    out.push_str(&format!("{k}\tunknown:{enc}\n"));
+                }
             }
         }
-        std::fs::write(&self.state_file, out).is_ok()
+        let tmp = self.state_file.with_extension("tmp");
+        std::fs::write(&tmp, out).is_ok() && std::fs::rename(&tmp, &self.state_file).is_ok()
     }
     pub async fn run_ticks(
         &mut self,

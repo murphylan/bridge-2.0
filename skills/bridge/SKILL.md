@@ -258,10 +258,69 @@ existing SEND backup (one deduplicated PR report when authorized); never
 auto-restart, clear ledgers, bypass delivery confirmation, auto-probe,
 auto-reassign, or auto-retry business work.
 
+
+LOCATE_KNOWLEDGE (INIT/REFRESH): from user confirmation, native Memory, or
+trusted project configuration identify project ID, repository, development
+branch, real project root and role; verify the correct project/branch
+before locating AGENTS.md, this Skill, and bridge/KNOWLEDGE.md. Read only
+via actually authorized local or GitHub access, checking source and ref so
+another project's knowledge never leaks in. Distinguish file-absent from
+permission/tool-unavailable; ask the user only when the locator cannot be
+recovered. Missing knowledge file: continue from formal documents and real
+tasks, never fabricate a file or a successful read.
+RECORD: judge long-lived, shareable, project-relevant value first; check real
+design/PR/HEAD/test evidence and separate verified from pending-verification
+— unknown cause stays unknown. Read current knowledge and update the same
+topic or add minimally: short searchable title, status (verified/pending),
+problem/scenario, verified cause, correct method or next verification step,
+applicability boundary, evidence (real PR/commit/formal doc/desensitized
+test/user confirmation date). Formal decisions belong in authority documents
+by their owner; experience never becomes an unauthorized ruling. Create
+bridge/KNOWLEDGE.md only for a first real entry, checking path ownership and
+not following links out of the project root. Never store full chats, every
+nudge, temporary progress, secrets, tokens, private paths, production
+ledgers, or unnecessary customer data; public repos get only authorized
+desensitized content. Report actual saved location, change, and evidence;
+insufficient permission, conflict, or unsafe data: do not write, report why.
+SHARE_KNOWLEDGE: reuse the current real task branch/PR; check local
+uncommitted changes, remote latest, and knowledge diff first; one actual
+writer, merge and dedupe rather than overwrite. Submit only related files
+under project authorization through existing review into the development
+branch; no force-push, no direct main edits, no per-entry task/PR. Read back
+commit/ref and content, distinguishing locally saved, remote-branch readable,
+and merged. Push conflict: re-read and merge; unclear write receipt: check
+facts first; never claim shared before success.
+RECOVER: INIT without old Memory reads AGENTS.md, current design, and
+knowledge entries on demand from the verified locator and Skill, then real
+GET task/revision, PR, HEAD, test/deployment state; VERIFY role capability
+and advance via NEXT. REFRESH reads only current task and related knowledge
+(new problem, rule conflict, missing context, version change), never the
+whole store each time; lost role/locator goes to INIT. Before applying
+verified experience check its applicable version against current facts;
+pending entries are leads only. Knowledge readable, Memory self-report, or
+receiving a nudge is not recovery success; never repeat completed tasks.
+RECONCILE: resolve conflicts by authority order (user ruling > project
+authority docs > Skill > Memory > old chat; safety always) and real
+evidence. Merge duplicates; update or delete methods superseded by newer
+rulings/implementations (Git history retains them), checking references
+first. Suspected errors without new evidence become pending-verification or
+marked inapplicable; never downgrade formal rules. Small authorized changes
+only; major product or ruling conflicts go to GPT/Murphy. Review only when
+valuable; no automatic cycle.
+APPLY_LEARNING: locate the layer to change — generic method to this Skill,
+project rule to formal docs, locator/key agreements to available Memory,
+reusable experience to the knowledge file, product defect to a real task with
+frozen method design, runtime display to its existing interface. Reuse
+existing methods first; verified experience directly guides the next action;
+product/design changes obey existing authorization, freeze, and independent
+acceptance; pending ideas never auto-execute. Report the concrete repeated
+error avoided, entry/evidence used, and real result, or the single blocker.
+No auto-evolution or knowledge-scoring module.
+
 ## Formal references (relative to repository)
 - docs/DESIGN-BASELINE.md — final design baseline
 - docs/features/AGENT-COLLABORATION.md — collaboration design incl. §3.7/§3.8
-- docs/features/F01-SELF-CHECK.md — self-check
+- docs/features/F01-SELF-CHECK.md — self-check, §14 knowledge, §14 knowledge
 - docs/features/F02-PATROL.md — patrol, communication fault tolerance, nudge
 - docs/features/TASK-MANAGEMENT.md — task management
 - docs/development/QUALITY.md — test quantity/time/scope authority

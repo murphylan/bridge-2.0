@@ -315,7 +315,7 @@ async fn t05b_isolated_main_lifecycle() {
     let cfg = dir.join("config.toml");
     std::fs::write(
         &cfg,
-        format!("data_dir = "{}"\napi_port = {port}\n", dir.display()),
+        format!("data_dir = \"{}\"\napi_port = {port}\n", dir.display()),
     )
     .unwrap();
     let bin = env!("CARGO_BIN_EXE_bridge-backend");
@@ -324,6 +324,7 @@ async fn t05b_isolated_main_lifecycle() {
             .env("BRIDGE_CONFIG", &cfg)
             .env("BRIDGE_API_TOKEN", "tok")
             .env_remove("BRIDGE_RUNTIME")
+            .env("BRIDGE_LOCK_FILE", dir.join("lock"))
             .spawn()
             .unwrap();
         let mut up = false;

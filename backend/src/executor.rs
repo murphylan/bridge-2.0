@@ -4,25 +4,15 @@ use std::time::Duration;
 use tokio::process::Command;
 fn search_dirs() -> Vec<PathBuf> {
     let home = std::env::var("HOME").unwrap_or_default();
-    let mut dirs: Vec<PathBuf> = std::env::var("PATH")
-        .unwrap_or_default()
-        .split(':')
-        .filter(|d| !d.is_empty())
-        .map(PathBuf::from)
-        .collect();
-    for extra in [
-        format!("{home}/.cargo/bin"),
-        "/opt/homebrew/bin".into(),
-        "/usr/local/bin".into(),
-        "/usr/bin".into(),
-        "/bin".into(),
-    ] {
-        let p = PathBuf::from(extra);
-        if !dirs.contains(&p) {
-            dirs.push(p);
-        }
-    }
-    dirs
+    vec![
+        PathBuf::from(format!("{home}/.cargo/bin")),
+        PathBuf::from(format!("{home}/.nvm/versions/node/v24.18.0/bin")),
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+        PathBuf::from("/usr/bin"),
+        PathBuf::from("/bin"),
+        PathBuf::from("/usr/sbin"),
+    ]
 }
 fn resolve(prog: &str) -> Option<PathBuf> {
     for d in search_dirs() {

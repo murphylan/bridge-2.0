@@ -18,12 +18,10 @@ decisions and necessary authorization; GPT requirements, architecture,
 method-level design and freeze, code review, acceptance rulings; Muse
 coding, independent testing, deployment, local shell execution. One GPT, one
 Muse. Development branch is `bridge2.0`; never modify `main` without user
-approval; no Bridge 1.0 production operations. Task authority will be the
-SQLite/atomic-task interface (0011, not yet implemented): until then verify
-only actually available registered tasks, GitHub PR/code/tests and user
-confirmation. Never invent interfaces, data, or completion cards; never use
-an early TASKS.json as authority. Do not present unimplemented interfaces as
-available.
+approval; no Bridge 1.0 production operations. Task authority is the
+0011 SQLite/atomic-task REST API (see Elastic collaboration below), plus
+GitHub PR/code/tests and user confirmation. Never invent interfaces, data,
+or completion cards; never use an early TASKS.json as authority.
 
 ## INIT — full recovery
 Trigger: first use, account/session change, explicit full recovery, or real
@@ -63,6 +61,14 @@ do it. Merged work is not re-reviewed or re-dispatched; an old HEAD is never
 a current PASS. If waiting on external evidence, check for change; no change
 means no mechanical noise. If nothing can advance, state the real blocker
 and who is needed in one sentence. A bare "继续/确认" is not progress.
+ASSESS_CAPABILITY: on refresh, real fault, or user adjustment, distinguish
+Agent unavailable, single tool unavailable, communication Unknown, single
+task technical blocker, missing design, and explicit user ruling, from real
+task/design/PR/HEAD/tool evidence. Never infer an Agent exited or a task
+stopped from no reply, client liveness, ACK, or timeout. Output the next
+executable action or one real blocker (task/action/reason/who is needed);
+with no reliable information keep it unknown and do not migrate tasks or
+permissions.
 
 ## VERIFY — real capability
 Part of INIT; on demand in REFRESH. GPT: use actually authorized GitHub tools
@@ -99,6 +105,24 @@ executable task by real priority; user rulings win. Output is meaningful
 code/design/verification/delivery evidence or a single real blocker, never
 "继续/确认/待验收" as a substitute, never milestone-as-task counting, never
 re-creating tasks/files for finished design.
+ADJUST_WORK: user priority/owner/scope changes win; first read affected
+tasks, real dependencies and submitted evidence via the task API. Update
+priority/assignee/milestoneId/description as authorized, cancel-merge into a
+named target ID, split only for a genuinely independent goal; keep existing
+IDs and history, change DoD explicitly via checks (old evidence not reused),
+never auto-revert status, re-register, cascade, or block communication.
+Major goal/design/permission changes need user ruling and GPT frozen design
+first. Output the new executable order and the real update receipt.
+CONTINUE_ALONE: when the peer is unavailable, continue valuable work inside
+frozen design, explicit authorization and real tools. GPT may advance
+authorized design, source/PR review and feasibility, never claiming Mac
+shell or independent tests done; Muse may advance frozen-design coding,
+tests and authorized local verification, never creating/freezing new design
+or self-signing final acceptance while GPT is unavailable. Prefer the single
+main line; if the same task may still be executing or worktree ownership is
+unclear, do read-only work only, never write the same branch/workspace
+concurrently. User-authorized role takeover still obeys design-first and
+independent-acceptance red lines.
 
 ## SEND — notify and report
 To Muse use BRIDGE-BEGIN-MUSE / BRIDGE-END-MUSE; to GPT use
@@ -140,6 +164,14 @@ AGENTS.md and latest user role ruling (this Skill hardcodes no rework count
 or special permissions). Major change or beyond authorization goes to Murphy;
 everything else advances autonomously. Never modify unauthorized main, 1.0,
 or production data; state real environment limits.
+VERIFY_INDEPENDENCE: separate implementer self-test, independent Agent test,
+GPT source ruling, merge, deployment, and real production acceptance; an
+unavailable independent role is never filled by self-review. If required
+independent acceptance is missing, keep InProgress, write the specific
+blocker (who/which evidence), and do not invent approval or closure states.
+Only authorized independent acceptance plus real DoD facts justify Completed
+(read back after update); merging to the development branch is not
+production verification. Never lower DoD to erase a real blocker.
 
 ## RECORD / RECOVER — knowledge and faults
 Record only real, verified, reusable experience. Project AGENTS.md/docs/Git
@@ -156,9 +188,79 @@ Unknown repeatedly, destroy the scene, or manufacture closure packages. On
 fact conflict, check real sources; formal-rule precedence follows the final
 baseline; still conflicting goes to GPT/user ruling.
 
+PREPARE_HANDOFF: on real inability to proceed, role change, or project
+rework escalation, first REFRESH: GET task/revision, real PR, frozen design
+path/SHA, branch, local/remote commits, test and live evidence; state
+uncommitted work, running operations and safe-stop status. Stop new code
+operations on the task, let in-flight work end safely, commit existing
+changes to the same task branch/PR under authorization or name their exact
+location; never stash/reset/force-push away others' work. Handoff carries
+formal task ID, current revision, frozen design SHA, branch/PR/HEAD, done
+evidence, unfinished items, real blocker, explicit next action and intended
+receiver. SEND short body with GitHub references; Unknown is never resent and
+handoff is not successful before receiver confirmation. If the original
+executor is unreachable, do not fabricate its confirmation; an authorized
+Agent/user scopes safe work from existing evidence.
+ACCEPT_HANDOFF: verify project, permission, frozen design, task ID, latest
+GET revision, branch/PR/HEAD and real workspace; confirm original operations
+stopped and the next action is actually doable. If the task moved, finished,
+or versions changed, REFRESH and replan instead of blindly accepting.
+Unpushed content or unfinished sends/processes: take only safe independent
+parts or report the blocker. On confirmed takeover, one authorized PATCH
+assignee (real blocker/resolutionNote if needed; branch/prNumber only when
+facts changed), preserving status, completion time, DoR/DoD and other
+fields; read back revision/owner, then send a short real confirmation (not a
+NATS ACK) and start the next action. No new task/PR as a relay. Rework
+escalation follows project AGENTS.md and latest user ruling; this Skill
+hardcodes no counts or names.
+RESUME_TEAM: when communication/tools recover or the original executor
+reappears, both sides REFRESH first: task API assignee/revision, PR merged
+state, HEAD, latest design, test/deployment results. Adopt the latest
+authority, drop completed actions from old plans, stop unauthorized parallel
+writes, never re-dispatch, re-test, resend Unknown, or revive stale
+branches. A temporary holder keeps the task until an explicit
+PREPARE/ACCEPT handoff back; recovery online never auto-returns ownership.
+
+## Elastic collaboration — task API (0011, §3.8)
+Single GPT + single Muse, single development main line. "Elastic" means work
+arrangement, authorized role assistance, and task/owner adjustment — not
+multi-Agent parallelism and not platform-substituted authorization. Only an
+actual transfer of progress responsibility PATCHes assignee; normal review
+does not. assignee is the current progress owner, not a permanent identity,
+lock, permission grant, or message route; blocker is a real
+business/capability blocker, not a new status. Four states only:
+Pending/InProgress/Completed/Cancelled; no waiting/handed_over.
+Authorized local Agent: get the API address (default loopback
+127.0.0.1:18765, actual port per config) and existing Bearer credential from
+trusted configuration; GET /api/v1/projects to verify project ID/root,
+GET /api/v1/tasks?projectId=... for the real list,
+GET /api/v1/tasks/{id} for full task/checks/revision,
+GET /api/v1/projects/{id}/task-metrics for totals (not acceptance proof).
+GPT without Mac loopback access arranges reads/updates via SEND and receives
+concise real evidence; never claim direct operation. Never put token, full
+environment, or private paths in frames/PRs/Memory; no new wrapper CLI/MCP/
+shell channel. Update only authorized real fields:
+PATCH /api/v1/tasks/{id} with {revision,patch:{assignee?,blocker?,branch?,
+prNumber?,resolutionNote?,priority?,milestoneId?,status?,...}} — only fields
+that must change, null clears nullable fields. DoR/DoD via
+PATCH /api/v1/tasks/{id}/checks with {revision,changes:[{op:"upsert",...}|
+{op:"remove",id}]}; a changed definition voids its old PASS. Owner and
+status have no automatic linkage; never reassign numbers or re-register.
+Every write uses the latest GET revision and reads back actual fields and
+new revision after 200. On 409 re-GET and reconcile real changes, never
+overwrite or blind-retry. On 503/timeout with unclear receipt, query facts
+first; if already effective, stop; if still unclear report the real
+blocker — never create a second task or edit SQLite directly.
+POST /api/v1/tasks only for an authorized genuinely new independent goal.
+Task API failure does not affect communication; communication failure does
+not block authorized independent task queries. Communication faults follow
+existing SEND backup (one deduplicated PR report when authorized); never
+auto-restart, clear ledgers, bypass delivery confirmation, auto-probe,
+auto-reassign, or auto-retry business work.
+
 ## Formal references (relative to repository)
 - docs/DESIGN-BASELINE.md — final design baseline
-- docs/features/AGENT-COLLABORATION.md — collaboration design incl. §3.7
+- docs/features/AGENT-COLLABORATION.md — collaboration design incl. §3.7/§3.8
 - docs/features/F01-SELF-CHECK.md — self-check
 - docs/features/F02-PATROL.md — patrol, communication fault tolerance, nudge
 - docs/features/TASK-MANAGEMENT.md — task management

@@ -159,7 +159,6 @@ mod tests {
         assert!(!Patrol::should_ack(&SendOutcome::Unknown("x".into())));
     }
 }{ let mut counts = self.seen[Self::idx(from)].clone(); Self::frames(from, turns).into_iter().filter(|f| match counts.get_mut(f) { Some(n) if *n > 0 => { *n -= 1; false } _ => true }).collect() }
-    }
     pub fn subject(self) -> &'static str {
         match self {
             Agent::Gpt => "gpt",

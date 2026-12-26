@@ -131,4 +131,31 @@ impl Patrol {
         }
         total
     }
-    
+    /// Channel patrol: read-only delivery-state check (consumer exists).
+    pub async fn channel_ok(&self, ch: &Channel) -> bool {
+        ch.consumer_info("gpt").await && ch.consumer_info("muse").await
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn turn(text: &str) -> Turn {
+        Turn {
+            role: "assistant".into(),
+            text: text.into(),
+        }
+    }
+    #[test]
+    fn baseline_no_history_then_new_frame() {
+        let mut p = Patrol::new();
+        let hist = vec![turn("BRIDGE-BEGIN-MUSE\nold\nBRIDGE-END-MUSE")];
+        p.init_baseline(&hist, &[]);
+        assert!(p.new_frames(Agent::Gpt, &hist).is_empty());
+        let mut cur = hist.clone();
+        cur.push(turn("BRIDGE-BEGIN-MUSE\nnew\nBRIDGE-END-MUSE"));
+        assert_eq!(p.new_frames(Agent::Gpt, &cur), vec!["new".to_string()]);
+        p.advance(Agent::Gpt, "new");
+        assert!(p.new_frames(Agent::Gpt, &cur).is_empty());
+        assert!(!Patrol::should_ack(&SendOutcome::Unknown("x".into())));
+    }
+}

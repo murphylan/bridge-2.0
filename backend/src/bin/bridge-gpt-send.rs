@@ -13,6 +13,7 @@ struct Snapshot<H>{handle:H,data:ScanData}
 trait AxBackend{type Handle;fn scan(&mut self)->Result<Snapshot<Self::Handle>,i32>;fn same_window(&self,a:&Self::Handle,b:&Self::Handle)->bool;fn current_window(&self,a:&Self::Handle)->bool;fn set_value(&mut self,a:&Self::Handle,body:&str)->bool;fn press(&mut self,a:&Self::Handle)->bool;fn wait(&mut self,d:Duration){std::thread::sleep(d);}}
 fn strip(s:&str)->&str{s.trim()}
 fn echo_count(rows:&[Row],m:&str)->usize{rows.iter().filter(|r|r.role=="user"&&strip(&r.text)==strip(m)).count()}
+fn unique_tail(before:&[Row],obs:&[Row],m:&str)->bool{let old:Vec<&str>=before.iter().filter(|r|r.role=="user").map(|r|r.text.as_str()).collect();let new:Vec<&str>=obs.iter().filter(|r|r.role=="user").map(|r|r.text.as_str()).collect();match new.split_last(){Some((last,retained))=>*last==m&&!retained.is_empty()&&old.ends_with(retained)&&old.windows(retained.len()).filter(|w|*w==retained).count()==1,_=>false}}
 fn postwrite(reason:&str)->i32{println!("{}",json!({"postwrite_check":reason}));16}
 struct Sender<B>{backend:B,pause:PathBuf}
 impl<B:AxBackend> Sender<B>{
@@ -54,7 +55,7 @@ impl<B:AxBackend> Sender<B>{
    if Instant::now()>=deadline{break;}
    self.backend.wait(STEP);
    if let Ok(obs)=self.backend.scan(){
-    if self.backend.same_window(&initial.handle,&obs.handle)&&obs.data.session==s.session&&echo_count(&obs.data.rows,message)>before_echoes{return Ok(true);}
+    if self.backend.same_window(&initial.handle,&obs.handle)&&obs.data.session==s.session&&unique_tail(before,&obs.data.rows,message){return Ok(true);}
    }
   }
   Err(postwrite("echo_missing"))

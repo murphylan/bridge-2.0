@@ -1,6 +1,6 @@
 use crate::channel::{next_body, Channel};
 use crate::gpt_adapter::{confirm_delivery, GptAdapter, SendOutcome, Turn};
-use crate::heartbeat::Heartbeat;
+use crate::heartbeat::{Heartbeat, Tick};
 use crate::muse_adapter::MuseAdapter;
 use crate::patrol::{now_ms, Agent, Patrol, Snapshot};
 use std::collections::HashMap;
@@ -65,6 +65,20 @@ fn classify_failed(reason: &str) -> FailedKind {
 }
 fn unknown_expired(first_unknown_ms: u64, now: u64) -> bool {
     now.saturating_sub(first_unknown_ms) >= UNKNOWN_LIMIT_MS
+}
+/// Lagged skips stale ticks and continues; only Closed exits.
+/// A slow send must never permanently kill its direction (R01).
+pub async fn next_tick(rx: &mut tokio::sync::broadcast::Receiver<Tick>) -> bool {
+    loop {
+        match rx.recv().await {
+            Ok(_) => return true,
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                eprintln!("heartbeat lagged skipped={n}");
+                continue;
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => return false,
+        }
+    }
 }
 fn pairs(before: &[Turn]) -> Vec<(String, String)> {
     before
@@ -204,9 +218,7 @@ impl Runtime {
             drop(f);
             std::fs::rename(&tmp, &self.state_file)?;
             if let Some(dir) = self.state_file.parent() {
-                if let Ok(d) = std::fs::File::open(dir) {
-                    let _ = d.sync_all();
-                }
+                std::fs::File::open(dir)?.sync_all()?;
             }
             Ok(())
         })();
@@ -268,20 +280,30 @@ impl Runtime {
                     if ticks > 0 && done >= ticks {
                         break;
                     }
-                    if rx.recv().await.is_err() {
+                    if !next_tick(&mut rx).await {
                         break;
                     }
                     done += 1;
                     let (g, m) = (gpt.clone(), muse.clone());
-                    let read = tokio::task::spawn_blocking(move || match agent {
+                    let mut read_handle = tokio::task::spawn_blocking(move || match agent {
                         Agent::Gpt => g.read_session().map_err(|e| e.to_string()),
                         Agent::Muse => m.history(),
                     });
-                    let read = match tokio::time::timeout(Duration::from_secs(5), read).await {
+                    let read = match tokio::time::timeout(Duration::from_secs(5), &mut read_handle)
+                        .await
+                    {
                         Ok(Ok(r)) => r,
                         Ok(Err(e)) => Err(format!("read_join:{e}")),
-                        Err(_) => Err("read_timeout".into()),
+                        Err(_) => {
+                            // Subprocess is bounded and kills its group;
+                            // reap the handle instead of discarding it.
+                            let _ = tokio::time::timeout(Duration::from_secs(5), read_handle).await;
+                            Err("read_timeout".into())
+                        }
                     };
+                    if ch.consumer_info(agent.other().subject()).await.is_none() {
+                        eprintln!("channel degraded target={}", agent.other().subject());
+                    }
                     patrol.tick_source(agent, read, &ch, &snap).await;
                 }
             }));
@@ -302,7 +324,7 @@ impl Runtime {
                     if ticks > 0 && done >= ticks {
                         break;
                     }
-                    if rx.recv().await.is_err() {
+                    if !next_tick(&mut rx).await {
                         break;
                     }
                     done += 1;
@@ -395,8 +417,16 @@ impl Runtime {
             Some(State::Unknown {
                 before,
                 first_unknown_ms,
-                reason,
+                reason: _,
+            })
+            | Some(State::Attempting {
+                before,
+                started_ms: first_unknown_ms,
             }) => {
+                let reason = match self.state_of(&id) {
+                    Some(State::Unknown { reason, .. }) => reason,
+                    _ => "attempting_reconcile".to_string(),
+                };
                 let now = now_ms();
                 let confirmed = {
                     let snap = snapshot.lock().unwrap();
@@ -451,7 +481,6 @@ impl Runtime {
                     DeliverResult::Waiting
                 }
             }
-            Some(State::Attempting { .. }) => DeliverResult::Waiting,
             existing => {
                 // New send or explicit-failure retry.
                 let attempts = match &existing {
@@ -460,7 +489,10 @@ impl Runtime {
                 };
                 let before = {
                     let snap = snapshot.lock().unwrap();
-                    if !snap.fresh(now_ms(), heartbeat_ms) {
+                    let now = now_ms();
+                    if !snap.fresh(now, heartbeat_ms)
+                        || now.saturating_sub(snap.last_changed_at_ms) < 5_000
+                    {
                         return DeliverResult::Waiting;
                     }
                     snap.turns.clone()
@@ -492,7 +524,15 @@ impl Runtime {
                     Err(_) => {
                         // Confirm the original send stopped before any
                         // new send on this target; other tasks continue.
-                        let _ = handle.await;
+                        // Adapter subprocesses are bounded, so this reap
+                        // is short; if it still cannot stop, this
+                        // direction pauses in Attempting reconciliation.
+                        if tokio::time::timeout(Duration::from_secs(10), handle)
+                            .await
+                            .is_err()
+                        {
+                            eprintln!("deliver paused target={target} reason=send_not_stopped");
+                        }
                         SendOutcome::Unknown("send_timeout".into())
                     }
                 };
@@ -511,14 +551,17 @@ impl Runtime {
                     }
                     SendOutcome::Unknown(reason) => {
                         eprintln!("deliver {target} seq={seq} outcome Unknown {reason}");
-                        self.commit(
+                        if !self.commit(
                             &id,
                             Some(State::Unknown {
                                 before,
-                                first_unknown_ms: started_ms,
+                                first_unknown_ms: now_ms(),
                                 reason,
                             }),
-                        );
+                        ) {
+                            // Attempting remains; reconcile, never resend.
+                            return DeliverResult::Error("persist_unknown".into());
+                        }
                         DeliverResult::Waiting
                     }
                     SendOutcome::Failed(reason) => {
@@ -526,14 +569,18 @@ impl Runtime {
                         match classify_failed(&reason) {
                             FailedKind::Wait => {
                                 // Explicit pre-write refusal: revoke intent.
-                                self.commit(&id, existing);
+                                if !self.commit(&id, existing) {
+                                    return DeliverResult::Error("persist_revoke".into());
+                                }
                                 DeliverResult::Waiting
                             }
                             FailedKind::Unavailable => {
                                 eprintln!(
                                     "deliver target unavailable target={target} reason={reason}"
                                 );
-                                self.commit(&id, existing);
+                                if !self.commit(&id, existing) {
+                                    return DeliverResult::Error("persist_revoke".into());
+                                }
                                 DeliverResult::Waiting
                             }
                             FailedKind::Message => {
@@ -549,12 +596,32 @@ impl Runtime {
                                         return DeliverResult::Error("persist_parked".into());
                                     }
                                     if Self::ack(&msg).await {
+                                        if let Some(State::Parked {
+                                            before,
+                                            first_unknown_ms,
+                                            reason,
+                                            ..
+                                        }) = self.state_of(&id)
+                                        {
+                                            self.commit(
+                                                &id,
+                                                Some(State::Parked {
+                                                    before,
+                                                    first_unknown_ms,
+                                                    reason,
+                                                    ack_confirmed: true,
+                                                }),
+                                            );
+                                        }
                                         DeliverResult::Done
                                     } else {
                                         DeliverResult::Waiting
                                     }
+                                } else if !self
+                                    .commit(&id, Some(State::Failed { attempts, reason }))
+                                {
+                                    return DeliverResult::Error("persist_failed".into());
                                 } else {
-                                    self.commit(&id, Some(State::Failed { attempts, reason }));
                                     DeliverResult::Waiting
                                 }
                             }
@@ -641,6 +708,30 @@ mod tests {
         assert_eq!(classify_failed("prewrite_code=33"), FailedKind::Unavailable);
         assert_eq!(classify_failed("prewrite_code=31"), FailedKind::Message);
         assert_eq!(classify_failed("identity"), FailedKind::Unavailable);
+    }
+    #[tokio::test]
+    async fn lagged_subscriber_continues() {
+        // Group 1: slow subscriber skips stale ticks, never exits.
+        let (tx, mut rx) = tokio::sync::broadcast::channel::<Tick>(1);
+        for seq in 1..=3 {
+            let _ = tx.send(Tick {
+                sequence: seq,
+                emitted_at: tokio::time::Instant::now(),
+            });
+        }
+        assert!(next_tick(&mut rx).await);
+        drop(tx);
+        assert!(!next_tick(&mut rx).await);
+    }
+    #[test]
+    fn persist_failure_keeps_state() {
+        // Group 3: write failure -> no state advance, no send/ACK.
+        let file = std::env::temp_dir()
+            .join("bridge2-no-such-dir-xyz")
+            .join("state.txt");
+        let rt = Runtime::load(file);
+        assert!(!rt.commit("gpt:1", Some(State::Delivered)));
+        assert_eq!(rt.state_of("gpt:1"), None);
     }
     #[test]
     fn historical_same_body_protection() {

@@ -48,6 +48,7 @@ async fn main() -> ExitCode {
     }
     std::mem::forget(lock_file);
     let hb = std::sync::Arc::new(h);
+    let mut runtime_handle = None;
     if std::env::var("BRIDGE_RUNTIME").as_deref() == Ok("1") {
         let pause_ok = std::env::var("PM_PAUSE_FILE")
             .map(|p| std::path::Path::new(&p).is_absolute() && std::path::Path::new(&p).is_file())
@@ -63,7 +64,7 @@ async fn main() -> ExitCode {
         let hb = hb.clone();
         let heartbeat_ms = c.heartbeat_secs * 1000;
         let url = c.nats_url.clone();
-        tokio::spawn(async move {
+        runtime_handle = Some(tokio::spawn(async move {
             let gpt = std::sync::Arc::new(GptAdapter::from_env());
             let muse = std::sync::Arc::new(MuseAdapter::from_env());
             let rt = std::sync::Arc::new(runtime::Runtime::new());
@@ -81,12 +82,16 @@ async fn main() -> ExitCode {
                     }
                 }
             }
-        });
+        }));
     }
     let stopped_by_signal = tokio::select! {
         signal = term.recv() => signal.is_some(),
         signal = interrupt.recv() => signal.is_some(),
     };
+    if let Some(handle) = runtime_handle {
+        handle.abort();
+        let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+    }
     let shutdown = match std::sync::Arc::try_unwrap(hb) {
         Ok(mut h) => h.shutdown().await,
         Err(_) => Ok(()),

@@ -112,7 +112,7 @@ pub async fn next_body(
         ))),
         Ok(Ok(None)) => Ok(None),
         Ok(Err(e)) => Err(e),
-        Err(_) => Ok(None),
+        Err(_) => Err("fetch_timeout".into()),
     }
 }
 #[cfg(test)]

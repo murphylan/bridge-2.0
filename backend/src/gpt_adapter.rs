@@ -112,7 +112,10 @@ fn run_worker(
         .map_err(|_| AdapterError::Unknown)?;
     let pid = child.id();
     if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(input.as_bytes());
+        let input = input.to_string();
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(input.as_bytes());
+        });
     }
     let mut stdout = child.stdout.take().ok_or(AdapterError::Unknown)?;
     let (tx, rx) = std::sync::mpsc::channel();
@@ -134,11 +137,19 @@ fn run_worker(
                 return Err(AdapterError::Unknown);
             }
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
-            Err(_) => return Err(AdapterError::Unknown),
+            Err(_) => {
+                let _ = Command::new("kill")
+                    .args(["-KILL", &format!("-{pid}")])
+                    .status();
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(AdapterError::Unknown);
+            }
         }
     };
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
     let text = rx
-        .recv_timeout(std::time::Duration::from_secs(2))
+        .recv_timeout(remaining.max(std::time::Duration::from_millis(100)))
         .map_err(|_| AdapterError::Unknown)?;
     if !status.success() {
         return Err(AdapterError::WorkerFailed(

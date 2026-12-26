@@ -75,17 +75,26 @@ impl MuseAdapter {
         if self.cli.is_empty() || self.session_id.trim().is_empty() {
             return false;
         }
+        // status+threads share one 5s absolute budget; stdout is
+        // drained concurrently so a full pipe cannot block exit.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let run = |op: &str| {
-            // Bounded: status/threads share the 5s read budget.
+            use std::io::Read;
             let mut child = Command::new(&self.cli[0])
                 .args(&self.cli[1..])
                 .arg(op)
                 .stdout(Stdio::piped())
                 .spawn()?;
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            loop {
+            let mut stdout = child.stdout.take().expect("stdout");
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = stdout.read_to_end(&mut buf);
+                let _ = tx.send(buf);
+            });
+            let status = loop {
                 match child.try_wait()? {
-                    Some(_) => break child.wait_with_output(),
+                    Some(s) => break s,
                     None if std::time::Instant::now() >= deadline => {
                         let _ = child.kill();
                         let _ = child.wait();
@@ -96,7 +105,16 @@ impl MuseAdapter {
                     }
                     None => std::thread::sleep(std::time::Duration::from_millis(50)),
                 }
-            }
+            };
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let out = rx
+                .recv_timeout(remaining.max(std::time::Duration::from_millis(100)))
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "stdout"))?;
+            Ok(std::process::Output {
+                status,
+                stdout: out,
+                stderr: vec![],
+            })
         };
         let Ok(out) = run("status") else { return false };
         if !out.status.success() {
@@ -121,7 +139,10 @@ impl MuseAdapter {
             .any(|t| t["session_id"].as_str() == Some(self.session_id.as_str()))
     }
     pub fn history(&self) -> Result<Vec<Turn>, String> {
-        let raw = self.run("history", &["--limit", "50"])?;
+        self.history_bounded(5)
+    }
+    fn history_bounded(&self, secs: u64) -> Result<Vec<Turn>, String> {
+        let raw = self.run_bounded("history", &["--limit", "50"], secs)?;
         parse_history(&raw)
     }
     pub fn send(&self, body: &str, before: &[Turn]) -> SendOutcome {
@@ -133,8 +154,12 @@ impl MuseAdapter {
             extra.push("--");
         }
         extra.push(body);
+        // Absolute 30s budget: status(<=5) + send(<=22) + read rest.
+        let started = std::time::Instant::now();
         match self.run("send", &extra) {
-            Ok(_) => match self.history() {
+            Ok(_) => match self
+                .history_bounded(30u64.saturating_sub(started.elapsed().as_secs()).max(1))
+            {
                 Ok(after) if confirm_delivery(before, &after, body) => {
                     SendOutcome::Delivered("history_fresh_echo".into())
                 }

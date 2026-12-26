@@ -21,10 +21,10 @@ pub struct Snapshot {
 }
 impl Snapshot {
     pub fn fresh(&self, now: u64, heartbeat_ms: u64) -> bool {
-        self.valid && now.saturating_sub(self.observed_at_ms) <= heartbeat_ms + 1000
+        self.valid && now.saturating_sub(self.observed_at_ms) <= heartbeat_ms
     }
     pub fn observe(&mut self, turns: Vec<Turn>, now: u64) {
-        if turns != self.turns {
+        if !self.valid || turns != self.turns {
             self.last_changed_at_ms = now;
         }
         self.turns = turns;
@@ -181,8 +181,12 @@ impl Patrol {
         let mut rx = hb.subscribe().expect("heartbeat");
         let mut total = 0;
         for _ in 0..ticks {
-            if rx.recv().await.is_err() {
-                break;
+            loop {
+                match rx.recv().await {
+                    Ok(_) => break,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return total,
+                }
             }
             total += self.tick(hb, gpt, muse, ch).await;
             let _ = self.channel_ok(ch).await;
@@ -233,7 +237,8 @@ mod tests {
         assert!(!s.fresh(1000, 5000));
         s.observe(hist, 1000);
         assert!(s.fresh(6000, 5000));
-        assert!(!s.fresh(7001, 5000));
+        assert!(!s.fresh(6001, 5000));
+        assert_eq!(s.last_changed_at_ms, 1000);
         s.invalidate();
         assert!(!s.fresh(1000, 5000));
     }

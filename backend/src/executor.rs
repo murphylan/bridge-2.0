@@ -46,7 +46,7 @@ pub async fn run_in(argv: &[String], timeout_secs: u64, cwd: &Path) -> Result<Ex
     #[cfg(unix)]
     cmd.process_group(0);
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-    let pid = child.id().unwrap_or(0) as i32;
+    let pid = child.id().map(|v| v as i32).filter(|v| *v > 1);
     match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output()).await {
         Ok(Ok(o)) => Ok(ExecResult {
             exit_code: o.status.code().unwrap_or(-1),

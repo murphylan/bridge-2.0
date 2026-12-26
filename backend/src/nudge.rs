@@ -1,47 +1,51 @@
 use std::time::{Duration, Instant};
 pub struct Nudge {
-    last_activity: Instant,
-    last_nudge: Option<Instant>,
-    count: u32,
+    fingerprint: String,
+    unchanged_since: Instant,
+    enabled: bool,
 }
 impl Nudge {
     pub fn new() -> Self {
         Self {
-            last_activity: Instant::now(),
-            last_nudge: None,
-            count: 0,
+            fingerprint: String::new(),
+            unchanged_since: Instant::now(),
+            enabled: true,
         }
     }
-    pub fn activity(&mut self) {
-        self.last_activity = Instant::now();
-        self.count = 0;
+    pub fn set_enabled(&mut self, on: bool) {
+        self.enabled = on;
     }
-    pub fn should_nudge(&self, now: Instant, busy: bool) -> bool {
-        !busy
-            && self.count < 10
-            && now.duration_since(self.last_activity) >= Duration::from_secs(30)
-            && self
-                .last_nudge
-                .map(|t| now.duration_since(t) >= Duration::from_secs(30))
-                .unwrap_or(true)
+    pub fn observe(&mut self, fp: &str, now: Instant) {
+        if fp != self.fingerprint {
+            self.fingerprint = fp.to_string();
+            self.unchanged_since = now;
+        }
+    }
+    pub fn should_nudge(&self, now: Instant, busy: bool, pending: bool, unknown: bool) -> bool {
+        self.enabled
+            && !busy
+            && !pending
+            && !unknown
+            && now.duration_since(self.unchanged_since) >= Duration::from_secs(30)
     }
     pub fn mark(&mut self, now: Instant) {
-        self.last_nudge = Some(now);
-        self.count += 1;
+        self.unchanged_since = now;
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn idle_nudges_busy_not() {
+    fn idle_30s() {
         let mut n = Nudge::new();
-        let t = n.last_activity + Duration::from_secs(31);
-        assert!(n.should_nudge(t, false));
-        assert!(!n.should_nudge(t, true));
-        n.mark(t);
-        assert!(!n.should_nudge(t + Duration::from_secs(10), false));
-        n.activity();
-        assert_eq!(n.count, 0);
+        let t0 = Instant::now();
+        n.observe("a", t0);
+        assert!(!n.should_nudge(t0 + Duration::from_secs(29), false, false, false));
+        assert!(n.should_nudge(t0 + Duration::from_secs(30), false, false, false));
+        assert!(!n.should_nudge(t0 + Duration::from_secs(30), true, false, false));
+        n.observe("b", t0 + Duration::from_secs(30));
+        assert!(!n.should_nudge(t0 + Duration::from_secs(59), false, false, false));
+        n.set_enabled(false);
+        assert!(!n.should_nudge(t0 + Duration::from_secs(90), false, false, false));
     }
 }

@@ -268,3 +268,23 @@ N01–N03 与 M02 其他通信检查共同必过。以候选精确 SHA、方向�
 | G05 集成与发布 | 五项自检、最终HEAD、全量Rust和受影响Web回归，N01真实90秒阻塞/催办不补发仍为独立必须项；GPT终审后及时合入bridge2.0，Muse按授权窗口切换，原1.0及NATS/SQLite/状态数据不动。重新开始候选最终版本24h真实观测，必须双向持续可用、无重复、无人工清理Bridge残留草稿才能宣称相应自动恢复场景通过；用户真实草稿导致的安全等待单列。尚未实机或仍有读失败/草稿阻塞不称0018通过。 |
 
 冻结了8秒预提交恢复上限及稳定reason作为本次最小实现细节，不改变原5秒巡检、30秒催办/Unknown隔离或22秒Worker/30+10秒外层约束。若实测单次原生scan超过剩余预算、链接或身份不满足，必须保守超时/不提交并报告首个失败点。未证明本机恢复能力前不部署；本次文档不代表实现、测试或生产验收通过。
+
+
+#### 3.9.6-A 原生 AX ABI 澄清（2026-12-27，GPT；PR35 构建阻塞裁决）
+
+Muse 报告 scanner 静态库存在，但没有 set_value/press 符号。核对1.0冻结源 rust-pm/src/bin/bridge-gpt-send.rs mac::NativeAx 与 scanner AX FFI 后，确认这是设计本来的职责边界，不是静态库残缺。上节“scan/same_window/current_window/set_value/press FFI”是方法职责简写，**set_value/press 不应向 scanner 库查找**。本澄清覆盖该表述，其他 G01–G05、安全约束和8秒/10秒/22秒预算不变。不得为这两个方法修改 scanner 或1.0。
+
+| ABI（Mac only） | 来源 / 参数与返回 |
+|---|---|
+| bridge_ax_scan(status: *mut i32) -> *mut c_void | 现有 scanner；retained snapshot；null 为失败，读取 status。 |
+| bridge_ax_snapshot_json(handle: *mut c_void, length: *mut usize) -> *const u8 | scanner；借用 snapshot 内存，复制或在 handle 生命周期内解析有效长度，限制4MiB。 |
+| bridge_ax_snapshot_element(handle: *mut c_void, which: i32) -> *mut c_void | scanner；which=0 编辑器，1 发送按钮；借用指针、null拒绝；不得跨 handle 生命周期保存。 |
+| bridge_ax_same_window(first: *mut c_void, second: *mut c_void) -> i32；bridge_ax_current_window(handle: *mut c_void) -> i32 | scanner；非零为真，不用窗口标题替代真实窗口身份。 |
+| bridge_ax_release(handle: *mut c_void) | scanner 释放每个成功取得的 snapshot 一次；Rust RAII 负责。 |
+| CFStringCreateWithBytes(allocator: *const c_void, bytes: *const u8, length: isize, encoding: u32, external_representation: u8) -> *const c_void；CFRelease(value: *const c_void) | 系统 CoreFoundation；以 UTF-8 (0x08000100) 创建 CFString，allocator=null，external_representation=0；null 失败。RAII 释放自行创建的非空对象，不释放 scanner 借用的元素。 |
+| AXUIElementSetAttributeValue(element: *mut c_void, attribute: *const c_void, value: *const c_void) -> i32 | 系统 ApplicationServices；AXValue属性和正文 CFString，返回0为 kAXErrorSuccess；非零不证明未写入。 |
+| AXUIElementPerformAction(element: *mut c_void, action: *const c_void) -> i32 | 系统 ApplicationServices；AXPress动作 CFString，返回0为 kAXErrorSuccess；非零不证明未提交。 |
+
+2.0 NativeAx::set_value(handle, body)：由现有 scanner snapshot_element(handle,0) 取编辑器，创建 CFString(AXValue)及CFString(body)，调用系统 AXUIElementSetAttributeValue 一次；任何 null/构造失败返回前置拒绝或按实际阶段不确定。NativeAx::press(handle)：从最后有效 snapshot 取 index1，创建 CFString(AXPress)，由 send_message 先标记已尝试再调用系统 AXUIElementPerformAction 一次。这里的 AXValue 写入和 AXPress 方法由2.0专用 Rust sender 实现；不复制1.0源码、不创建键盘事件、不抢焦点、不新增桥接层或导出符号。FFI声明受 macOS cfg 保护，保留前置安全校验、快照句柄和资源生命周期；用原初始 handle 检查同窗口及最后一次有效 handle 校验按键，防止使用过期元素。
+
+构建实施：既有已验证 scanner 静态库（通常 libbridge_ax_scan.a）作为本地 build 输入，cargo build.rs 在 macOS 且明确启用 native sender 构建时链接库及 Cocoa、ApplicationServices、CoreFoundation framework；保持本地构建输入明确、绝对、可复核，不把私有机器路径/1.0源码提交公开仓库。不要要求 scanner 提供 bridge_ax_set_value 或 bridge_ax_press。Rust 代码直接声明上述系统 ABI，不重编原生扫描器、不修改生产安装。先用 nm 核对 scanner 6组 ABI，验证系统链接和专用 sender 一次实际只读扫描（不得向生产会话写入）；构建或TCC仍失败时保留具体首条错误，GPT裁决。之后继续原同一 PR35，完成全量实现及隔离验证。这不是对未知消息重发或放松门禁的授权。

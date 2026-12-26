@@ -425,7 +425,11 @@ async fn w01_snapshot_query_contract() {
     assert_eq!(v["selectedProjectId"], "a");
     assert_eq!(v["tasks"]["total"], 2);
     assert_eq!(v["taskMetrics"]["total"], 2);
-    assert_eq!(v["currentTask"]["task"]["id"], "one");
+    // TaskDetail serializes the Task fields at the top level via serde(flatten).
+    assert_eq!(v["currentTask"]["id"], "one");
+    assert_eq!(v["currentTask"]["projectId"], "a");
+    assert!(v["currentTask"]["checks"].is_array());
+    assert!(v["currentTask"].get("task").is_none());
     for url in [
         "/api/v1/factory/snapshot?projectId=missing",
         "/api/v1/factory/snapshot?projectId=a&taskId=foreign",

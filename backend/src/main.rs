@@ -10,9 +10,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 #[tokio::main]
 async fn main() -> ExitCode {
-    let c = match std::env::var_os("BRIDGE_CONFIG")
-        .map(|p| Config::load(&std::path::PathBuf::from(p)))
-        .unwrap_or_else(Config::defaults)
+    let c = match Config::load_effective()
     {
         Ok(c) => c,
         Err(e) => {
@@ -120,7 +118,10 @@ async fn main() -> ExitCode {
             let muse = std::sync::Arc::new(MuseAdapter::from_env());
             let rt = std::sync::Arc::new(runtime::Runtime::new());
             loop {
-                let connected = Channel::connect(&url).await.map_err(|e| e.to_string());
+                let connected = tokio::select! {
+                    _ = token.cancelled() => break,
+                    result = Channel::connect(&url) => result.map_err(|e| e.to_string()),
+                };
                 match connected {
                     Ok(ch) => {
                         let ch = std::sync::Arc::new(ch);
@@ -130,7 +131,10 @@ async fn main() -> ExitCode {
                     }
                     Err(e) => {
                         eprintln!("runtime degraded: channel connect failed url={url} reason={e}");
-                        tokio::time::sleep(Duration::from_millis(heartbeat_ms)).await;
+                        tokio::select! {
+                            _ = token.cancelled() => break,
+                            _ = tokio::time::sleep(Duration::from_millis(heartbeat_ms)) => {}
+                        }
                     }
                 }
             }

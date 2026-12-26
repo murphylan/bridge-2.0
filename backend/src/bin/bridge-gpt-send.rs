@@ -47,7 +47,7 @@ impl<B:AxBackend> Sender<B>{
    }
    if Instant::now()>=deadline{return Err(postwrite("prepress_timeout"));}
   }
-  let next=press_handle.unwrap();
+  let next=press_handle.unwrap();if !self.pause.is_file(){return Err(postwrite("pause_lost"));}
   let _pressed=self.backend.press(&next.handle);
   let deadline=Instant::now()+Duration::from_secs(10);
   loop{
@@ -83,7 +83,7 @@ mod mac{
  pub struct NativeAx;
  impl AxBackend for NativeAx{
   type Handle=Handle;
-  fn scan(&mut self)->Result<Snapshot<Handle>,i32>{let mut st=13;let p=unsafe{bridge_ax_scan(&mut st)};if p.is_null(){return Err(st);}let mut len=0;let bytes=unsafe{bridge_ax_snapshot_json(p,&mut len)};if bytes.is_null()||len>4_194_304{unsafe{bridge_ax_release(p)};return Err(13);}let data=serde_json::from_slice(unsafe{slice::from_raw_parts(bytes,len)}).map_err(|_|13)?;Ok(Snapshot{handle:Handle(p),data})}
+  fn scan(&mut self)->Result<Snapshot<Handle>,i32>{let mut st=13;let p=unsafe{bridge_ax_scan(&mut st)};if p.is_null(){return Err(st);}let mut len=0;let bytes=unsafe{bridge_ax_snapshot_json(p,&mut len)};if bytes.is_null()||len>4_194_304{unsafe{bridge_ax_release(p)};return Err(13);}let data=match serde_json::from_slice(unsafe{slice::from_raw_parts(bytes,len)}){Ok(d)=>d,Err(_)=>{unsafe{bridge_ax_release(p)};return Err(13);}};Ok(Snapshot{handle:Handle(p),data})}
   fn same_window(&self,a:&Handle,b:&Handle)->bool{unsafe{bridge_ax_same_window(a.0,b.0)!=0}}
   fn current_window(&self,a:&Handle)->bool{unsafe{bridge_ax_current_window(a.0)!=0}}
   fn set_value(&mut self,a:&Handle,body:&str)->bool{let (Some(k),Some(v))=(Cf::new("AXValue"),Cf::new(body)) else{return false};let e=unsafe{bridge_ax_snapshot_element(a.0,0)};!e.is_null()&&unsafe{AXUIElementSetAttributeValue(e,k.0,v.0)==0}}

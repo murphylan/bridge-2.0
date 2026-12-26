@@ -41,6 +41,12 @@ async fn main() -> ExitCode {
         }
     };
     println!("bridge-backend api={} web={}", c.api_port, c.web_port);
+    let lock_file = std::fs::File::create("/tmp/bridge2.lock").expect("lock");
+    if lock_file.try_lock().is_err() {
+        eprintln!("already running");
+        return ExitCode::FAILURE;
+    }
+    std::mem::forget(lock_file);
     if std::env::var("BRIDGE_RUNTIME").as_deref() == Ok("1") {
         if let Ok(ch) = Channel::connect(&c.nats_url).await {
             let gpt = GptAdapter::from_env();

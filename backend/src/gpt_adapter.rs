@@ -1,5 +1,5 @@
 //! GPT Agent Adapter (0205): AX read/send contract per DESIGN-BASELINE ch.7.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 pub struct Turn {
     pub role: String,
     pub text: String,
@@ -64,15 +64,45 @@ pub fn check_send(
     Ok(())
 }
 pub fn confirm_delivery(before: &[Turn], after: &[Turn], body: &str) -> bool {
-    // Strong proof only: exact-body user-turn count increases and the
-    // new exact turn appears after the before snapshot. Historical or
-    // merely-containing messages never prove this delivery.
-    let count = |ts: &[Turn]| {
-        ts.iter()
-            .filter(|t| t.role == "user" && t.text.trim() == body.trim())
-            .count()
+    // Exact, uniquely continuous history. The initial snapshot must
+    // establish a real boundary; visible historical text is not an echo.
+    if before.is_empty() || before == after || body.trim().is_empty() {
+        return false;
+    }
+    let count = |rows: &[Turn]| rows.iter()
+        .filter(|r| r.role == "user" && r.text.trim() == body.trim()).count();
+    if count(after) != count(before) + 1 {
+        return false;
+    }
+    let mut overlaps = (1..=before.len().min(after.len()))
+        .filter(|&n| before[before.len()-n..] == after[..n]);
+    let overlap = overlaps.next();
+    if overlaps.next().is_some() {
+        return false;
+    }
+    let boundary = if overlap == Some(before.len()) {
+        before.len()
+    } else if after.len() > before.len() {
+        let mut expanded = after.windows(before.len()).enumerate()
+            .filter(|(_, w)| *w == before);
+        if let Some((i, _)) = expanded.next() {
+            if overlap.is_some() || expanded.next().is_some() {
+                return false;
+            }
+            i + before.len()
+        } else if let Some(n) = overlap {
+            n
+        } else {
+            return false;
+        }
+    } else if let Some(n) = overlap {
+        n
+    } else {
+        return false;
     };
-    count(after) > count(before)
+    // Exactly one new user turn, with the exact transmitted body.
+    let mut users = after[boundary..].iter().filter(|r| r.role == "user");
+    users.next().is_some_and(|r| r.text == body) && users.next().is_none()
 }
 
 // Real AX integration: reuses the proven native workers (bridge-ax for
@@ -99,6 +129,7 @@ fn run_worker(
 ) -> Result<String, AdapterError> {
     use std::io::Read;
     use std::os::unix::process::CommandExt;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
     let mut child = Command::new(bin)
         .env("BRIDGE_GPT_BUNDLE_ID", bundle)
         .env(
@@ -124,7 +155,6 @@ fn run_worker(
         let _ = stdout.read_to_string(&mut buf);
         let _ = tx.send(buf);
     });
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break s,
@@ -148,9 +178,9 @@ fn run_worker(
         }
     };
     let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-    let text = rx
-        .recv_timeout(remaining.max(std::time::Duration::from_millis(100)))
-        .map_err(|_| AdapterError::Unknown)?;
+    if remaining.is_zero() { return Err(AdapterError::Unknown); }
+    let text = rx.recv_timeout(remaining).map_err(|_| AdapterError::Unknown)?;
+    if std::time::Instant::now() >= deadline { return Err(AdapterError::Unknown); }
     if !status.success() {
         return Err(AdapterError::WorkerFailed(
             status.code().unwrap_or(-1),
@@ -214,7 +244,8 @@ impl GptAdapter {
                     .as_str()
                     .unwrap_or("none")
                     .to_string();
-                let strong = receipt["ledger_fresh_echo"].as_bool() == Some(true);
+                let strong = receipt["ledger_fresh_echo"].as_bool() == Some(true)
+                    && matches!(proof.as_str(), "full_history" | "unique_user_tail");
                 let reread = self
                     .read_session()
                     .map(|a| confirm_delivery(before, &a, body))
@@ -240,7 +271,16 @@ impl GptAdapter {
                 {
                     SendOutcome::Delivered("reread".into())
                 } else {
-                    SendOutcome::Unknown(e.to_string())
+                    if let AdapterError::WorkerFailed(16, out) = e {
+                        let v: serde_json::Value = serde_json::from_str(&out).unwrap_or_default();
+                        let reason = match v["postwrite_check"].as_str() {
+                            Some(s @ ("input_failed" | "pause_lost" | "prepress_timeout" | "history_changed" | "readback_mismatch" | "window_changed" | "echo_missing" | "press_uncertain")) => s,
+                            _ => "postwrite_uncertain",
+                        };
+                        SendOutcome::Unknown(reason.into())
+                    } else {
+                        SendOutcome::Unknown("worker_uncertain".into())
+                    }
                 }
             }
         }
@@ -299,12 +339,13 @@ mod tests {
     }
     #[test]
     fn echo() {
-        let b = vec![];
-        let a = vec![Turn {
-            role: "user".into(),
-            text: "hi".into(),
-        }];
+        let b = vec![Turn { role: "assistant".into(), text: "ready".into() }];
+        let mut a = b.clone();
+        a.push(Turn { role: "user".into(), text: "hi".into() });
         assert!(confirm_delivery(&b, &a, "hi"));
+        assert!(!confirm_delivery(&[], &a, "hi"));
         assert!(!confirm_delivery(&a, &a, "hi"));
+        let unrelated = vec![Turn { role: "user".into(), text: "hi".into() }];
+        assert!(!confirm_delivery(&b, &unrelated, "hi"));
     }
 }

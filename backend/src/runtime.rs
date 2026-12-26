@@ -53,7 +53,7 @@ enum FailedKind {
 fn classify_failed(reason: &str) -> FailedKind {
     if let Some(code) = reason.strip_prefix("prewrite_code=") {
         return match code {
-            "12" | "32" | "34" => FailedKind::Wait,
+            "12" | "32" => FailedKind::Wait, "34" => FailedKind::Wait, // draft_blocked: target not writable, keep FIFO head
             "17" | "30" | "33" => FailedKind::Unavailable,
             _ => FailedKind::Message,
         };
@@ -321,7 +321,7 @@ impl Runtime {
             } else {
                 m.send(&body, &before)
             };
-            if matches!(&outcome, SendOutcome::Failed(_)) {
+            if let SendOutcome::Failed(reason)=&outcome { if reason.contains("prewrite_code=34") { if let Some(t)=crate::telemetry::global() { t.record("draft_blocked", "runtime", Some(&target_owned), Some(&id_owned), Some("draft_blocked")); } }
                 if let Some(t) = crate::telemetry::global() {
                     let kind = if id_owned.starts_with("nudge:") { "nudge_failed" } else { "failed" };
                     t.record(kind, "runtime", Some(&target_owned), Some(&id_owned), Some("adapter_failed"));

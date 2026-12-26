@@ -1,0 +1,261 @@
+//! Bridge 2.0 GPT sender: bounded worker, 8s prepress rescan recovery (3.9.6).
+use bridge_backend::gpt_adapter::{confirm_delivery, Turn as Row};
+use serde::Deserialize;
+use serde_json::json;
+use std::{io::{self, Read}, path::PathBuf, time::{Duration, Instant}};
+const STEP: Duration = Duration::from_millis(500);
+
+#[derive(Deserialize)]
+struct Request { send: String, before: Vec<Row> }
+#[derive(Clone, Deserialize)]
+struct ScanData { session: String, busy: bool, editors: usize, sends: usize, rows: Vec<Row>, draft: Option<String> }
+struct Snapshot<H> { handle: H, data: ScanData }
+trait AxBackend {
+    type Handle;
+    fn scan(&mut self) -> Result<Snapshot<Self::Handle>, i32>;
+    fn same_window(&self, a: &Self::Handle, b: &Self::Handle) -> bool;
+    fn current_window(&self, a: &Self::Handle) -> bool;
+    fn set_value(&mut self, a: &Self::Handle, body: &str) -> bool;
+    fn press(&mut self, a: &Self::Handle) -> bool;
+    fn now(&self) -> Instant { Instant::now() }
+    fn wait(&mut self, d: Duration) { std::thread::sleep(d); }
+}
+fn strip(s: &str) -> &str { s.trim() }
+fn echo_count(rows: &[Row], m: &str) -> usize {
+    rows.iter().filter(|r| r.role == "user" && strip(&r.text) == strip(m)).count()
+}
+fn user_texts(rows: &[Row]) -> Vec<&str> {
+    rows.iter().filter(|r| r.role == "user").map(|r| r.text.as_str()).collect()
+}
+fn unique_tail(initial: &[Row], prepress: &[Row], obs: &[Row], m: &str) -> bool {
+    let old = user_texts(initial);
+    let before = user_texts(prepress);
+    if old.is_empty() || old != before { return false; }
+    let new = user_texts(obs);
+    let Some((last, retained)) = new.split_last() else { return false; };
+    *last == m && !retained.is_empty() && before.ends_with(retained)
+        && before.windows(retained.len()).filter(|w| *w == retained).count() == 1
+        && echo_count(obs, m) == echo_count(prepress, m) + 1
+}
+fn postwrite(reason: &str) -> i32 {
+    println!("{}", json!({"postwrite_check":reason}));
+    16
+}
+struct Sender<B> { backend: B, pause: PathBuf }
+impl<B: AxBackend> Sender<B> {
+    fn send_message(&mut self, message: &str, before: &[Row]) -> Result<&'static str, i32> {
+        let total = self.backend.now() + Duration::from_secs(22);
+        if strip(message).is_empty() || before.is_empty()
+            || before.iter().any(|r| !matches!(r.role.as_str(), "user" | "assistant") || strip(&r.text).is_empty()) {
+            return Err(31);
+        }
+        if !self.pause.is_absolute() || !self.pause.is_file() { return Err(17); }
+        let initial = self.backend.scan()?;
+        let s = &initial.data;
+        if s.session.is_empty() { return Err(32); }
+        if s.busy { return Err(12); }
+        if s.editors != 1 { return Err(30); }
+        let draft = s.draft.as_deref().ok_or(33)?;
+        if !strip(draft).is_empty() { return Err(34); }
+        if !s.rows.ends_with(before) || !self.backend.current_window(&initial.handle) {
+            return Err(32);
+        }
+        if !self.pause.is_file() { return Err(17); }
+        if self.backend.now() >= total { return Err(postwrite("prepress_timeout")); }
+        let prepress_deadline = std::cmp::min(self.backend.now() + Duration::from_secs(8), total);
+        if !self.backend.set_value(&initial.handle, message) { return Err(postwrite("input_failed")); }
+
+        // One write, one live original handle, no ownership recovery after exit.
+        let next = loop {
+            if !self.pause.is_file() { return Err(postwrite("pause_lost")); }
+            let remaining = prepress_deadline.saturating_duration_since(self.backend.now());
+            if remaining.is_zero() { return Err(postwrite("prepress_timeout")); }
+            self.backend.wait(STEP.min(remaining));
+            if !self.pause.is_file() { return Err(postwrite("pause_lost")); }
+            if self.backend.now() >= prepress_deadline { return Err(postwrite("prepress_timeout")); }
+            let result = self.backend.scan();
+            if self.backend.now() >= prepress_deadline { return Err(postwrite("prepress_timeout")); }
+            if !self.pause.is_file() { return Err(postwrite("pause_lost")); }
+            let Ok(next) = result else { continue; };
+            let n = &next.data;
+            if !self.backend.same_window(&initial.handle, &next.handle) || n.session != s.session {
+                continue; // temporary switch: never act outside original window/session
+            }
+            if user_texts(&n.rows) != user_texts(&s.rows) {
+                return Err(postwrite("history_changed"));
+            }
+            if n.draft.as_deref().is_some_and(|d| d != message) {
+                return Err(postwrite("readback_mismatch"));
+            }
+            if !n.busy && n.editors == 1 && n.sends == 1
+                && n.draft.as_deref() == Some(message) && self.backend.current_window(&next.handle) {
+                break next;
+            }
+        };
+        if !self.pause.is_file() { return Err(postwrite("pause_lost")); }
+        if !self.backend.current_window(&next.handle) { return Err(postwrite("window_changed")); }
+        if self.backend.now() >= prepress_deadline { return Err(postwrite("prepress_timeout")); }
+        // Mark the submission attempt in control flow: this call executes once,
+        // even if AX returns an error. All following operations are read-only.
+        let echo_deadline = std::cmp::min(self.backend.now() + Duration::from_secs(10), total);
+        let pressed = self.backend.press(&next.handle);
+        let n = &next.data;
+        loop {
+            if !self.pause.is_file() { return Err(postwrite("pause_lost")); }
+            let remaining = echo_deadline.saturating_duration_since(self.backend.now());
+            if remaining.is_zero() { break; }
+            self.backend.wait(STEP.min(remaining));
+            if self.backend.now() >= echo_deadline { break; }
+            if !self.pause.is_file() { return Err(postwrite("pause_lost")); }
+            let result = self.backend.scan();
+            if self.backend.now() >= echo_deadline { break; }
+            if !self.pause.is_file() { return Err(postwrite("pause_lost")); }
+            let Ok(obs) = result else { continue; };
+            if !self.backend.same_window(&initial.handle, &obs.handle)
+                || obs.data.session != s.session || !self.backend.current_window(&obs.handle) {
+                continue;
+            }
+            if self.backend.now() >= echo_deadline { break; }
+            let rows = &obs.data.rows;
+            if echo_count(rows, message) != echo_count(&n.rows, message) + 1 { continue; }
+            let full = confirm_delivery(&s.rows, rows, message) && confirm_delivery(&n.rows, rows, message);
+            let proof = if full { Some("full_history") }
+                else if unique_tail(&s.rows, &n.rows, rows, message) { Some("unique_user_tail") }
+                else { None };
+            if let Some(proof) = proof {
+                if self.backend.now() < echo_deadline && self.pause.is_file() { return Ok(proof); }
+                break;
+            }
+        }
+        Err(postwrite(if pressed { "echo_missing" } else { "press_uncertain" }))
+    }
+}
+#[cfg(target_os="macos")]
+mod mac{
+ use super::*;use std::{ffi::c_void,ptr,slice};
+ #[link(name="bridge_ax_scan",kind="static")]#[link(name="Cocoa",kind="framework")]#[link(name="ApplicationServices",kind="framework")]#[link(name="CoreFoundation",kind="framework")]extern "C"{
+  fn bridge_ax_scan(status:*mut i32)->*mut c_void;
+  fn bridge_ax_snapshot_json(handle:*mut c_void,length:*mut usize)->*const u8;
+  fn bridge_ax_snapshot_element(handle:*mut c_void,which:i32)->*mut c_void;
+  fn bridge_ax_same_window(a:*mut c_void,b:*mut c_void)->i32;
+  fn bridge_ax_current_window(h:*mut c_void)->i32;
+  fn bridge_ax_release(h:*mut c_void);
+  fn CFStringCreateWithBytes(a:*const c_void,bytes:*const u8,len:isize,enc:u32,ext:u8)->*const c_void;
+  fn CFRelease(v:*const c_void);
+  fn AXUIElementSetAttributeValue(e:*mut c_void,attr:*const c_void,val:*const c_void)->i32;
+  fn AXUIElementPerformAction(e:*mut c_void,action:*const c_void)->i32;
+ }
+ pub struct Handle(*mut c_void);
+ impl Drop for Handle{fn drop(&mut self){unsafe{bridge_ax_release(self.0)}}}
+ struct Cf(*const c_void);
+ impl Cf{fn new(s:&str)->Option<Self>{let p=unsafe{CFStringCreateWithBytes(ptr::null(),s.as_ptr(),s.len() as isize,0x08000100,0)};if p.is_null(){None}else{Some(Self(p))}}}
+ impl Drop for Cf{fn drop(&mut self){unsafe{CFRelease(self.0)}}}
+ pub struct NativeAx;
+ impl AxBackend for NativeAx{
+  type Handle=Handle;
+  fn scan(&mut self)->Result<Snapshot<Handle>,i32>{let mut st=13;let p=unsafe{bridge_ax_scan(&mut st)};if p.is_null(){return Err(st);}let mut len=0;let bytes=unsafe{bridge_ax_snapshot_json(p,&mut len)};if bytes.is_null()||len>4_194_304{unsafe{bridge_ax_release(p)};return Err(13);}let data=match serde_json::from_slice(unsafe{slice::from_raw_parts(bytes,len)}){Ok(d)=>d,Err(_)=>{unsafe{bridge_ax_release(p)};return Err(13);}};Ok(Snapshot{handle:Handle(p),data})}
+  fn same_window(&self,a:&Handle,b:&Handle)->bool{unsafe{bridge_ax_same_window(a.0,b.0)!=0}}
+  fn current_window(&self,a:&Handle)->bool{unsafe{bridge_ax_current_window(a.0)!=0}}
+  fn set_value(&mut self,a:&Handle,body:&str)->bool{let (Some(k),Some(v))=(Cf::new("AXValue"),Cf::new(body)) else{return false};let e=unsafe{bridge_ax_snapshot_element(a.0,0)};!e.is_null()&&unsafe{AXUIElementSetAttributeValue(e,k.0,v.0)==0}}
+  fn press(&mut self,a:&Handle)->bool{let Some(act)=Cf::new("AXPress") else{return false};let b=unsafe{bridge_ax_snapshot_element(a.0,1)};!b.is_null()&&unsafe{AXUIElementPerformAction(b,act.0)==0}}
+ }
+}
+fn main(){
+ let pause=PathBuf::from(std::env::var_os("PM_PAUSE_FILE").unwrap_or_default());
+ let mut raw=Vec::new();if io::stdin().take(4_194_305).read_to_end(&mut raw).is_err(){std::process::exit(17);}
+ if raw.len()>4_194_304{std::process::exit(17);}
+ let req:Request=match serde_json::from_slice(&raw){Ok(r)=>r,Err(_)=>std::process::exit(17)};
+ #[cfg(target_os="macos")]
+ {let mut s=Sender{backend:mac::NativeAx,pause};match s.send_message(&req.send,&req.before){Ok(proof)=>println!("{}",json!({"sent":true,"echo_confirmed":true,"ledger_fresh_echo":true,"ledger_echo_proof":proof})),Err(c)=>std::process::exit(c)}}
+ #[cfg(not(target_os="macos"))]
+ {let _=(req,pause);std::process::exit(17);}
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{collections::VecDeque, fs, sync::atomic::{AtomicU64, Ordering}};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    struct Pause(PathBuf);
+    impl Pause {
+        fn new() -> Self {
+            let p = std::env::temp_dir().join(format!("bridge2-send-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+            fs::write(&p, "").unwrap();
+            Self(p)
+        }
+    }
+    impl Drop for Pause { fn drop(&mut self) { let _ = fs::remove_file(&self.0); } }
+    struct Fake {
+        scans: VecDeque<(Duration, Result<Snapshot<u32>, i32>)>,
+        clock: Instant, sets: usize, presses: usize, press_ok: bool,
+    }
+    impl Fake {
+        fn new(scans: Vec<Result<Snapshot<u32>, i32>>) -> Self {
+            Self { scans: scans.into_iter().map(|s| (Duration::ZERO,s)).collect(),
+                clock: Instant::now(), sets: 0, presses: 0, press_ok: true }
+        }
+    }
+    fn row(t: &str) -> Row { Row { role: "user".into(), text: t.into() } }
+    fn data(draft: &str, rows: Vec<Row>) -> Snapshot<u32> {
+        Snapshot { handle: 1, data: ScanData { session: "s".into(), busy: false,
+            editors: 1, sends: 1, rows, draft: Some(draft.into()) } }
+    }
+    impl AxBackend for Fake {
+        type Handle = u32;
+        fn scan(&mut self) -> Result<Snapshot<u32>, i32> {
+            let (cost, result) = self.scans.pop_front().unwrap_or((Duration::ZERO, Err(12)));
+            self.clock += cost; result
+        }
+        fn same_window(&self,a:&u32,b:&u32)->bool { a == b }
+        fn current_window(&self,_:&u32)->bool { true }
+        fn set_value(&mut self,_:&u32,_:&str)->bool { self.sets += 1; true }
+        fn press(&mut self,_:&u32)->bool { self.presses += 1; self.press_ok }
+        fn now(&self)->Instant { self.clock }
+        fn wait(&mut self,d:Duration) { self.clock += d; }
+    }
+    #[test]
+    fn g01_recovery_and_timeout() {
+        let p = Pause::new();
+        let before = vec![row("hi")];
+        let after = vec![row("hi"), row("msg")];
+        let mut switched = data("unrelated", vec![row("other")]); switched.handle=2;
+        let mut busy = data("msg", before.clone()); busy.data.busy=true;
+        let mut missing = data("msg", before.clone()); missing.data.sends=0;
+        let f = Fake::new(vec![Ok(data("",before.clone())), Err(12), Ok(switched), Ok(busy), Ok(missing),
+            Ok(data("msg",before.clone())), Ok(data("",after.clone()))]);
+        let mut s = Sender{backend:f,pause:p.0.clone()};
+        assert_eq!(s.send_message("msg",&before),Ok("full_history"));
+        assert_eq!((s.backend.sets,s.backend.presses),(1,1));
+
+        for (idx,cost,sets,presses) in [(0,23,0,0),(1,9,1,0),(2,11,1,1)] {
+            let mut f=Fake::new(vec![Ok(data("",before.clone())),Ok(data("msg",before.clone())),Ok(data("",after.clone()))]);
+            f.scans[idx].0=Duration::from_secs(cost);
+            let mut s=Sender{backend:f,pause:p.0.clone()};
+            assert_eq!(s.send_message("msg",&before),Err(16));
+            assert_eq!((s.backend.sets,s.backend.presses),(sets,presses));
+        }
+        let mut s=Sender{backend:Fake::new(vec![Ok(data("",before.clone()))]),pause:p.0.clone()};
+        assert_eq!(s.send_message("msg",&before),Err(16));
+        assert_eq!((s.backend.sets,s.backend.presses),(1,0));
+    }
+    #[test]
+    fn g02_draft_history_and_echo_safety() {
+        let p=Pause::new(); let before=vec![row("hi")];
+        let mut s=Sender{backend:Fake::new(vec![Ok(data("msg",before.clone()))]),pause:p.0.clone()};
+        assert_eq!(s.send_message("msg",&before),Err(34));
+        assert_eq!((s.backend.sets,s.backend.presses),(0,0));
+        for next in [data("",before.clone()),data("edited",before.clone()),data("msg",vec![row("changed")])] {
+            let mut s=Sender{backend:Fake::new(vec![Ok(data("",before.clone())),Ok(next)]),pause:p.0.clone()};
+            assert_eq!(s.send_message("msg",&before),Err(16));
+            assert_eq!((s.backend.sets,s.backend.presses),(1,0));
+        }
+        let old=vec![row("msg"),row("hi")]; let shifted=vec![row("hi"),row("msg")];
+        assert!(!unique_tail(&old,&old,&shifted,"msg"));
+        let extra=vec![row("hi"),row("msg"),row("msg")];
+        assert!(!unique_tail(&before,&before,&extra,"msg"));
+        let mut f=Fake::new(vec![Ok(data("",before.clone())),Ok(data("msg",before.clone())),Ok(data("",vec![row("hi"),row("msg")]))]);
+        f.press_ok=false;
+        let mut s=Sender{backend:f,pause:p.0.clone()};
+        assert_eq!(s.send_message("msg",&before),Ok("full_history"));
+        assert_eq!((s.backend.sets,s.backend.presses),(1,1));
+    }
+}

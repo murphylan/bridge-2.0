@@ -126,7 +126,7 @@ impl Telemetry {
                 g.nudge_delivered += 1;
             }
             if kind == "patrol_ok" { g.alerts.remove(&format!("patrol_fail:{}", target.unwrap_or(""))); }
-            if kind == "delivered" || kind == "parked" { g.alerts.remove(&format!("unknown:{}", target.unwrap_or(""))); }
+            if kind == "draft_blocked" { g.alerts.insert(format!("draft_blocked:{}", target.unwrap_or("")), "draft_blocked".into()); } if kind == "delivered" { g.alerts.remove(&format!("draft_blocked:{}", target.unwrap_or(""))); } if kind == "delivered" || kind == "parked" { g.alerts.remove(&format!("unknown:{}", target.unwrap_or(""))); }
             if kind == "nudge_delivered" || kind == "nudge_parked" { g.alerts.remove(&format!("nudge_unknown:{}", target.unwrap_or(""))); }
             if kind == "published" { g.alerts.remove(&format!("publish_fail:{}", target.unwrap_or(""))); }
             if matches!(kind, "unknown" | "parked" | "nudge_unknown" | "nudge_parked" | "patrol_fail" | "publish_fail") {

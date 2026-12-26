@@ -2,7 +2,6 @@ use crate::channel::Channel;
 use crate::gpt_adapter::{parse_frames, GptAdapter, SendOutcome, Turn};
 use crate::heartbeat::Heartbeat;
 use crate::muse_adapter::MuseAdapter;
-use std::collections::HashMap;
 use std::time::Duration;
 /// PM dual patrol (0208, F02 D09-D12).
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -32,7 +31,7 @@ impl Agent {
 }
 pub struct Patrol {
     pub interval: Duration,
-    seen: [HashMap<String, usize>; 2],
+    seen: [Vec<String>; 2],
     initialized: bool,
 }
 impl Patrol {
@@ -68,8 +67,16 @@ impl Patrol {
         if !self.initialized {
             return vec![];
         }
-        let mut counts = self.seen[Self::idx(from)].clone();
-        Self::frames(from, turns)
+        let cur = Self::frames(from, turns);
+        let prev = &self.seen[Self::idx(from)];
+        let mut best = 0;
+        for k in 0..=prev.len().min(cur.len()) {
+            if prev[prev.len() - k..] == cur[..k] {
+                best = k;
+            }
+        }
+        cur[best..]
+            .to_vec()
             .into_iter()
             .filter(|f| match counts.get_mut(f) {
                 Some(n) if *n > 0 => {
@@ -165,3 +172,4 @@ mod tests {
         assert!(!Patrol::should_ack(&SendOutcome::Unknown("x".into())));
     }
 }
+        let cur = Self::frames(from, turns); let prev = &self.seen[Self::idx(from)]; let mut best = 0; for k in 0..=prev.len().min(cur.len()) { if prev[prev.len()-k..] == cur[..k] { best = k; } } cur[best..].to_vec()

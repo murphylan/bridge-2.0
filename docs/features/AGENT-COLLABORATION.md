@@ -203,3 +203,35 @@ Muse 修改 skills/bridge/SKILL.md：更新 Roles/VERIFY 中过时 0011 说明�
 N01–N03 与 M02 其他通信检查共同必过。以候选精确 SHA、方向、实际时钟、epoch、事件 cursor、唯一 nudge id、正常 stream seq、实际发送/回执/接收时间和结果对账，报告阻塞期间尝试数、恢复窗口实际尝试/确认/接收数、最短相邻催办间隔、回复后新增数、正常双向结果。区分 Attempt、Delivered、Unknown/Parked、客户端显示和真实任务推进；任何未知不能算 PASS。测试复用现有自动化，按 QUALITY 数量阈值，不新增独立服务或脚本体系，不用人为缩短30秒的测试冒充实际时长。
 
 **执行次序与出口**：M01 先确认真实端到端工具能力和当前运行版本；M02 安全隔离与自然现场验收，M03 三个真实任务连续交付（历史证据符合 §3.9.2 才复用，缺则报告所需真实任务/授权，不虚构），M04 跨会话、知识、Web 真实验证；M05 CLI 生命周期/回退及候选版本24h连续运行。可在同一候选的安全观测窗口并行收集证据，不影响单主线写入；不得拼接不同候选的时长。涉及实际停服、生产切换/回退、账号切换或发布 Tag 仅按已有明确授权/获准窗口执行。GPT 终审所有必须条件后才裁决0018 Completed/18项全部完成；未经授权不合 main、不打发布 Tag、不改变 1.0。 
+
+
+### 3.9.5 M05 CLI 生命周期缺陷修复 — 方法级冻结（2026-12-27，GPT）
+
+**依据与范围。** 代码基线 19b374a0026c4c20ed0aeced2c89c8aadfb8d7af（PR29），复用 ARCHITECTURE §5.6、DESIGN-BASELINE、FEASIBILITY V06 和 §3.9.2 M05 的三独立进程、统一 CLI、固定安装路径、原生重连、身份核查、优雅停止、数据保护原则。Muse 现场 PID14279 Backend 正常运行而 `bridge status` 返回 stopped；确认无 bridge.pid，running 首个失败为读文件。源码核查：backend/src/bin/bridge.rs 的 running 只读 data_dir/bridge.pid 并 owned（ps command 字符串等于 CLI 相邻 binary），所有失败折成 None；status/stop 均错误将无登记解释为已停止；start 只 spawn Backend，继承调用者环境、不从已知统一配置构造运行方式；NATS/Web 根本未纳入。M05 未通过。01:20 已启动原版本长期观测，继续保留证据，不将它计入修复版本24h。先做隔离实现与验收，生产切换仍需明确授权。不要手工补 PID、重启生产或改 1.0/main。
+
+**交付范围：** 仅复用 backend/src/config.rs、backend/src/bin/bridge.rs 和必要的 backend/src/main.rs 配置读取/现有停止边界，测试放既有验收位置。独立实现 PR；不增常驻 Supervisor、Watchdog、调度器、数据库、后台定时器、通用服务管理平台；不引入未经实测的 launchd 依赖（V06 为候选）。保留生产 `BRIDGE_RUNTIME=1` 固定 /tmp/bridge2.lock，不可改为可配置、不 unlink/绕过运行中锁。CLI 仍非驻留；手工启动的服务不自动接管。NATS/Web/Backend 真实命令由 CLI 分别管理，按既有三进程规范不再由用户记忆参数。暂不增加 CLI 子服务开关、设置页或额外命令。
+
+#### 方法契约（以现有函数为主，必要辅助方法仅限本 CLI）
+
+| 位置/方法 | 输入 → 处理 → 输出/失败边界 |
+|---|---|
+| Config::load/defaults / CLI、Backend main | 保持现有 data_dir、api_port、web_port、nats_url、heartbeat_secs、兼容既有 TOML；统一实际选择规则：显式 BRIDGE_CONFIG 优先，否则 HOME 下既有 data_dir 默认位置 .bridge-2.0/bridge.toml（现有文件优先，无文件只用于基础/读取默认值）；显式文件不存在或不可读必须返回错误，禁止静默切另一套数据。CLI start 所需新增部署字段集中于同一 TOML 的可选 `[services]` 小节，不另建配置体系：nats_bin、nats_store_dir、node_bin、web_dir、state_file、runtime_enabled、nudge_enabled、ax_bin_dir、gpt_bundle_id、muse_cli_cmd、muse_session_id、pm_pause_file、api_token_file（路径字段绝对，既有明确环境变量可用于开发兼容覆盖；若显式环境与已登记运行实例不同，不当成同一实例）。服务所有路径/现有数据位置、工具和已启用模式先由 Muse 只读核实真实运行参数；不填猜测值、不迁移数据目录、不删除旧数据。start 缺部署必要值/配置有误则明确失败，不能默认关掉生产通信却报告启动正常。token 只读经授权现有本机凭据/权限受限的独立文件（api_token_file），不入 TOML 正文、PR、日志、命令参数、浏览器；兼容已有 BRIDGE_API_TOKEN 环境以便隔离测试。生产配置保存在本机，不提交具体路径、账号或凭据。 |
+| pid_file / alive / owned / running（替换 Option） | 由原 bridge.pid 扩展为每进程一个同目录最小身份记录：bridge.pid（Backend）、nats.pid、web.pid，记录 pid、实际可执行绝对路径、OS 进程启动时间身份、服务角色、绑定端口；记录仅运行事实，不存密钥、全文环境、命令正文。复用已有 sysinfo 或真实 Mac 原生身份查询及监听归属查询，避免 ps command 全字符串相等；验证进程启动身份+实际 exe+预期进程/监听归属，不能只靠 PID、名称、端口或 HTTP200。严格解析，旧纯数字 PID 无完整身份仅作现场提示、不作为授权 kill 依据。Running=已登记且身份吻合（另列 readiness）；Stopped=有充分证据无相关活动进程/监听/持有的生产锁；Unmanaged=无可信记录但存在指定服务监听或运行锁/可验证冲突；Unknown=身份不符、无法核查、记录损坏、权限错误等（确认记录对应进程已退出且无冲突才可 Stopped）。没有记录并非 stopped；不凭任意活进程推断归属。读取状态不写入/删除记录、不启动/终止进程。生产锁检查只非阻塞短探测既有锁并立即释放，不截断、不删除；锁存在文件但未持有不等于 running。非发送隔离模式遵从现有 BRIDGE_LOCK_FILE 配置。 |
+| status(c) | 逐一回报 NATS、Backend、Web 的真实状态、PID（可证实才显示）、端口/就绪与明确原因；所有身份/就绪正常才整体 running；存在 Unmanaged/Unknown 或部分服务失效则整体 degraded/unknown，不用 HTTP200 冒充三进程健康。现有 PID14279 若缺登记且真实锁/监听存在必须显示 unmanaged，不补造记录；status 对现场只读。 |
+| start(c) | 先校验完整配置、绝对路径/构建产物和端口、身份、数据路径与运行模式；以 data_dir 下非驻留 CLI 命令互斥锁串行 start/stop/restart（与生产 sender 锁完全不同，仅命令执行期间持有；status 只读）。逐项分类：Running 且真实 readiness 正常复用；Unmanaged/Unknown/端口冲突拒绝，不抢占、不 kill；三项冲突预检在启动任何子进程之前完成。Stopped 才按顺序启动：NATS 使用核实 nats-server 绝对路径，JetStream 开启、loopback 监听、nats_url 本机端口、原 nats_store_dir（拒绝不支持的外部 URL 管理，不偷偷启动新存储）；Backend 复用 CLI 相邻绝对 bridge-backend 和同一 BRIDGE_CONFIG；Web 使用核实 node_bin 直接执行 web_dir/node_modules/next/dist/bin/next 的 start -H 127.0.0.1 -p web_port，cwd=web_dir，使用原 production build，避免 npm 包装 PID 与监听子进程不一致。不自动编译、不启 dev/mock。三子进程明确 cwd、stdin null、独立进程组、stdout/stderr 受控日志；不依赖当前目录/终端。每个子进程 spawn 后核实 OS 身份并原子保存记录；NATS 实际 JetStream 可用、Backend 对应服务的带 token snapshot 成功且 PID 匹配、Web loopback /factory 与代理真实可访问（无发送副作用）后才进入下一步；有界等待/失败报告，不打印 token。已有 Running 未就绪报告 degraded，不把它当已停止。 |
+| start 中已有 Command 环境构造 | 仅对 Backend 映射已核实运行环境：BRIDGE_CONFIG（同一绝对文件）、BRIDGE_RUNTIME=0/1、BRIDGE_PM_NUDGE=0/1、BRIDGE_STATE_FILE（原权威投递状态文件）、BRIDGE_AX_BIN_DIR、BRIDGE_GPT_BUNDLE_ID、BRIDGE_MUSE_CLI_CMD、BRIDGE_MUSE_CLI_SESSION_ID、PM_PAUSE_FILE、BRIDGE_API_TOKEN；发送启用时路径/真实会话标识/合法 pause 文件必需，由原 Adapter/Worker 再校验，不放松门禁，保留已核实 HOME/PATH/TCC 实际会话所需环境。Web 只注入其所需 BRIDGE_API_TOKEN、BRIDGE_API_PORT；NATS 不注入 Agent/token。禁止 NEXT_PUBLIC、记录环境转储、将密钥放 argv。独立新隔离场景可显式关闭 Runtime 并使用现有 BRIDGE_LOCK_FILE；同一次启动的三服务必须共享正确配置和端口。 |
+| 启动失败回滚（复用 stop 的安全身份判定） | 仅按反序停止本次已经启动且身份仍验证通过的子进程；绝不停止本次前已 Running 或未知服务。记录失败阶段及残余真实状态；状态记录写失败需安全撤销刚 spawn 的确切子进程并等待退出，不能遗留自动发送者。运行状态不因失败删除，NATS/SQLite/投递状态文件均不清理。 |
+| stop(c) / restart(c) | 预检三进程身份，存在 Unmanaged/Unknown 则拒绝整体控制并说明原因（包括 PID 缺失的14279）；不删除未知记录、不对未知 PID signal。只向身份再次验证一致的所属进程发 SIGTERM，Web→Backend→NATS；等待实际退出（Backend 等待覆盖现有 graceful shutdown、API 与 Runtime join 上限，至少65秒有界预算；其余按实际服务停止限时），确认 PID/启动身份及监听释放后才删除对应记录；超时保留记录/状态，停止反序推进，不盲 kill -9、不继续切新版。Stopped 项幂等；restart 在同一 CLI 互斥范围内完整 stop 成功再 start，不销毁任何业务数据。主进程现有 CancellationToken/状态持久化/固定 sender 锁继续生效；若发现取消后可能遗留实际发送者，先提交证据和最小修复裁决，不能用强杀当正常停止。 |
+| 既有手工部署向 CLI 管理切换（不是自动接管） | 只读确认现有三服务真实二进制、启动环境、原配置/端口/状态位置、业务数据备份、1.0 未发送、可回退版本；先隔离完成以下验收。等 Murphy 已批准具体切换窗口才按既有经核实的手工停止方式安全退出旧实例（确认锁释放、在途物理发送结束）；随后同配置由候选 CLI 正式 start；失败安全停止新实例并恢复已验证旧2.0版本。禁止为了测试写伪造 PID、自动收编或重启现有生产14279。 |
+
+#### 五组验收（复用现有测试，最多5新增有效组；真实 Mac 实测另列）
+
+| 编号 | 实际可观察通过标准 |
+|---|---|
+| L01 身份/幂等 | 隔离模式真实 CLI 运行，分别构造缺记录但监听存在、陈旧/错误身份、损坏记录、正确身份、确实停止五类：status 不误报 stopped、未知 stop/restart/start 不产生信号/第二实例/删记录；真实相同 start 两次复用 PID，重复 stop 安全；真实生产14279只读证据可复用但不作为隔离测试通过。并发两个 CLI 生命周期命令不重复启动，生产固定 sender 锁仍拒绝第二发送实例。 |
+| L02 三进程完整生命周期 | 隔离独立配置、数据和端口，执行真实 bridge start/status/stop/restart，不带操作附加参数；记录 NATS→Backend→Web readiness/PID与反向停止、失败退出。Web 代理实际200，snapshot实际200，明确 runtime off 与启用差异。不依赖临时手工执行三条启动命令、不改变生产。 |
+| L03 配置及持久化 | 从清洁 shell 使用同一配置启动，检查实际环境映射（仅键存在/安全值比对，不回传 token 内容）、选择真实状态路径、JetStream 消息/消费者与任务 SQLite、Runtime 状态在重启后仍在；拒绝无效配置/冲突/未知身份、token不进入Web bundle/日志。正常发布/消费和单实例依原设计，不用生产会话作为隔离 Adapter。 |
+| L04 故障与回退 | 隔离故障：Web 启动失败只回滚本次已启服务，原有服务不受影响；NATS 暂不可用 Backend 显式降级、恢复后原生重连；独立 Web 退出不影响 Backend；停止超时不清账不启动重复实例、未知 PID 不杀。实际验证旧版回退操作及状态保持，生产切换必须有用户授权，不用测试 harness 冒充正式 CLI。 |
+| L05 发布线 | 独立 PR 实际全量 Rust 测试及 Web 必要回归、五项自检（最终HEAD一致）；GPT审查合并后按明确授权窗口正式管理三进程，复核实际 PID/版本/端口/任务/双向通信、安全停止。旧01:20观测作为旧版本证据保留；候选修复部署后重新开始同一版本24h观测，仍需完成 N01及 §3.9.2 M01–M04 缺证，不提前结项。 |
+
+此规格是原设计范围内实际缺陷修复，不改变通信、任务或催办业务语义。现有运行路径、原状态文件或现场环境无法取证时，Muse先报告首个具体缺项；不能猜测配置或扩大实现。正式实现前把已核实的 Mac 路径/命令（不含隐私、token）与冻结方法对齐；发现具体原生接口不可用则提出最小替代并经 GPT 裁决，不自行新增运维体系。

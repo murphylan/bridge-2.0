@@ -79,3 +79,74 @@ API 正式选型：REST + JSON + OpenAPI，不引入 GraphQL。统一快照与�
 
 产品设计确认 → 正式归档 → 实读仓库与最小原型验证 → 方法级设计（接口、数据模型、组件及方法职责）→ 研发任务拆分及验收冻结 → Muse 正式编码、独立测试与部署。GPT 负责设计、验证、文档、审查裁决。当前不启动正式功能编码，不修改 main，不影响1.0。
 本文件为已确认设计的合并归档，不声称技术验证通过。候选指标、视觉参数、接口和目录须在验证阶段明确；设计图最终美术资产仍待确定。
+
+
+## 9. BRIDGE-2-0016 数字工厂真实指标及动画 — 方法级实施冻结（2026-12-26，GPT）
+
+### 9.1 依据、实际现状及交付
+
+基线 199d411ba3d65b1966dab82f80e48849046d8adf（0015 PR25）。沿用本文件 §1–8、DESIGN-BASELINE.md §3/4/7、ARCHITECTURE.md §5.4–5.5、F02 最新容错/催办裁决、TASK-MANAGEMENT.md §7、BRIDGE-2.0-NUMBER-BOUNCE.md、NUMBER-BOUNCE-DEMO.html、AGENTS.md、QUALITY.md。保留用户已确认的大屏布局、深空蓝科技感、中央两角色与真实电流、统一 Number Bounce；视觉展示采用六个区域（原九区的6–9合并），不再设计产品布局。最终裁决取消五阶段状态/阶段历史，故早期五阶段量化卡不再做阶段跟踪或伪造数量；区域5以实际任务、DoR/DoD、交付事实取代。
+
+已实读基线源码：backend/src/api.rs 只有真实任务/项目 REST 和 OpenAPI；factory.rs 的 Factory::projects/list/get/metrics 等唯一 SQLite 方法；Heartbeat::status 有 running/sequence/last_tick_at；Runtime::run_ticks 为四个独立任务，Patrol::tick_source、Channel::publish/consumer_info、Runtime::deliver_one/maybe_nudge/commit/send_bounded、executor::run_in/agent_run 有真实操作，但无统一展示投影；main.rs 已有同进程 Axum loopback listener、BRIDGE_API_TOKEN 及 Config.api_port/web_port；web/package.json 在此 ref 不存在。Shell 的 agent_run 是现有函数，尚未核实有生产入口持续调用；Skill 是 Agent 文档，无运行时回执。未声称已做真实浏览器 POC 或 macOS 验收。现有 HTML 原型仅供视觉对照。先以本规格在独立环境完成最小真实快照/轮询及 Number Bounce 联动检查，再扩展其余区域，不另立泛化验证工程。
+
+交付为现有 Rust Backend 的只读投影 + 新 web/ Next.js 实际工程，保留 NATS/Backend/Web 三进程。一个任务分支、独立 PR；可先在同一分支完成后端/契约，再实现 Web。不得新增独立指标、事件、监控、Shell 服务、总线、数据库、任务影子状态、SSE/WebSocket、Python、Supervisor/Watchdog、复杂阶段或虚假运行数据。仅为展示增加必要的有界内存观测；不改变业务分支、发送顺序、超时、确认、NATS/Heartbeat 调度、Runtime 持久化/ACK 逻辑或 1.0。0018 催办积压验收独立，0016 不顺手改催办算法。现有设计许可的真实指标来源与无法取值的状态见下表。
+
+### 9.2 数据 DTO、指标口径与唯一权威
+
+新建 backend/src/telemetry.rs（仅进程内观测）和 backend/src/system.rs（OS 采样）或等价最小文件组织；DTO 与聚合 handler 放现有 api.rs / 单一 dashboard.rs，lib.rs 导出必要模块。API JSON camelCase，时间 UTC RFC3339 或明确 *AtMs Unix 毫秒（下列 DTO 使用 sampledAtMs）；持续时间 durationMs、字节 bytes、百分比 cpuPct/memPct 0–100，TaskMetrics.completionRate 沿用 0–1。每个区块统一 Sample<T> = {state:"fresh"|"stale"|"unavailable"|"off", sampledAtMs:number|null, source:string, value:T|null, reasonCode?:string}；fresh 的 0 是真实零，unavailable/null 不伪造零，错误保留上一有效值并 stale（没有上一值则 unavailable），off 只在确知功能关闭时使用。时间/版本/源不同不要求跨模块全局事务；同一模块数值来自同一读取，任务指标和列表独立读取可能遇真实并发修改，Web 不强行校正，以后续快照同步。
+
+| 展示项 | 权威来源与计算 |
+|---|---|
+| 任务方块、已完成/进行/待办/取消、完成率、DoR/DoD、缺失项 | Factory::list/get/metrics 真实 SQLite，原 DTO 不重算。新增 Factory::recommended_pending(project_id) 只读查询返回一个已具备≥1 DoR且全 Pass 的最高 priority Pending（沿 list 的 priority DESC, created_at ASC, id ASC 排序；复用 metrics 的 DoR 谓词，若无返回 null），只作展示，不写状态/派发；取消任务用中性样式。今日完成仅以当前 Completed 且 completed_at 在明确 UTC 当天的范围计算（标注UTC，不作当地时间推断），在 Factory::metrics 现有事务内可追加字段 completedTodayUtc，禁止另建统计表；取消不计完成。无阶段时间/实际部署事件时不显示“今日交付”、评审/覆盖率/返修等虚假数值。 |
+| 当前任务 | 用户点击选中的真实 taskId 或未选择时第一项 InProgress（同现有排序）；没有 InProgress 显示无当前任务，推荐任务不冒充正在进行。Factory::get 返回 title/description/status/assignee/branch/prNumber/revision/checks/blocker/resolutionNote/createdAt/updatedAt/completedAt 等，只显示实际存在字段/引用；createdAt→completedAt 或现在只能称“登记至完成/当前时长”，不是开发净耗时。DoR/DoD 分数来自 checks，缺定义显示未指定，不能用检查数代替任务完成百分比。通信/Shell/自检没有可靠任务绑定时只显示全局。 |
+| Heartbeat | Heartbeat::status() 原生读取 running,sequence,last_tick_at；周期 Config.heartbeat_secs；lastTickAtMs 由同次单调时钟 elapsed 换算墙时（无 tick→null），不新启动 Heartbeat。实际 sequence 增加才金色脉冲；stale/停止不动画。 |
+| Agent/Patrol | Runtime::run_ticks 的两路实际读取和 Snapshot.observe/invalidate、tick_source 完成处；每目标统计自本进程起真实完成巡检轮数、读成功/失败、最近观测/变化、发布失败。读失败不计成功；未结束不计完成；读取成功而 publish 失败如实分别展示。活动/空闲采用同现有 Snapshot.fresh 和5秒规则，只称观测状态，不猜思考/内部在线状态；无有效快照为 unknown；不向 UI 暴露 Turn/raw history。 |
+| Channel | 每目标 consumer_info 的实际 num_pending/num_ack_pending；在已存在 Runtime 巡检读取处更新，查询失败标 stale/unavailable，不能将 ackPending 当发送中或 delivered。发布确认数取实际 JetStream PubAck；两个目标分别统计；broker ACK 与真实送达分列。NATS 失败只显示对应降级，不阻塞任务/Heartbeat/系统。 |
+| 转发、发送中、失败、Unknown、Parked、跟催、最近通信 | Runtime 真正启动 Adapter 尝试、成功持久化状态转换、真实结果及 ACK；区分尝试、当前在途、明确失败尝试、Unknown 与隔离终态；只把强回读且 Delivered 持久化成功计入已确认送达。明确失败后合法重试不计为新的已发布消息，补 ACK 不增加 Delivered，Parked 不是 Delivered。跟催单列尝试/实际已确认，不入 Channel 正常统计，不把进入 maybe_nudge 计发送。全部事件计数为本运行实例期间观测（since startedAtMs），不是今天总量/累计历史；可展示真实0，重启清零时明确新实例。不从完整 ledger 补造历史统计、不清理原状态。 |
+| Shell、Skill、自检、知识 | 若现有运行入口实际调用 executor::run_in，才取真实 spawn/exit/duration/timeout；未接入同一 Backend 的调用路径无法观测则 unavailable，不新建 Shell API 或平行账本。Skill/自检无独立真实回执，不从“继续”推导成功/次数。知识仅可在确认项目 root 内只读已存在 bridge/KNOWLEDGE.md 的文件存在/mtime，禁止跟随越根链接、扫描整个工作区或暴露正文；元信息无法可靠取得显示 unavailable。不读原生 Memory。 |
+| 系统 CPU/RAM/运行时长/版本 | sysinfo（锁定与现有 Rust 兼容版本、Cargo.lock），全机 CPU global_cpu_usage 百分比、used_memory/total_memory bytes 与 100×used/total，首次 CPU delta 未成立 null、无效/分母0 null；采样时间及范围标明“本机全局”，非 Backend 进程。main 真实 pid、CARGO_PKG_VERSION、启动 Instant/startedAtMs/uptimeMs。API成功仅说明此接口成功，不等于所有组件健康；Web 失败保留标过期。 |
+| 告警 | 来自真实读取失败、NATS连接/消费失败、发送 Unknown/Parked、明确持久化/采样错误等事实；稳定 code+target 键，恢复后消除当前故障或标恢复，保留有界最近事件；DoR缺失/待用户裁决另作提示，不合成虚假告警或红色故障。未实现主动探测时不冒充健康。 |
+
+### 9.3 Rust 方法级接线（纯观测，不干预通信）
+
+| 方法 | 输入 → 行为 → 输出/失败 |
+|---|---|
+| Telemetry::new(started_at_ms), record(event), snapshot(after_cursor) | main 一次 Arc 共享；有界投影小锁只复制/改内存，不锁跨读取/发送/ACK/SQL、不得等待远端或落盘。记录稳定 epoch（进程启动纳秒+PID 等唯一实例标识）、单调 seq、type/source/target/correlationId/atMs/reasonCode；固定方向计数/最新状态，最多128条元数据事件、最近通信最多10条发送记录（按发送时间新→旧，正文仅会话实际发送的最多500字符预览，内存保留，不持久化、不复制普通/历史聊天或 before；后续确认更新同条记录，故障原因脱敏，不暴露 worker stdout/token）。计数不因 ring 淘汰回退；ring 丢失时 cursorGap=true，客户端直接同步最新值不补历史动画。只读 snapshot 无副作用；观测失败/锁异常降级显示，不影响业务或阻断 ACK，不上报原始敏感内容；不另起 event loop 或后台写任务。 |
+| main / ApiState | 注入同一 Telemetry Arc、既有 Heartbeat 状态只读句柄、SystemSampler 及 Factory；保留原 token/auth、loopback、唯一发送锁、唯一 Runtime、四子任务与关闭顺序。Runtime 关闭/未启用及 NATS connect 失败通过主流程现有分支观测，不能以 process alive 推断通信正常。API独立失败仍不影响巡检；API state 在停止后释放，不阻碍 Heartbeat/Runtime join；既有测试构造器可通过缺失观测状态明确 unavailable，不启动第二个 Runtime。 |
+| Runtime::run_ticks / Patrol::tick_source / Channel::publish | 在既有真实读取返回（成功/失败）及单轮处理完成处调用 record，不因 API 页面开启增加任何窗口读取；复用 run_ticks 原有 consumer_info 查询结果记录目标 p/a 和真实采样时间，失败记录 reason，不重查 NATS、不改变原短路/调用。Channel::publish 现有 PubAck 已等待，可返实际 stream sequence（原 callers 同步调整返回 Result<u64,...> 仍是服务确认才成功）；tick_source 在成功后记 source→target、target:seq、published 事件并照旧推进基线。不得在新帧发现或 publish 提交未确认时算发布成功。 |
+| Runtime::send_bounded / deliver_one / commit / maybe_nudge / nudge_intent_blocking | 复用实际调用入口，传入已有 id（正常 target:streamSeq，催办 nudge:target:timestamp）和 kind；在实际调用 Adapter 的任务开始/返回处观测 attempt、outcome，不能在仅持久化意图/读取时称实际发送。失败分类 Wait/Unavailable/Message 仍走原逻辑；Unknown/Parked/Delivered 等业务处置事件只在原 commit 成功后的真实状态转换处记录（旧→新转换一次；Parked ACK确认、Delivered 补 ACK 不再增计；重启恢复已有终态不补历史）。正常 Delivered 记录后 ACK outcome 独立更新；持久化失败即使 native echo 已见也不能计入确认送达。催办 Delivered 及 Unknown 后确认在原 commit 删除成功后记录一次；明确失败只计尝试失败。send_bounded 实际未结束的 handle 不伪造完成。关联正文只在实际送入统一 Adapter 的有限预览，不为观测新增发送或延长生命周期。禁止替换原业务方法、修改尝试、ACK、重试/隔离或 nudge 时机。 |
+| executor::run_in / agent_run | 只在既有真实 Backend 同进程调用可用时通过可选共享 observer 记录 spawn 成功及最后实际 exit/timeout；校验拒绝与 spawn 失败不是执行成功；无生产调用链时标 unavailable、保留原方法，不为展示开新执行入口、不采集命令参数/输出。实测必须经现有白名单真实执行，不用伪造计数；若仍无端到端入口，列入0018验证。 |
+| SystemSampler::sample(now) | 缓存最近 OS 真实采样；单个 sampler、最短5秒间隔（已知 CPU minimum update interval 也须满足），并发请求复用，首次 CPU 显示 unavailable；必要 spawn_blocking 有界执行、超时保留上一样本标 stale，不占 Runtime 锁、不启动常驻采样线程服务或每指标计时器。CPU/RAM 分别校验，数值超范围/非有限拒绝，不以0补齐。 |
+| Factory::recommended_pending / metrics / get / list | 只读推荐查询用现有 DoR 谓词及排序；metrics 在既有只读事务补今日完成真实查询，原字段口径不改；复用 TaskQuery 分页和 TaskDetail，不重注册/改任务，不另算第二套指标。 |
+| api::factory_snapshot(State,ApiQuery<SnapshotQuery>) | GET /api/v1/factory/snapshot?projectId=&taskId=&afterEpoch=&afterSeq=&offset=，projectId/taskId 可选；检查任务属于所选项目，未知项目/任务404、非法参数400，项目未指定返回项目列表及全局信息，不伪选；项目存在时复用 Factory::projects/list(limit=200,offset)/metrics/recommended_pending/get，未指定 taskId 可选第一 InProgress（查询 status=InProgress limit=1）。每源独立有界读取，部分异常作为 Sample，不吞鉴权或请求错误；HTTP 200 不等于模块全好。统一输出 {generatedAtMs,epoch,eventCursor,cursorGap,projects,selectedProjectId,tasks,taskMetrics,recommendedTaskId,currentTask,heartbeat,agents,patrol,channel,communication,shell,skill,knowledge,system,alerts,events,recentCommunications}，其中按来源使用 Sample，任务列表保留 TaskPage.total/limit/offset；全局指标明确 global，不随项目切换伪变化，eventCursor 为本轮最大 seq；首读或 epoch不符返回当前状态和 cursor、不回历史事件；afterSeq 在有效窗内返回有界 seq>afterSeq 事件，超窗返回 gap；events 与相应计数同一 Telemetry 快照。后台任务继续，不调用任何控制/发送/消费动作。Utoipa 把真实 DTO/路由/Bearer/错误纳入现有 openapi.json。 |
+
+最近通信只展示最后10条发送记录（包含真实跟催，不包含未发送积压），送达状态可为尝试/明确失败/Unknown/Parked/Delivered；正文预览仅在本机内存、不长期保存。原发送权威状态中未闭环所需证据不清理、不为展示复制到新账本；告警原因只传稳定脱敏 code，详细只保留原有诊断途径。既有通信状态文件不是 UI 历史源。统计和事件无法证明的情况标未知/仅当前运行期，不宣传 exactly-once 或历史完整性。
+
+### 9.4 Web 方法级契约
+
+web/ 全新 Next.js App Router + React/TS/Zustand/CSS Grid/SVG/CSS；版本按实际兼容 Node 24 与锁文件冻结，不引入动画引擎。使用已批准视觉参考和合法自有资产；内嵌角色/线路 SVG 可独立绘制，不复制第三方角色和旧项目整体代码。既有 docs/NUMBER-BOUNCE-DEMO.html 仅验视觉；无生产 mock 或自动随机数。按 Config.web_port（默认值以现有 Config 为准）启动 loopback Web，开发/验收与 1.0 完全隔离。Backend API 凭据仅存在 Next 服务端环境 BRIDGE_API_TOKEN，端口从已确认 Config 映射（非浏览器传入）；不放 NEXT_PUBLIC、JS bundle、localStorage、URL 或日志。单一同源只读 Route Handler 代理固定 loopback snapshot、任务详情及必要项目读取路径，校验项目/任务 ID、查询参数、Host 为实际本机地址/端口、同源请求/拒绝跨源、无透传任意 URL/方法/Authorization，禁止缓存敏感响应、CORS 或公网监听；服务端请求 abort/timeout，失败返回真实错误，不暴露 token/内部异常。现有 Agent 写 API 不由 Web 开新写口。以真实 OpenAPI 生成 TS 类型（受控本地构建或生成步骤，产物可提交，不带凭据）。
+
+| 方法/文件（可合并最小组件，职责不变） | 契约 |
+|---|---|
+| app/factory/layout.tsx / page.tsx | 根路径到 factory（仅一次导航），持久布局挂载一个 FactoryController，六个区域与一个 DetailDrawer；页面设置/项目切换不重挂载根、中央场景及无关卡。Selector 与组件 stable key 用真实 ID，默认选择首个实际项目，仅 UI 偏好可本地保存项目 ID；已存 ID 不在列表时回退有效项目/空，不硬编码 bridge-2.0。项目选择只影响任务数据，不改变 PM。 |
+| lib/factoryApi.ts::fetchSnapshot(query,signal), fetchTaskDetail(id,signal) | 同源 GET Route Handler，no-store，5–8秒有界请求，验证返回基本契约，取消/错误不当空数据；按真实 generatedAtMs 与请求 generation 防旧响应覆盖新项目。详情按需，读回最新 revision；任务分页保留 total，未加载页不得显示“全部已展示”。 |
+| hooks/useFactoryRefresh.ts::start/refreshOnce/stop | 根 Layout 唯一控制器：首次立即获取，完成或失败后 setTimeout（默认5秒，失败指数退避上限30秒）；仅一个在途同类请求，unmount/项目切换 abort，旧 generation 结果丢弃，timer/visibility listener 清理；隐藏页暂停动画并把刷新降至30秒或暂停，回前台立即单次同步、重建事件基线。StrictMode 重挂验证无重复定时器、不用 router.refresh/location.reload、不在各卡片开 timer。 |
+| store/factoryStore.ts::applySnapshot / setSelection / markStale / setDetail | 分离 server 数据、selectedProject/task、Drawer/Popover/scroll 等 UI 状态；只替换实际变化的 slice（比较数据值而非 sampledAt 每次强迫全部卡重渲染），任务按 ID 内容比较、未变引用复用；项目切换取消旧任务数据，局部 loading 不重置全局场景。网络错误保留最近有效值、stale 标时，第一轮缺失显示—；真实源 off 区分；比较当前项目与 epoch，重启/初次/gap/前台恢复或 stale→fresh 均静态同步本次数值和 cursor，不追播。字段级 Zustand selector，避免整个 store 订阅；高频事件视觉合并且最终数据准确。 |
+| components/factory/Navigation,TaskBlocks,ResearchMetrics,CurrentTask,RuntimeMetrics | 顶部项目切换、真实全局告警与设置入口，区域2 CSS Grid 固定容器按容器尺寸和当前页任务数量自动计算方块边长，按状态分组自下而上，完成绿/进行蓝/推荐紫/待办灰/取消中性、已知 DoR 缺失橙边；有 hover 摘要和可访问状态文本，点击真实 ID 打开抽屉。区域3 3×3 初始密集指标按真实字段，区域5 当前真实任务卡，区域6合并 Heartbeat/双巡检/Channel/双向通信/Shell/Skill/知识/CPU/RAM/告警。系统资源固定单独显示 CPU%/内存%，不藏在详情。不可得用“—/未知/关闭/过期”与来源说明，不硬编码15/18/16/18或虚构效率。设置中提供现有 Skill 的 GPT/Muse INIT 标准提示词和项目公开定位/复制，不自动发送或修改配置、不宣称未接线热切换已可用。 |
+| AnimatedNumber.tsx::AnimatedNumber(value,format,semanticColor,importance,stale,animate) | 一套共享组件，立即呈现新值；前值保存在 ref，只比较真实格式化显示且数值有效的新旧变化，初始化/epoch reset/缺失切换/后台/降动态/陈旧静态；增加 upward、减少 gentle downward，CSS transform/opacity 预压→跃起→落地回弹→原位，默认420ms，普通5px、核心8px（允许按正式规范微调），tabular-nums，固定容器/不移动标签。高频更新仅合并视觉、显示始终最新，不堆积 timeout 或动画；CPU/内存只按5秒采样及一位小数变化。语义色按状态非数值增减。动画结束清除 class，prefers-reduced-motion 静态。 |
+| FactoryScene.tsx / useSceneEvents::ingest | 两角色 GPT 蓝/Muse 绿、Heartbeat 金、跟催橙、异常红；真实 published 只点亮对应源→Channel；实际 Adapter attempt 点亮 Channel→目标发送线路（未完成不得点亮送达端），Delivered 事件才目标确认回光/送达数字；ACK 单独标识 broker，Unknown/Parked 不显示成功；Shell 确有真实事件才工具动作、自检无证据不播。事件用 epoch+seq 和 correlationId 联动，同一 seq 不重播；一次轮询最多播放同方向/同类型合并脉冲（有限队列≤16，溢出只合并视觉不丢计数），CSS duration 350–500ms，播放完释放，后台/断线/重启/gap丢弃视觉队列而非业务数据。环境光可持续但明显不同于业务脉冲；中央实例不随轮询重建；用户点击角色/线路看全局真实事实。 |
+| DetailDrawer/MetricPopover/EventList | 一个右侧 overlay Drawer，显示指标口径、采样范围/时间、真实 task checks/证据、近10通信、当前告警与有界事件；允许抽屉内部导航返回，不嵌套，不挤压布局/丢滚动。异步详情取消过时请求，错误/过期与空分开，不自动关闭。全部清空、配置热切换等会改变真实业务的操作不在本任务补造：已有可用权威入口方可后续接线，经裁决；本任务不新增删除或写通道。 |
+
+### 9.5 实施顺序及五组验收（真实源优先）
+
+Muse 同步本冻结 SHA；先核实锁文件/现有启动参数、Config 默认端口、Web 不存在的事实及合法视觉资产；先完成 Rust 真实 snapshot/事件观测与 OpenAPI，验证后再实现 Next 生产数据链路与各区域、共享跃动、中央动画。部署用实际现有环境和端口、保留 NATS/任务 SQLite/Runtime 状态；只在 GPT PASS 后按当前正式入口启动 Web、必要时受控升级 Backend，不双实例、不重启1.0、不清账本；Web单独停止不影响通信。启动/回退及 24h 运行列0018的整体验收，不声称已验证。未证实完整 Shell 外部调用/Skill 内部记录及阶段数据仍为明确不可得，不为填表硬加功能。
+
+| 组 | 真实可观察标准 |
+|---|---|
+| W01 REST/指标源 | 隔离 data_dir/端口、BRIDGE_RUNTIME 非1，真实 GET snapshot+OpenAPI/Bearer、空项目、真实 SQLite 18项口径或隔离不同状态/DoR 数据；项目切换、分页、推荐、当前任务与既有 list/get/metrics 对账；关闭/失败/0/null 各不同；CPU首采样 null、连续有效采样对照 Mac OS，CPU/RAM 页面可见，错误保留过期值。校验 token 不进客户端，拒绝任意 URL/非本机/跨源、无并发业务写。 |
+| W02 真实通信观测 | 隔离 NATS、真实发布/消费或获准的同一实际会话唯一正文双向实测；发布确认、实际尝试、Delivered 后 ACK、Unknown/Failed/Parked 与重投补 ACK分别记录，与 Runtime/NATS 实际记录逐项对账；首次不重放、ring gap/epoch 重启不补播、近10展示、无历史正文持久化；正常操作未增加 Agent 读取/发送且无行为变化。不可安全模拟真实发送故障时用既有 Runtime 测试/隔离受控异常，标明不同证据。 |
+| W03 Web真实页面 | tsc、Next production build、实际 loopback 浏览器（目标桌面1440×900、窄屏980/移动可滚动不溢出）；核对六区、项目切换、任务ID/数量/DoR/DoD、CPU/RAM、双向运行卡、告警与抽屉来源，不用 demo 当生产。一次实际任务/API变化仅相关数字/方块更新，场景和抽屉滚动/交互不丢；真实0与未知明显区分。 |
+| W04 视觉/刷新/恢复 | 对照已批准 NUMBER-BOUNCE 原型，增/减/不变/首次/断线恢复/epoch/后台/降动态设置/高频合并，未变跃动0次，数值准确；真实 publish→attempt→Delivered 联动，Unknown 不显示成功；浏览器 Network 确认唯一5秒控制器、请求不重叠、无整页刷新/重复挂载，丢包后自动恢复且陈旧值标记；在隔离环境停止 API 或模拟网络阻断，不影响生产发送；可记录渲染次数及前后 15–30分钟运行内存变化，非24h结论。 |
+| W05 交付与现场 | 五项自检、独立 PR 的最终精确 HEAD、Rust/TS/Web必要回归按 QUALITY；复用现有测试，新增最多5有效组（Rust/TS合计按有效用例计数，不人为拆分/隐藏，必要先治理）。GPT 对照实际 diff、真实来源及截图/网络证据终审，PASS 即合入 bridge2.0；Muse 同步、实际部署/确认单 Backend/单 NATS/Web、API/页面真实项目数量、双向联动与独立测试；24小时稳定、跨账号、完整自我研发和催办积压不重放归0018必过项。未实际运行的部分不假 PASS，未达到本任务 DoD 不标 Completed。 |
+
+0016 DoD：真实 Backend 快照及 OpenAPI、真实 Web 大屏全区、真实任务/运行指标和事件联动、CPU/RAM 可见、统一 Number Bounce、唯一轮询与故障恢复全部有本任务证据；真实 Shell/Skill 等未接线数据明确不可得并列后续实测；不把未确认历史统计/今日送达硬造。上述接口 DTO、环形观测容量/采样/分页、防重放、只读 Web 代理及推荐规则是对原已确认设计的待定实现细节冻结，不改原业务架构。纯观测不可改变实际交付行为，若验证发现必须改变原方法语义，先提供证据给 GPT/Murphy 裁决。

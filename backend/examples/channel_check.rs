@@ -11,14 +11,14 @@ async fn main() {
         println!("published");
     } else {
         let c = ch.consumer("gpt").await.unwrap();
-        let (b1, m1) = next_body(&c).await.unwrap();
+        let (b1, m1) = next_body(&c).await.unwrap().unwrap();
         println!("first={b1}");
         // no ack: redelivery check happens on next run with same durable
         if mode == "consume-ack" {
-            m1.ack().await.unwrap();
-            let (b2, m2) = next_body(&c).await.unwrap();
+            m1.double_ack().await.unwrap();
+            let (b2, m2) = next_body(&c).await.unwrap().unwrap();
             println!("second={b2}");
-            m2.ack().await.unwrap();
+            m2.double_ack().await.unwrap();
         }
     }
 }

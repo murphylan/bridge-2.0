@@ -89,7 +89,16 @@ pub struct GptAdapter {
     pub sender_bin: PathBuf,
     pub bundle_id: String,
 }
-fn run_worker(bin: &PathBuf, bundle: &str, input: &str) -> Result<String, AdapterError> {
+/// Bounded subprocess (D05): on timeout the whole process group
+/// is killed and reaped, never just the waiting future.
+fn run_worker(
+    bin: &PathBuf,
+    bundle: &str,
+    input: &str,
+    timeout_secs: u64,
+) -> Result<String, AdapterError> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
     let mut child = Command::new(bin)
         .env("BRIDGE_GPT_BUNDLE_ID", bundle)
         .env(
@@ -98,21 +107,42 @@ fn run_worker(bin: &PathBuf, bundle: &str, input: &str) -> Result<String, Adapte
         )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        .process_group(0)
         .spawn()
         .map_err(|_| AdapterError::Unknown)?;
-    child
-        .stdin
-        .take()
-        .ok_or(AdapterError::Unknown)?
-        .write_all(input.as_bytes())
+    let pid = child.id();
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(input.as_bytes());
+    }
+    let mut stdout = child.stdout.take().ok_or(AdapterError::Unknown)?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = String::new();
+        let _ = stdout.read_to_string(&mut buf);
+        let _ = tx.send(buf);
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = Command::new("kill")
+                    .args(["-KILL", &format!("-{pid}")])
+                    .status();
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(AdapterError::Unknown);
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Err(_) => return Err(AdapterError::Unknown),
+        }
+    };
+    let text = rx
+        .recv_timeout(std::time::Duration::from_secs(2))
         .map_err(|_| AdapterError::Unknown)?;
-    let out = child
-        .wait_with_output()
-        .map_err(|_| AdapterError::Unknown)?;
-    let text = String::from_utf8(out.stdout).map_err(|_| AdapterError::Unknown)?;
-    if !out.status.success() {
+    if !status.success() {
         return Err(AdapterError::WorkerFailed(
-            out.status.code().unwrap_or(-1),
+            status.code().unwrap_or(-1),
             text,
         ));
     }
@@ -147,7 +177,7 @@ impl GptAdapter {
         if self.bundle_id.split('.').count() < 2 {
             return Err(AdapterError::Unknown);
         }
-        let raw = run_worker(&self.ax_bin, &self.bundle_id, "{}")?;
+        let raw = run_worker(&self.ax_bin, &self.bundle_id, "{}", 5)?;
         let rows: Vec<serde_json::Value> =
             serde_json::from_str(&raw).map_err(|_| AdapterError::Unknown)?;
         if rows.is_empty() {
@@ -161,19 +191,12 @@ impl GptAdapter {
             })
             .collect())
     }
-    pub fn send(&self, body: &str) -> SendOutcome {
-        let before = match self.read_session() {
-            Ok(b) => b,
-            Err(_) => return SendOutcome::Failed("read_session".into()),
-        };
-        if recent_turns(&before)
-            .iter()
-            .any(|t| t.role == "user" && t.text.contains(body))
-        {
-            return SendOutcome::Unknown("already_in_recent".into());
-        }
+    /// before is the persisted intent snapshot from Runtime; a
+    /// historical same body neither blocks a legal new send nor
+    /// proves delivery (confirm_delivery counts the increase).
+    pub fn send(&self, body: &str, before: &[Turn]) -> SendOutcome {
         let req = serde_json::json!({"send": body, "before": before.iter().map(|t| serde_json::json!({"role": t.role, "text": t.text})).collect::<Vec<_>>()});
-        match run_worker(&self.sender_bin, &self.bundle_id, &req.to_string()) {
+        match run_worker(&self.sender_bin, &self.bundle_id, &req.to_string(), 22) {
             Ok(raw) => {
                 let receipt: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
                 let proof = receipt["ledger_echo_proof"]
@@ -183,7 +206,7 @@ impl GptAdapter {
                 let strong = receipt["ledger_fresh_echo"].as_bool() == Some(true);
                 let reread = self
                     .read_session()
-                    .map(|a| confirm_delivery(&before, &a, body))
+                    .map(|a| confirm_delivery(before, &a, body))
                     .unwrap_or(false);
                 classify(
                     receipt["sent"].as_bool() == Some(true)
@@ -201,7 +224,7 @@ impl GptAdapter {
             Err(e) => {
                 if self
                     .read_session()
-                    .map(|a| confirm_delivery(&before, &a, body))
+                    .map(|a| confirm_delivery(before, &a, body))
                     .unwrap_or(false)
                 {
                     SendOutcome::Delivered("reread".into())

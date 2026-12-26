@@ -2,17 +2,155 @@ use crate::channel::{next_body, Channel};
 use crate::gpt_adapter::{confirm_delivery, GptAdapter, SendOutcome, Turn};
 use crate::heartbeat::Heartbeat;
 use crate::muse_adapter::MuseAdapter;
-use crate::patrol::Patrol;
+use crate::patrol::{now_ms, Agent, Patrol, Snapshot};
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::PathBuf;
-#[derive(Clone)]
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+/// D01-D05 delivery state (F02-PATROL method spec, 46ac22d).
+/// One authoritative state table/file; short critical section
+/// serializes candidate construction + atomic replace + memory
+/// commit. The lock is never held across NATS or Agent calls.
+pub const UNKNOWN_LIMIT_MS: u64 = 30_000;
+pub const FAILED_LIMIT: u32 = 3;
+#[derive(Clone, Debug, PartialEq)]
 enum State {
-    Unknown(Vec<Turn>),
+    Attempting {
+        before: Vec<Turn>,
+        started_ms: u64,
+    },
+    Unknown {
+        before: Vec<Turn>,
+        first_unknown_ms: u64,
+        reason: String,
+    },
+    Parked {
+        before: Vec<Turn>,
+        first_unknown_ms: u64,
+        reason: String,
+        ack_confirmed: bool,
+    },
+    Failed {
+        attempts: u32,
+        reason: String,
+    },
     Delivered,
 }
+#[derive(Debug, PartialEq)]
+pub enum DeliverResult {
+    Idle,
+    Waiting,
+    Done,
+    Error(String),
+}
+#[derive(Debug, PartialEq)]
+enum FailedKind {
+    Wait,
+    Unavailable,
+    Message,
+}
+fn classify_failed(reason: &str) -> FailedKind {
+    if let Some(code) = reason.strip_prefix("prewrite_code=") {
+        return match code {
+            "12" | "32" | "34" => FailedKind::Wait,
+            "17" | "30" | "33" => FailedKind::Unavailable,
+            _ => FailedKind::Message,
+        };
+    }
+    match reason {
+        "identity" | "read_session" => FailedKind::Unavailable,
+        _ => FailedKind::Message,
+    }
+}
+fn unknown_expired(first_unknown_ms: u64, now: u64) -> bool {
+    now.saturating_sub(first_unknown_ms) >= UNKNOWN_LIMIT_MS
+}
+fn pairs(before: &[Turn]) -> Vec<(String, String)> {
+    before
+        .iter()
+        .map(|t| (t.role.clone(), t.text.clone()))
+        .collect()
+}
+fn turns(pairs: Vec<(String, String)>) -> Vec<Turn> {
+    pairs
+        .into_iter()
+        .map(|(role, text)| Turn { role, text })
+        .collect()
+}
+fn encode(state: &State) -> String {
+    let v = match state {
+        State::Delivered => return "delivered".into(),
+        State::Attempting { before, started_ms } => serde_json::json!({
+            "v":2,"state":"attempting","before":pairs(before),
+            "attempt_started_at_ms":started_ms}),
+        State::Unknown {
+            before,
+            first_unknown_ms,
+            reason,
+        } => serde_json::json!({
+            "v":2,"state":"unknown","before":pairs(before),
+            "first_unknown_at_ms":first_unknown_ms,"reason":reason}),
+        State::Parked {
+            before,
+            first_unknown_ms,
+            reason,
+            ack_confirmed,
+        } => serde_json::json!({
+            "v":2,"state":"parked","before":pairs(before),
+            "first_unknown_at_ms":first_unknown_ms,"reason":reason,
+            "ack_confirmed":ack_confirmed}),
+        State::Failed { attempts, reason } => serde_json::json!({
+            "v":2,"state":"failed","attempts":attempts,"reason":reason}),
+    };
+    v.to_string()
+}
+fn decode(value: &str, now: u64) -> Option<State> {
+    if value == "delivered" {
+        return Some(State::Delivered);
+    }
+    if let Some(rest) = value.strip_prefix("unknown:") {
+        // Legacy format: bounded reconciliation from migration time.
+        let p: Vec<(String, String)> = serde_json::from_str(rest).ok()?;
+        return Some(State::Unknown {
+            before: turns(p),
+            first_unknown_ms: now,
+            reason: "legacy_unknown".into(),
+        });
+    }
+    let v: serde_json::Value = serde_json::from_str(value).ok()?;
+    let before = || {
+        serde_json::from_value::<Vec<(String, String)>>(v["before"].clone())
+            .ok()
+            .map(turns)
+    };
+    match v["state"].as_str()? {
+        "attempting" => Some(State::Unknown {
+            // Restart with an in-flight intent: reconcile only.
+            before: before()?,
+            first_unknown_ms: v["attempt_started_at_ms"].as_u64().unwrap_or(now),
+            reason: "restart_attempting".into(),
+        }),
+        "unknown" => Some(State::Unknown {
+            before: before()?,
+            first_unknown_ms: v["first_unknown_at_ms"].as_u64().unwrap_or(now),
+            reason: v["reason"].as_str().unwrap_or_default().into(),
+        }),
+        "parked" => Some(State::Parked {
+            before: before()?,
+            first_unknown_ms: v["first_unknown_at_ms"].as_u64().unwrap_or(now),
+            reason: v["reason"].as_str().unwrap_or_default().into(),
+            ack_confirmed: v["ack_confirmed"].as_bool().unwrap_or(false),
+        }),
+        "failed" => Some(State::Failed {
+            attempts: v["attempts"].as_u64().unwrap_or(0) as u32,
+            reason: v["reason"].as_str().unwrap_or_default().into(),
+        }),
+        _ => None,
+    }
+}
 pub struct Runtime {
-    patrol: Patrol,
-    states: HashMap<String, State>,
+    states: Mutex<HashMap<String, State>>,
     state_file: PathBuf,
     load_failed: bool,
 }
@@ -21,6 +159,9 @@ impl Runtime {
         let state_file = std::env::var("BRIDGE_STATE_FILE")
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("bridge-delivery-state.txt"));
+        Self::load(state_file)
+    }
+    fn load(state_file: PathBuf) -> Self {
         let mut states = HashMap::new();
         let mut load_failed = false;
         match std::fs::read_to_string(&state_file) {
@@ -28,175 +169,396 @@ impl Runtime {
                 for line in content.lines() {
                     let mut p = line.splitn(2, '\t');
                     match (p.next(), p.next()) {
-                        (Some(k), Some("delivered")) => {
-                            states.insert(k.to_string(), State::Delivered);
-                        }
-                        (Some(k), Some(v)) if v.starts_with("unknown:") => {
-                            match serde_json::from_str::<Vec<(String, String)>>(&v[8..]) {
-                                Ok(pairs) => {
-                                    states.insert(
-                                        k.to_string(),
-                                        State::Unknown(
-                                            pairs
-                                                .into_iter()
-                                                .map(|(role, text)| Turn { role, text })
-                                                .collect(),
-                                        ),
-                                    );
-                                }
-                                Err(_) => {
-                                    load_failed = true;
-                                }
+                        (Some(k), Some(v)) => match decode(v, now_ms()) {
+                            Some(s) => {
+                                states.insert(k.to_string(), s);
                             }
-                        }
-                        _ => {
-                            load_failed = true;
-                        }
+                            None => load_failed = true,
+                        },
+                        _ => load_failed = true,
                     }
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => {
-                load_failed = true;
-            }
+            Err(_) => load_failed = true,
+        }
+        if load_failed {
+            eprintln!("runtime state load failed: communication degraded, state not overwritten");
         }
         Self {
-            patrol: Patrol::new(),
-            states,
+            states: Mutex::new(states),
             state_file,
             load_failed,
         }
     }
-    fn persist(&self) -> bool {
+    fn persist_map(&self, map: &HashMap<String, State>) -> bool {
         let mut out = String::new();
-        for (k, v) in &self.states {
-            match v {
-                State::Delivered => out.push_str(&format!("{k}\tdelivered\n")),
-                State::Unknown(before) => {
-                    let pairs: Vec<(String, String)> = before
-                        .iter()
-                        .map(|t| (t.role.clone(), t.text.clone()))
-                        .collect();
-                    let enc = serde_json::to_string(&pairs).unwrap_or_default();
-                    out.push_str(&format!("{k}\tunknown:{enc}\n"));
-                }
-            }
+        for (k, v) in map {
+            out.push_str(&format!("{k}\t{}\n", encode(v)));
         }
         let tmp = self.state_file.with_extension("tmp");
-        std::fs::write(&tmp, out).is_ok() && std::fs::rename(&tmp, &self.state_file).is_ok()
-    }
-    pub async fn run_ticks(
-        &mut self,
-        hb: &Heartbeat,
-        gpt: &GptAdapter,
-        muse: &MuseAdapter,
-        ch: &Channel,
-        ticks: usize,
-    ) -> usize {
-        self.patrol.run(hb, gpt, muse, ch, ticks).await
-    }
-    pub async fn deliver_one(
-        &mut self,
-        ch: &Channel,
-        target: &str,
-        gpt: &GptAdapter,
-        muse: &MuseAdapter,
-    ) -> bool {
-        if self.load_failed {
-            return false;
-        }
-        let Ok(consumer) = ch.consumer(target).await else {
-            return false;
-        };
-        let Some((body, msg)) = next_body(&consumer).await else {
-            return false;
-        };
-        let Ok(info) = msg.info() else { return false };
-        let id = format!("{}:{}", target, info.stream_sequence);
-        match self.states.get(&id).cloned() {
-            Some(State::Delivered) => {
-                if msg.ack().await.is_ok() {
-                    self.states.remove(&id);
-                    self.persist();
-                    true
-                } else {
-                    false
+        let write = (|| -> std::io::Result<()> {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(out.as_bytes())?;
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(&tmp, &self.state_file)?;
+            if let Some(dir) = self.state_file.parent() {
+                if let Ok(d) = std::fs::File::open(dir) {
+                    let _ = d.sync_all();
                 }
             }
-            Some(State::Unknown(before)) => {
-                let Ok(after) = (if target == "gpt" {
-                    gpt.read_session().map_err(|e| e.to_string())
-                } else {
-                    muse.history()
-                }) else {
-                    return false;
-                };
-                if confirm_delivery(&before, &after, &body) {
-                    self.states.insert(id.clone(), State::Delivered);
-                    if !self.persist() {
-                        return false;
-                    }
-                    if msg.ack().await.is_ok() {
-                        self.states.remove(&id);
-                        self.persist();
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                }
+            Ok(())
+        })();
+        write.is_ok()
+    }
+    /// Short critical section: candidate from current authority,
+    /// atomic replace, then memory commit. Failure keeps old state.
+    fn commit(&self, id: &str, state: Option<State>) -> bool {
+        let mut states = self.states.lock().unwrap();
+        let mut candidate = states.clone();
+        match state {
+            Some(s) => {
+                candidate.insert(id.to_string(), s);
             }
             None => {
-                let Ok(before) = (if target == "gpt" {
-                    gpt.read_session().map_err(|e| e.to_string())
-                } else {
-                    muse.history()
-                }) else {
-                    return false;
-                };
-                self.states
-                    .insert(id.clone(), State::Unknown(before.clone()));
-                if !self.persist() {
-                    self.states.remove(&id);
-                    return false;
+                candidate.remove(id);
+            }
+        }
+        if !self.persist_map(&candidate) {
+            eprintln!("runtime persist failed id={id}");
+            return false;
+        }
+        *states = candidate;
+        true
+    }
+    fn state_of(&self, id: &str) -> Option<State> {
+        self.states.lock().unwrap().get(id).cloned()
+    }
+    /// Long scheduler (D01/D02): two source Patrol tasks and two
+    /// target deliver tasks, all subscribing the unique Heartbeat,
+    /// none awaiting another. ticks=0 runs forever (production).
+    pub async fn run_ticks(
+        self: &Arc<Self>,
+        hb: &Arc<Heartbeat>,
+        gpt: &Arc<GptAdapter>,
+        muse: &Arc<MuseAdapter>,
+        ch: &Arc<Channel>,
+        ticks: usize,
+        heartbeat_ms: u64,
+    ) {
+        let snapshots: [Arc<Mutex<Snapshot>>; 2] = [
+            Arc::new(Mutex::new(Snapshot::default())),
+            Arc::new(Mutex::new(Snapshot::default())),
+        ];
+        let mut handles = vec![];
+        for (idx, agent) in [Agent::Gpt, Agent::Muse].into_iter().enumerate() {
+            let (hb, gpt, muse, ch, snap) = (
+                hb.clone(),
+                gpt.clone(),
+                muse.clone(),
+                ch.clone(),
+                snapshots[idx].clone(),
+            );
+            handles.push(tokio::spawn(async move {
+                let mut patrol = Patrol::new();
+                let mut rx = hb.subscribe().expect("heartbeat");
+                let mut done = 0usize;
+                loop {
+                    if ticks > 0 && done >= ticks {
+                        break;
+                    }
+                    if rx.recv().await.is_err() {
+                        break;
+                    }
+                    done += 1;
+                    let (g, m) = (gpt.clone(), muse.clone());
+                    let read = tokio::task::spawn_blocking(move || match agent {
+                        Agent::Gpt => g.read_session().map_err(|e| e.to_string()),
+                        Agent::Muse => m.history(),
+                    });
+                    let read = match tokio::time::timeout(Duration::from_secs(5), read).await {
+                        Ok(Ok(r)) => r,
+                        Ok(Err(e)) => Err(format!("read_join:{e}")),
+                        Err(_) => Err("read_timeout".into()),
+                    };
+                    patrol.tick_source(agent, read, &ch, &snap).await;
                 }
-                let outcome = if target == "gpt" {
-                    gpt.send(&body)
+            }));
+        }
+        for (idx, target) in ["gpt", "muse"].into_iter().enumerate() {
+            let (rt, hb, gpt, muse, ch, snap) = (
+                self.clone(),
+                hb.clone(),
+                gpt.clone(),
+                muse.clone(),
+                ch.clone(),
+                snapshots[idx].clone(),
+            );
+            handles.push(tokio::spawn(async move {
+                let mut rx = hb.subscribe().expect("heartbeat");
+                let mut done = 0usize;
+                loop {
+                    if ticks > 0 && done >= ticks {
+                        break;
+                    }
+                    if rx.recv().await.is_err() {
+                        break;
+                    }
+                    done += 1;
+                    // Drain what is ready this tick; each step bounded.
+                    for _ in 0..16 {
+                        match rt
+                            .deliver_one(&ch, target, &gpt, &muse, &snap, heartbeat_ms)
+                            .await
+                        {
+                            DeliverResult::Done => continue,
+                            _ => break,
+                        }
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            let _ = h.await;
+        }
+    }
+    async fn ack(msg: &async_nats::jetstream::Message) -> bool {
+        tokio::time::timeout(Duration::from_secs(5), msg.double_ack())
+            .await
+            .map(|r| r.is_ok())
+            .unwrap_or(false)
+    }
+    pub async fn deliver_one(
+        &self,
+        ch: &Channel,
+        target: &str,
+        gpt: &Arc<GptAdapter>,
+        muse: &Arc<MuseAdapter>,
+        snapshot: &Arc<Mutex<Snapshot>>,
+        heartbeat_ms: u64,
+    ) -> DeliverResult {
+        if self.load_failed {
+            return DeliverResult::Error("state_load_failed".into());
+        }
+        let consumer = match ch.consumer(target).await {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("deliver consumer failed target={target} reason={e}");
+                return DeliverResult::Error(e.to_string());
+            }
+        };
+        let (body, msg) = match next_body(&consumer).await {
+            Ok(Some(pair)) => pair,
+            Ok(None) => return DeliverResult::Idle,
+            Err(e) => {
+                eprintln!("deliver fetch failed target={target} reason={e}");
+                return DeliverResult::Error(e);
+            }
+        };
+        let Ok(info) = msg.info() else {
+            return DeliverResult::Error("msg_info".into());
+        };
+        let id = format!("{}:{}", target, info.stream_sequence);
+        let seq = info.stream_sequence;
+        match self.state_of(&id) {
+            Some(State::Delivered) => {
+                // Terminal redelivery:补 ACK only, never resend.
+                if Self::ack(&msg).await {
+                    self.commit(&id, None);
+                    DeliverResult::Done
                 } else {
-                    muse.send(&body)
+                    DeliverResult::Waiting
+                }
+            }
+            Some(State::Parked {
+                before,
+                first_unknown_ms,
+                reason,
+                ..
+            }) => {
+                if Self::ack(&msg).await {
+                    self.commit(
+                        &id,
+                        Some(State::Parked {
+                            before,
+                            first_unknown_ms,
+                            reason,
+                            ack_confirmed: true,
+                        }),
+                    );
+                    DeliverResult::Done
+                } else {
+                    DeliverResult::Waiting
+                }
+            }
+            Some(State::Unknown {
+                before,
+                first_unknown_ms,
+                reason,
+            }) => {
+                let now = now_ms();
+                let confirmed = {
+                    let snap = snapshot.lock().unwrap();
+                    snap.fresh(now, heartbeat_ms) && confirm_delivery(&before, &snap.turns, &body)
                 };
-                let outcome_desc = match &outcome {
-                    SendOutcome::Delivered(x) => format!("Delivered {}", x),
-                    SendOutcome::Unknown(x) => format!("Unknown {}", x),
-                    SendOutcome::Failed(x) => format!("Failed {}", x),
+                if confirmed {
+                    if !self.commit(&id, Some(State::Delivered)) {
+                        return DeliverResult::Error("persist_delivered".into());
+                    }
+                    eprintln!("deliver {target} seq={seq} outcome Delivered reconciled");
+                    if Self::ack(&msg).await {
+                        self.commit(&id, None);
+                        DeliverResult::Done
+                    } else {
+                        DeliverResult::Waiting
+                    }
+                } else if unknown_expired(first_unknown_ms, now) {
+                    // Isolate: persist Parked first, then release head.
+                    let parked = State::Parked {
+                        before,
+                        first_unknown_ms,
+                        reason: reason.clone(),
+                        ack_confirmed: false,
+                    };
+                    if !self.commit(&id, Some(parked)) {
+                        return DeliverResult::Error("persist_parked".into());
+                    }
+                    eprintln!("deliver {target} seq={seq} outcome Parked reason={reason}");
+                    if Self::ack(&msg).await {
+                        if let Some(State::Parked {
+                            before,
+                            first_unknown_ms,
+                            reason,
+                            ..
+                        }) = self.state_of(&id)
+                        {
+                            self.commit(
+                                &id,
+                                Some(State::Parked {
+                                    before,
+                                    first_unknown_ms,
+                                    reason,
+                                    ack_confirmed: true,
+                                }),
+                            );
+                        }
+                        DeliverResult::Done
+                    } else {
+                        DeliverResult::Waiting
+                    }
+                } else {
+                    DeliverResult::Waiting
+                }
+            }
+            Some(State::Attempting { .. }) => DeliverResult::Waiting,
+            existing => {
+                // New send or explicit-failure retry.
+                let attempts = match &existing {
+                    Some(State::Failed { attempts, .. }) => *attempts,
+                    _ => 0,
                 };
-                eprintln!(
-                    "deliver {} seq={} outcome {}",
-                    target, info.stream_sequence, outcome_desc
-                );
+                let before = {
+                    let snap = snapshot.lock().unwrap();
+                    if !snap.fresh(now_ms(), heartbeat_ms) {
+                        return DeliverResult::Waiting;
+                    }
+                    snap.turns.clone()
+                };
+                let started_ms = now_ms();
+                if !self.commit(
+                    &id,
+                    Some(State::Attempting {
+                        before: before.clone(),
+                        started_ms,
+                    }),
+                ) {
+                    // Intent not persisted: zero send.
+                    return DeliverResult::Error("persist_attempting".into());
+                }
+                let (g, m, b, bf) = (gpt.clone(), muse.clone(), body.clone(), before.clone());
+                let is_gpt = target == "gpt";
+                let mut handle = tokio::task::spawn_blocking(move || {
+                    if is_gpt {
+                        g.send(&b, &bf)
+                    } else {
+                        m.send(&b, &bf)
+                    }
+                });
+                let outcome = match tokio::time::timeout(Duration::from_secs(30), &mut handle).await
+                {
+                    Ok(Ok(o)) => o,
+                    Ok(Err(e)) => SendOutcome::Unknown(format!("send_join:{e}")),
+                    Err(_) => {
+                        // Confirm the original send stopped before any
+                        // new send on this target; other tasks continue.
+                        let _ = handle.await;
+                        SendOutcome::Unknown("send_timeout".into())
+                    }
+                };
                 match outcome {
-                    SendOutcome::Delivered(_) => {
-                        self.states.insert(id.clone(), State::Delivered);
-                        if !self.persist() {
-                            return false;
+                    SendOutcome::Delivered(reason) => {
+                        eprintln!("deliver {target} seq={seq} outcome Delivered {reason}");
+                        if !self.commit(&id, Some(State::Delivered)) {
+                            return DeliverResult::Error("persist_delivered".into());
                         }
-                        if msg.ack().await.is_ok() {
-                            self.states.remove(&id);
-                            self.persist();
-                            true
+                        if Self::ack(&msg).await {
+                            self.commit(&id, None);
+                            DeliverResult::Done
                         } else {
-                            false
+                            DeliverResult::Waiting
                         }
                     }
-                    SendOutcome::Unknown(_) => {
-                        self.persist();
-                        false
+                    SendOutcome::Unknown(reason) => {
+                        eprintln!("deliver {target} seq={seq} outcome Unknown {reason}");
+                        self.commit(
+                            &id,
+                            Some(State::Unknown {
+                                before,
+                                first_unknown_ms: started_ms,
+                                reason,
+                            }),
+                        );
+                        DeliverResult::Waiting
                     }
-                    SendOutcome::Failed(_) => {
-                        self.states.remove(&id);
-                        self.persist();
-                        false
+                    SendOutcome::Failed(reason) => {
+                        eprintln!("deliver {target} seq={seq} outcome Failed {reason}");
+                        match classify_failed(&reason) {
+                            FailedKind::Wait => {
+                                // Explicit pre-write refusal: revoke intent.
+                                self.commit(&id, existing);
+                                DeliverResult::Waiting
+                            }
+                            FailedKind::Unavailable => {
+                                eprintln!(
+                                    "deliver target unavailable target={target} reason={reason}"
+                                );
+                                self.commit(&id, existing);
+                                DeliverResult::Waiting
+                            }
+                            FailedKind::Message => {
+                                let attempts = attempts + 1;
+                                if attempts >= FAILED_LIMIT {
+                                    let parked = State::Parked {
+                                        before,
+                                        first_unknown_ms: started_ms,
+                                        reason: format!("failed_exhausted:{reason}"),
+                                        ack_confirmed: false,
+                                    };
+                                    if !self.commit(&id, Some(parked)) {
+                                        return DeliverResult::Error("persist_parked".into());
+                                    }
+                                    if Self::ack(&msg).await {
+                                        DeliverResult::Done
+                                    } else {
+                                        DeliverResult::Waiting
+                                    }
+                                } else {
+                                    self.commit(&id, Some(State::Failed { attempts, reason }));
+                                    DeliverResult::Waiting
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -206,32 +568,93 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn tmp_state(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("bridge2-{name}-{}.txt", std::process::id()))
+    }
     #[test]
-    fn persist_unknown_and_delivered_reload() {
-        let dir = std::env::temp_dir().join(format!("bridge-state-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let file = dir.join("state.txt");
-        std::env::set_var("BRIDGE_STATE_FILE", &file);
-        let mut rt = Runtime::new();
-        rt.states.insert(
-            "gpt:1".into(),
-            State::Unknown(vec![Turn {
-                role: "user".into(),
-                text: "x".into(),
-            }]),
-        );
-        rt.states.insert("muse:2".into(), State::Delivered);
-        assert!(rt.persist());
-        let rt2 = Runtime::new();
-        match rt2.states.get("gpt:1") {
-            Some(State::Unknown(turns)) => {
-                assert_eq!(turns.len(), 1);
-                assert_eq!(turns[0].role, "user");
-                assert_eq!(turns[0].text, "x");
-                assert!(!confirm_delivery(turns, turns, "x"));
+    fn unknown_isolation_bounds() {
+        // Group 2: 30s bound, first-unknown never refreshed.
+        assert!(!unknown_expired(1_000, 30_999));
+        assert!(unknown_expired(1_000, 31_000));
+        let s = State::Unknown {
+            before: vec![],
+            first_unknown_ms: 1_000,
+            reason: "r".into(),
+        };
+        let back = decode(&encode(&s), 99_000).unwrap();
+        assert_eq!(back, s);
+    }
+    #[test]
+    fn persist_and_ack_faults() {
+        // Group 3: concurrent targets do not overwrite; restart
+        // Attempting becomes Unknown; legacy unknown migrates.
+        let file = tmp_state("persist");
+        let _ = std::fs::remove_file(&file);
+        let rt = Arc::new(Runtime::load(file.clone()));
+        let a = rt.clone();
+        let b = rt.clone();
+        let t1 = std::thread::spawn(move || {
+            a.commit(
+                "gpt:1",
+                Some(State::Attempting {
+                    before: vec![],
+                    started_ms: 10,
+                }),
+            )
+        });
+        let t2 = std::thread::spawn(move || b.commit("muse:1", Some(State::Delivered)));
+        assert!(t1.join().unwrap() && t2.join().unwrap());
+        let rt2 = Runtime::load(file.clone());
+        assert!(matches!(
+            rt2.state_of("gpt:1"),
+            Some(State::Unknown {
+                first_unknown_ms: 10,
+                ..
+            })
+        ));
+        assert_eq!(rt2.state_of("muse:1"), Some(State::Delivered));
+        let legacy = decode("unknown:[[\"user\",\"hi\"]]", 5_000).unwrap();
+        assert!(matches!(
+            legacy,
+            State::Unknown {
+                first_unknown_ms: 5_000,
+                ..
             }
-            _ => panic!("unknown not restored"),
-        }
-        assert!(matches!(rt2.states.get("muse:2"), Some(State::Delivered)));
+        ));
+        let parked = State::Parked {
+            before: vec![],
+            first_unknown_ms: 1,
+            reason: "x".into(),
+            ack_confirmed: true,
+        };
+        assert_eq!(decode(&encode(&parked), 9).unwrap(), parked);
+        let _ = std::fs::remove_file(&file);
+    }
+    #[test]
+    fn boundary_classification() {
+        // Group 4: wait/unavailable/message failure are distinct.
+        assert_eq!(classify_failed("prewrite_code=12"), FailedKind::Wait);
+        assert_eq!(classify_failed("prewrite_code=34"), FailedKind::Wait);
+        assert_eq!(classify_failed("prewrite_code=32"), FailedKind::Wait);
+        assert_eq!(classify_failed("prewrite_code=17"), FailedKind::Unavailable);
+        assert_eq!(classify_failed("prewrite_code=30"), FailedKind::Unavailable);
+        assert_eq!(classify_failed("prewrite_code=33"), FailedKind::Unavailable);
+        assert_eq!(classify_failed("prewrite_code=31"), FailedKind::Message);
+        assert_eq!(classify_failed("identity"), FailedKind::Unavailable);
+    }
+    #[test]
+    fn historical_same_body_protection() {
+        // Group 5: old same body is not proof; new before can prove.
+        let old = vec![Turn {
+            role: "user".into(),
+            text: "same".into(),
+        }];
+        assert!(!confirm_delivery(&old, &old, "same"));
+        let mut after = old.clone();
+        after.push(Turn {
+            role: "user".into(),
+            text: "same".into(),
+        });
+        assert!(confirm_delivery(&old, &after, "same"));
     }
 }

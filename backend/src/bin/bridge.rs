@@ -224,7 +224,7 @@ fn start_inner(c: &Config) -> ExitCode { if c.services.nats_bin.is_none()||c.ser
                 "0"
             },
         )
-        .env("BRIDGE_API_TOKEN", &token);
+        .env("BRIDGE_API_TOKEN", &token); if !sv.runtime_enabled.unwrap_or(false) { cmd.env("BRIDGE_LOCK_FILE", c.data_dir.join("sender.lock")); }
         if let Some(p) = env::var_os("BRIDGE_CONFIG") {
             cmd.env("BRIDGE_CONFIG", p);
         }

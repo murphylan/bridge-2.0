@@ -24,28 +24,6 @@ fn search_dirs() -> Vec<PathBuf> {
     }
     dirs
 }
-fn search_dirs() -> Vec<PathBuf> {
-    let home = std::env::var("HOME").unwrap_or_default();
-    let mut dirs: Vec<PathBuf> = std::env::var("PATH")
-        .unwrap_or_default()
-        .split(':')
-        .filter(|d| !d.is_empty())
-        .map(PathBuf::from)
-        .collect();
-    for extra in [
-        format!("{home}/.cargo/bin"),
-        "/opt/homebrew/bin".into(),
-        "/usr/local/bin".into(),
-        "/usr/bin".into(),
-        "/bin".into(),
-    ] {
-        let p = PathBuf::from(extra);
-        if !dirs.contains(&p) {
-            dirs.push(p);
-        }
-    }
-    dirs
-}
 fn resolve(prog: &str) -> Option<PathBuf> {
     for d in search_dirs() {
         let p = d.join(prog);

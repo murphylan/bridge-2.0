@@ -400,3 +400,56 @@ unsafe fn libc_kill(pid: i32) {
     }
     kill(pid, 15);
 }
+
+
+// 0016 W01: exercise the public camelCase contract through the real router,
+// not just a direct Factory call or a status-only request.
+#[tokio::test]
+async fn w01_snapshot_query_contract() {
+    let f = Factory::open(&tmp("w01")).await.unwrap();
+    f.add_project(proj("a", "/tmp")).await.unwrap();
+    f.add_project(proj("b", "/usr")).await.unwrap();
+    let first: TaskCreate = serde_json::from_value(serde_json::json!({
+        "id":"one", "title":"One", "status":"InProgress", "milestoneId":"m1"
+    })).unwrap();
+    f.create("a", vec![first, task("two")]).await.unwrap();
+    f.create("b", vec![task("foreign")]).await.unwrap();
+    let port = serve(Some(f.clone()), Some("secret".into())).await;
+    let (status, body) = http(
+        port, "GET", "/api/v1/factory/snapshot?projectId=a&taskId=one",
+        Some("secret"), None
+    ).await;
+    assert_eq!(status, 200, "{body}");
+    let v: serde_json::Value =
+        serde_json::from_str(body.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(v["selectedProjectId"], "a");
+    assert_eq!(v["tasks"]["total"], 2);
+    assert_eq!(v["taskMetrics"]["total"], 2);
+    assert_eq!(v["currentTask"]["task"]["id"], "one");
+    for url in [
+        "/api/v1/factory/snapshot?projectId=missing",
+        "/api/v1/factory/snapshot?projectId=a&taskId=foreign",
+    ] {
+        assert_eq!(http(port, "GET", url, Some("secret"), None).await.0, 404);
+    }
+    for url in [
+        "/api/v1/factory/snapshot?taskId=one",
+        "/api/v1/factory/snapshot?projectId=a&offset=-1",
+        "/api/v1/factory/snapshot?project_id=a",
+    ] {
+        assert_eq!(http(port, "GET", url, Some("secret"), None).await.0, 400);
+    }
+    assert_eq!(http(port, "GET", "/api/v1/factory/snapshot?projectId=a", None, None).await.0, 401);
+    let (status, body) = http(
+        port, "GET", "/api/v1/projects/a/task-metrics?milestoneId=m1", Some("secret"), None
+    ).await;
+    assert_eq!(status, 200, "{body}");
+    let m: serde_json::Value =
+        serde_json::from_str(body.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(m["total"], 1);
+    let (status, body) = http(port, "GET", "/api/v1/openapi.json", Some("secret"), None).await;
+    assert_eq!(status, 200);
+    let doc: serde_json::Value =
+        serde_json::from_str(body.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert!(doc["paths"]["/api/v1/factory/snapshot"]["get"]["responses"].get("200").is_some());
+}

@@ -50,7 +50,7 @@ pub fn check_send(
     readback: &str,
     body: &str,
 ) -> Result<(), AdapterError> {
-    if state == AdapterState::Busy {
+    if state != AdapterState::Idle {
         return Err(AdapterError::Busy);
     }
     if !draft.trim().is_empty() {
@@ -62,7 +62,7 @@ pub fn check_send(
     Ok(())
 }
 pub fn confirm_delivery(before: &[Turn], after: &[Turn], body: &str) -> bool {
-    after.len() > before.len()
+    after.last() != before.last()
         && after
             .last()
             .map(|t| t.role == "user" && t.text.contains(body))

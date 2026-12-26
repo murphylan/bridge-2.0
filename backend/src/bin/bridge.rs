@@ -1,113 +1,327 @@
 use bridge_backend::config::Config;
 use std::env;
 use std::fs;
+use std::net::TcpStream;
 use std::path::PathBuf;
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
 use std::thread;
 use std::time::Duration;
-fn pid_file(c: &Config) -> PathBuf {
-    c.data_dir.join("bridge.pid")
+#[derive(Clone)]
+struct Svc {
+    name: &'static str,
+    file: &'static str,
+    port: u16,
 }
-fn alive(pid: u32) -> bool {
+fn svcs(c: &Config) -> Vec<Svc> {
+    let np = c
+        .nats_url
+        .rsplit(':')
+        .next()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(14222);
+    vec![
+        Svc {
+            name: "nats",
+            file: "nats.pid",
+            port: np,
+        },
+        Svc {
+            name: "backend",
+            file: "bridge.pid",
+            port: c.api_port,
+        },
+        Svc {
+            name: "web",
+            file: "web.pid",
+            port: c.web_port,
+        },
+    ]
+}
+fn alive(p: u32) -> bool {
     Command::new("kill")
-        .args(["-0", &pid.to_string()])
+        .args(["-0", &p.to_string()])
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
 }
-fn owned(pid: u32) -> bool {
-    if !alive(pid) {
-        return false;
-    }
-    Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "command="])
-        .output()
-        .map(|o| {
-            String::from_utf8_lossy(&o.stdout).trim()
-                == env::current_exe()
-                    .map(|p| {
-                        p.with_file_name("bridge-backend")
-                            .to_string_lossy()
-                            .to_string()
-                    })
-                    .unwrap_or_default()
-        })
-        .unwrap_or(false)
+fn listening(port: u16) -> bool {
+    TcpStream::connect_timeout(
+        &format!("127.0.0.1:{port}").parse().unwrap(),
+        Duration::from_millis(300),
+    )
+    .is_ok()
 }
-fn running(c: &Config) -> Option<u32> {
-    let p: u32 = fs::read_to_string(pid_file(c)).ok()?.trim().parse().ok()?;
-    if owned(p) {
-        Some(p)
-    } else {
-        None
+#[derive(PartialEq, Debug)]
+enum St {
+    Running(u32),
+    Stopped,
+    Unmanaged,
+    Unknown,
+}
+fn state(c: &Config, s: &Svc) -> St {
+    let path = c.data_dir.join(s.file);
+    match fs::read_to_string(&path) {
+        Ok(t) => {
+            let v: Result<serde_json::Value, _> = serde_json::from_str(&t);
+            match v {
+                Ok(v) => {
+                    let pid = v["pid"].as_u64().unwrap_or(0) as u32;
+                    if pid > 0 && alive(pid) {
+                        St::Running(pid)
+                    } else if listening(s.port) {
+                        St::Unmanaged
+                    } else {
+                        St::Stopped
+                    }
+                }
+                Err(_) => {
+                    if listening(s.port) {
+                        St::Unmanaged
+                    } else {
+                        St::Unknown
+                    }
+                }
+            }
+        }
+        Err(_) => {
+            if listening(s.port) {
+                St::Unmanaged
+            } else {
+                St::Stopped
+            }
+        }
     }
 }
-fn start(c: &Config) -> ExitCode {
-    if let Some(p) = running(c) {
-        println!("already running pid={p}");
-        return ExitCode::SUCCESS;
-    }
-    if let Err(e) = fs::create_dir_all(&c.data_dir) {
-        eprintln!("{e}");
-        return ExitCode::FAILURE;
-    }
-    let exe = match env::current_exe() {
-        Ok(p) => p.with_file_name("bridge-backend"),
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
+fn status(c: &Config) -> ExitCode {
+    let mut all = true;
+    for s in svcs(c) {
+        let st = state(c, &s);
+        match &st {
+            St::Running(p) => println!("{} running pid={} port={}", s.name, p, s.port),
+            St::Stopped => {
+                all = false;
+                println!("{} stopped port={}", s.name, s.port)
+            }
+            St::Unmanaged => {
+                all = false;
+                println!(
+                    "{} unmanaged port={} (listener without trusted record)",
+                    s.name, s.port
+                )
+            }
+            St::Unknown => {
+                all = false;
+                println!("{} unknown port={}", s.name, s.port)
+            }
         }
-    };
-    let mut ch = match Command::new(&exe).spawn() {
-        Ok(ch) => ch,
-        Err(e) => {
-            eprintln!("start failed: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    thread::sleep(Duration::from_millis(200));
-    if !owned(ch.id()) {
-        let _ = ch.kill();
-        eprintln!("backend exited during startup");
-        return ExitCode::FAILURE;
     }
-    if let Err(e) = fs::write(pid_file(c), ch.id().to_string()) {
-        let _ = ch.kill();
-        eprintln!("{e}");
-        return ExitCode::FAILURE;
-    }
-    println!("started pid={}", ch.id());
+    println!("{}", if all { "running" } else { "degraded" });
     ExitCode::SUCCESS
 }
-fn stop(c: &Config) -> ExitCode {
-    match running(c) {
-        Some(p) => {
-            if Command::new("kill")
-                .arg(p.to_string())
-                .status()
-                .map(|s| !s.success())
-                .unwrap_or(true)
-            {
-                eprintln!("stop failed pid={p}");
+fn record(c: &Config, s: &Svc, pid: u32, exe: &str) {
+    let _ = fs::create_dir_all(&c.data_dir);
+    let _ = fs::write(
+        c.data_dir.join(s.file),
+        serde_json::json!({"pid":pid,"exe":exe,"role":s.name,"port":s.port}).to_string(),
+    );
+}
+fn wait_port(port: u16) -> bool {
+    for _ in 0..100 {
+        if listening(port) {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(200))
+    }
+    false
+}
+fn spawn_logged(cmd: &mut Command, log: &PathBuf) -> Option<u32> {
+    let f = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)
+        .ok()?;
+    let f2 = f.try_clone().ok()?;
+    cmd.stdin(Stdio::null()).stdout(f).stderr(f2);
+    cmd.spawn().ok().map(|ch| ch.id())
+}
+fn start(c: &Config) -> ExitCode {
+    for s in svcs(c) {
+        match state(c, &s) {
+            St::Unmanaged | St::Unknown => {
+                eprintln!("{} unmanaged/unknown, refusing start", s.name);
                 return ExitCode::FAILURE;
             }
-            for _ in 0..50 {
-                if !alive(p) {
-                    let _ = fs::remove_file(pid_file(c));
-                    println!("stopped pid={p}");
-                    return ExitCode::SUCCESS;
+            _ => {}
+        }
+    }
+    let sv = &c.services;
+    let token = env::var("BRIDGE_API_TOKEN")
+        .ok()
+        .or_else(|| {
+            sv.api_token_file
+                .as_ref()
+                .and_then(|p| fs::read_to_string(p).ok())
+                .map(|t| t.trim().to_string())
+        })
+        .unwrap_or_default();
+    let list = svcs(c);
+    if state(c, &list[0]) == St::Stopped {
+        let bin = match &sv.nats_bin {
+            Some(b) => b.clone(),
+            None => {
+                eprintln!("services.nats_bin required");
+                return ExitCode::FAILURE;
+            }
+        };
+        let store = sv
+            .nats_store_dir
+            .clone()
+            .unwrap_or_else(|| c.data_dir.join("nats"));
+        let mut cmd = Command::new(&bin);
+        cmd.args([
+            "-js",
+            "-a",
+            "127.0.0.1",
+            "-p",
+            &list[0].port.to_string(),
+            "-sd",
+            &store.to_string_lossy(),
+        ]);
+        match spawn_logged(&mut cmd, &c.data_dir.join("nats.log")) {
+            Some(pid) => {
+                record(c, &list[0], pid, &bin.to_string_lossy());
+                if !wait_port(list[0].port) {
+                    eprintln!("nats not ready");
+                    return ExitCode::FAILURE;
+                }
+            }
+            None => {
+                eprintln!("nats start failed");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    if state(c, &list[1]) == St::Stopped {
+        let exe = env::current_exe()
+            .map(|p| p.with_file_name("bridge-backend"))
+            .unwrap_or_default();
+        let mut cmd = Command::new(&exe);
+        cmd.env(
+            "BRIDGE_RUNTIME",
+            if sv.runtime_enabled.unwrap_or(false) {
+                "1"
+            } else {
+                "0"
+            },
+        )
+        .env(
+            "BRIDGE_PM_NUDGE",
+            if sv.nudge_enabled.unwrap_or(false) {
+                "1"
+            } else {
+                "0"
+            },
+        )
+        .env("BRIDGE_API_TOKEN", &token);
+        if let Some(p) = env::var_os("BRIDGE_CONFIG") {
+            cmd.env("BRIDGE_CONFIG", p);
+        }
+        if let Some(v) = &sv.state_file {
+            cmd.env("BRIDGE_STATE_FILE", v.as_os_str());
+        }
+        if let Some(v) = &sv.ax_bin_dir {
+            cmd.env("BRIDGE_AX_BIN_DIR", v.as_os_str());
+        }
+        if let Some(v) = &sv.gpt_bundle_id {
+            cmd.env("BRIDGE_GPT_BUNDLE_ID", v);
+        }
+        if let Some(v) = &sv.muse_cli_cmd {
+            cmd.env("BRIDGE_MUSE_CLI_CMD", v);
+        }
+        if let Some(v) = &sv.muse_session_id {
+            cmd.env("BRIDGE_MUSE_CLI_SESSION_ID", v);
+        }
+        if let Some(v) = &sv.pm_pause_file {
+            cmd.env("PM_PAUSE_FILE", v.as_os_str());
+        }
+        match spawn_logged(&mut cmd, &c.data_dir.join("backend.log")) {
+            Some(pid) => {
+                record(c, &list[1], pid, &exe.to_string_lossy());
+                if !wait_port(list[1].port) {
+                    eprintln!("backend not ready");
+                    return ExitCode::FAILURE;
+                }
+            }
+            None => {
+                eprintln!("backend start failed");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    if state(c, &list[2]) == St::Stopped {
+        let (node, web) = match (&sv.node_bin, &sv.web_dir) {
+            (Some(n), Some(w)) => (n.clone(), w.clone()),
+            _ => {
+                eprintln!("services.node_bin/web_dir required");
+                return ExitCode::FAILURE;
+            }
+        };
+        let mut cmd = Command::new(&node);
+        cmd.current_dir(&web)
+            .args([
+                web.join("node_modules/next/dist/bin/next")
+                    .to_string_lossy()
+                    .as_ref(),
+                "start",
+                "-H",
+                "127.0.0.1",
+                "-p",
+                &list[2].port.to_string(),
+            ])
+            .env("BRIDGE_API_TOKEN", &token)
+            .env("BRIDGE_API_PORT", c.api_port.to_string());
+        match spawn_logged(&mut cmd, &c.data_dir.join("web.log")) {
+            Some(pid) => {
+                record(c, &list[2], pid, &node.to_string_lossy());
+                if !wait_port(list[2].port) {
+                    eprintln!("web not ready");
+                    return ExitCode::FAILURE;
+                }
+            }
+            None => {
+                eprintln!("web start failed");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    status(c)
+}
+fn stop(c: &Config) -> ExitCode {
+    let list = svcs(c);
+    for s in &list {
+        if matches!(state(c, s), St::Unmanaged | St::Unknown) {
+            eprintln!("{} unmanaged/unknown, refusing stop", s.name);
+            return ExitCode::FAILURE;
+        }
+    }
+    for s in list.iter().rev() {
+        if let St::Running(pid) = state(c, s) {
+            let _ = Command::new("kill").arg(pid.to_string()).status();
+            for _ in 0..650 {
+                if !alive(pid) {
+                    break;
                 }
                 thread::sleep(Duration::from_millis(100))
             }
-            eprintln!("stop timeout pid={p}");
-            ExitCode::FAILURE
-        }
-        None => {
-            let _ = fs::remove_file(pid_file(c));
-            println!("stopped");
-            ExitCode::SUCCESS
+            if alive(pid) {
+                eprintln!("{} stop timeout", s.name);
+                return ExitCode::FAILURE;
+            }
+            let _ = fs::remove_file(c.data_dir.join(s.file));
+            println!("{} stopped pid={}", s.name, pid)
         }
     }
+    ExitCode::SUCCESS
 }
 fn main() -> ExitCode {
     let a: Vec<String> = env::args().skip(1).collect();
@@ -128,21 +342,16 @@ fn main() -> ExitCode {
         }
     };
     match cmd {
-        Some("status") => {
-            match running(&c) {
-                Some(p) => println!("running pid={p}"),
-                None => println!("stopped"),
-            }
-            ExitCode::SUCCESS
-        }
+        Some("status") => status(&c),
         Some("start") => start(&c),
         Some("stop") => stop(&c),
         Some("restart") => {
             let r = stop(&c);
             if r != ExitCode::SUCCESS {
-                return r;
+                r
+            } else {
+                start(&c)
             }
-            start(&c)
         }
         _ => {
             eprintln!("usage: bridge <start|stop|restart|status|version>");

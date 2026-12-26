@@ -388,21 +388,43 @@ fn sample(
 // Only the chosen project's own knowledge file may contribute metadata.
 fn knowledge_sample(project: Option<&Project>, now: i64) -> serde_json::Value {
     let unavailable = || sample("unavailable", None, "knowledge", serde_json::Value::Null);
-    let Some(project) = project else { return unavailable(); };
-    let Ok(root) = std::fs::canonicalize(&project.root) else { return unavailable(); };
+    let Some(project) = project else {
+        return unavailable();
+    };
+    let Ok(root) = std::fs::canonicalize(&project.root) else {
+        return unavailable();
+    };
     let knowledge = root.join("bridge").join("KNOWLEDGE.md");
     let resolved = match std::fs::canonicalize(&knowledge) {
         Ok(path) if path.starts_with(&root) => path,
         Ok(_) => return unavailable(),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return sample("fresh", Some(now), "knowledge", json!({"exists":false,"modifiedAtMs":null}));
+            return sample(
+                "fresh",
+                Some(now),
+                "knowledge",
+                json!({"exists":false,"modifiedAtMs":null}),
+            );
         }
         Err(_) => return unavailable(),
     };
-    let Ok(meta) = std::fs::metadata(resolved) else { return unavailable(); };
-    if !meta.is_file() { return unavailable(); }
-    let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64);
-    sample("fresh", Some(now), "knowledge", json!({"exists":true,"modifiedAtMs":modified}))
+    let Ok(meta) = std::fs::metadata(resolved) else {
+        return unavailable();
+    };
+    if !meta.is_file() {
+        return unavailable();
+    }
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64);
+    sample(
+        "fresh",
+        Some(now),
+        "knowledge",
+        json!({"exists":true,"modifiedAtMs":modified}),
+    )
 }
 #[utoipa::path(get, path="/api/v1/factory/snapshot", params(("projectId"=Option<String>,Query),("taskId"=Option<String>,Query),("afterEpoch"=Option<String>,Query),("afterSeq"=Option<u64>,Query),("offset"=Option<i64>,Query)), responses((status=200, body=serde_json::Value),(status=400, body=Problem),(status=401, body=Problem),(status=404, body=Problem),(status=503, body=Problem)))]
 async fn factory_snapshot(
@@ -419,7 +441,12 @@ async fn factory_snapshot(
         Err(e) => return map_err(e),
     };
     if q.task_id.is_some() && q.project_id.is_none() || q.offset.is_some_and(|n| n < 0) {
-        return problem(StatusCode::BAD_REQUEST, "invalid", "taskId requires projectId; offset must be nonnegative".into(), None);
+        return problem(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            "taskId requires projectId; offset must be nonnegative".into(),
+            None,
+        );
     }
     let selected = q.project_id.clone();
     let mut tasks = serde_json::Value::Null;
@@ -538,39 +565,90 @@ async fn factory_snapshot(
         None => sample("unavailable", None, "system", serde_json::Value::Null),
     };
     let counts_json = serde_json::to_value(&counts).unwrap_or_default();
-    let knowledge = knowledge_sample(projects.iter().find(|p| selected.as_ref() == Some(&p.id)), now);
+    let knowledge = knowledge_sample(
+        projects.iter().find(|p| selected.as_ref() == Some(&p.id)),
+        now,
+    );
     let active = std::env::var("BRIDGE_RUNTIME").as_deref() == Ok("1");
-    let max_age_ms = (st.heartbeat_secs.saturating_mul(3).saturating_mul(1000)).min(i64::MAX as u64) as i64;
+    let max_age_ms =
+        (st.heartbeat_secs.saturating_mul(3).saturating_mul(1000)).min(i64::MAX as u64) as i64;
     let poll_sample = |channel: bool| {
-        let last = counts.values().filter_map(|c| if channel { c.channel_at_ms } else { c.last_observed_ms }).max();
-        let complete = ["gpt", "muse"].iter().all(|id| counts.get(*id).is_some_and(|c| {
-            let valid = if channel { c.channel_ok } else { c.agent_valid };
-            let observed = if channel { c.channel_at_ms } else { c.last_observed_ms };
-            valid == Some(true) && observed.is_some_and(|at| now.saturating_sub(at) <= max_age_ms)
-        }));
-        let state = if !active { "off" } else if complete { "fresh" } else if last.is_some() { "stale" } else { "unavailable" };
-        sample(state, last, "telemetry", if last.is_some() { counts_json.clone() } else { serde_json::Value::Null })
+        let last = counts
+            .values()
+            .filter_map(|c| {
+                if channel {
+                    c.channel_at_ms
+                } else {
+                    c.last_observed_ms
+                }
+            })
+            .max();
+        let complete = ["gpt", "muse"].iter().all(|id| {
+            counts.get(*id).is_some_and(|c| {
+                let valid = if channel { c.channel_ok } else { c.agent_valid };
+                let observed = if channel {
+                    c.channel_at_ms
+                } else {
+                    c.last_observed_ms
+                };
+                valid == Some(true)
+                    && observed.is_some_and(|at| now.saturating_sub(at) <= max_age_ms)
+            })
+        });
+        let state = if !active {
+            "off"
+        } else if complete {
+            "fresh"
+        } else if last.is_some() {
+            "stale"
+        } else {
+            "unavailable"
+        };
+        sample(
+            state,
+            last,
+            "telemetry",
+            if last.is_some() {
+                counts_json.clone()
+            } else {
+                serde_json::Value::Null
+            },
+        )
     };
     let agents = poll_sample(false);
     let channel = poll_sample(true);
     let observed = active && !counts.is_empty();
-    let comm = sample(if !active { "off" } else if observed { "fresh" } else { "unavailable" },
-        if observed { Some(now) } else { None }, "telemetry",
-        if observed { json!({"counts":counts_json,"nudgeAttempts":na,"nudgeDelivered":nd,"sinceStartedAtMs":started}) } else { serde_json::Value::Null });
+    let comm = sample(
+        if !active {
+            "off"
+        } else if observed {
+            "fresh"
+        } else {
+            "unavailable"
+        },
+        if observed { Some(now) } else { None },
+        "telemetry",
+        if observed {
+            json!({"counts":counts_json,"nudgeAttempts":na,"nudgeDelivered":nd,"sinceStartedAtMs":started})
+        } else {
+            serde_json::Value::Null
+        },
+    );
     Json(serde_json::json!({
-  "generatedAtMs":now,"epoch":epoch,"startedAtMs":started,"eventCursor":cursor,"cursorGap":gap,
-  "projects":projects,"selectedProjectId":selected,"tasks":tasks,"taskMetrics":metrics,
-  "recommendedTaskId":recommended,"currentTask":current,"heartbeat":hb,
-  "agents":agents,
-  "patrol":agents,
-  "channel":channel,
-  "communication":comm,
-  "shell":sample("unavailable",None,"executor",serde_json::Value::Null),
-  "skill":sample("unavailable",None,"skill",serde_json::Value::Null),
-  "knowledge":knowledge,
-  "system":sys,"alerts":alerts,"events":events,"recentCommunications":recent,
-  "version":env!("CARGO_PKG_VERSION"),"pid":std::process::id(),"uptimeMs":now-started
- })).into_response()
+     "generatedAtMs":now,"epoch":epoch,"startedAtMs":started,"eventCursor":cursor,"cursorGap":gap,
+     "projects":projects,"selectedProjectId":selected,"tasks":tasks,"taskMetrics":metrics,
+     "recommendedTaskId":recommended,"currentTask":current,"heartbeat":hb,
+     "agents":agents,
+     "patrol":agents,
+     "channel":channel,
+     "communication":comm,
+     "shell":sample("unavailable",None,"executor",serde_json::Value::Null),
+     "skill":sample("unavailable",None,"skill",serde_json::Value::Null),
+     "knowledge":knowledge,
+     "system":sys,"alerts":alerts,"events":events,"recentCommunications":recent,
+     "version":env!("CARGO_PKG_VERSION"),"pid":std::process::id(),"uptimeMs":now-started
+    }))
+    .into_response()
 }
 
 pub fn router(state: ApiState) -> Router {

@@ -1,5 +1,21 @@
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct Services {
+    pub nats_bin: Option<PathBuf>,
+    pub nats_store_dir: Option<PathBuf>,
+    pub node_bin: Option<PathBuf>,
+    pub web_dir: Option<PathBuf>,
+    pub state_file: Option<PathBuf>,
+    pub runtime_enabled: Option<bool>,
+    pub nudge_enabled: Option<bool>,
+    pub ax_bin_dir: Option<PathBuf>,
+    pub gpt_bundle_id: Option<String>,
+    pub muse_cli_cmd: Option<String>,
+    pub muse_session_id: Option<String>,
+    pub pm_pause_file: Option<PathBuf>,
+    pub api_token_file: Option<PathBuf>,
+}
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct Config {
     pub data_dir: PathBuf,
@@ -7,6 +23,8 @@ pub struct Config {
     pub web_port: u16,
     pub nats_url: String,
     pub heartbeat_secs: u64,
+    #[serde(default)]
+    pub services: Services,
 }
 #[derive(Debug, Default, Deserialize)]
 struct ConfigOverrides {
@@ -15,6 +33,7 @@ struct ConfigOverrides {
     web_port: Option<u16>,
     nats_url: Option<String>,
     heartbeat_secs: Option<u64>,
+    services: Option<Services>,
 }
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -61,6 +80,7 @@ impl Config {
                 .nats_url
                 .unwrap_or_else(|| "nats://127.0.0.1:14222".into()),
             heartbeat_secs: overrides.heartbeat_secs.unwrap_or(5),
+            services: overrides.services.unwrap_or_default(),
         };
         config.validate()?;
         Ok(config)

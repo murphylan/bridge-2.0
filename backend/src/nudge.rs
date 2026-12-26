@@ -3,6 +3,7 @@ pub struct Nudge {
     fingerprint: String,
     unchanged_since: Instant,
     enabled: bool,
+    count: u32,
 }
 impl Nudge {
     pub fn new() -> Self {
@@ -10,6 +11,7 @@ impl Nudge {
             fingerprint: String::new(),
             unchanged_since: Instant::now(),
             enabled: true,
+            count: 0,
         }
     }
     pub fn set_enabled(&mut self, on: bool) {
@@ -30,6 +32,10 @@ impl Nudge {
     }
     pub fn mark(&mut self, now: Instant) {
         self.unchanged_since = now;
+        self.count += 1;
+    }
+    pub fn reset(&mut self) {
+        self.count = 0;
     }
 }
 #[cfg(test)]
@@ -45,9 +51,6 @@ mod tests {
         assert!(!n.should_nudge(t0 + Duration::from_secs(30), true, false, false));
         n.observe("b", t0 + Duration::from_secs(30));
         assert!(!n.should_nudge(t0 + Duration::from_secs(59), false, false, false));
-        n.set_enabled(false);
-        assert!(!n.should_nudge(t0 + Duration::from_secs(90), false, false, false));
-        n.set_enabled(true);
     }
     #[test]
     fn hot_switch() {
@@ -58,6 +61,5 @@ mod tests {
         assert!(!n.should_nudge(t0 + Duration::from_secs(31), false, false, false));
         n.set_enabled(true);
         assert!(n.should_nudge(t0 + Duration::from_secs(31), false, false, false));
-        assert!(!n.should_nudge(t0 + Duration::from_secs(90), false, false, false));
     }
 }

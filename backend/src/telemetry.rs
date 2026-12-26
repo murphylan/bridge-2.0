@@ -47,6 +47,8 @@ pub struct Counts {
     pub pending: Option<u64>,
     pub ack_pending: Option<u64>,
     pub channel_at_ms: Option<i64>,
+    pub channel_ok: Option<bool>,
+    pub agent_valid: Option<bool>,
     pub last_observed_ms: Option<i64>,
     pub last_changed_ms: Option<i64>,
 }
@@ -106,10 +108,12 @@ impl Telemetry {
                         c.patrol_rounds += 1;
                         c.patrol_ok += 1;
                         c.last_observed_ms = Some(now_ms());
+                        c.agent_valid = Some(true);
                     }
                     "patrol_fail" => {
                         c.patrol_rounds += 1;
                         c.patrol_fail += 1;
+                        c.agent_valid = Some(false);
                     }
                     "publish_fail" => c.publish_fail += 1,
                     _ => {}
@@ -121,7 +125,11 @@ impl Telemetry {
             if kind == "nudge_delivered" {
                 g.nudge_delivered += 1;
             }
-            if matches!(kind, "unknown" | "parked" | "patrol_fail" | "publish_fail") {
+            if kind == "patrol_ok" { g.alerts.remove(&format!("patrol_fail:{}", target.unwrap_or(""))); }
+            if kind == "delivered" || kind == "parked" { g.alerts.remove(&format!("unknown:{}", target.unwrap_or(""))); }
+            if kind == "nudge_delivered" || kind == "nudge_parked" { g.alerts.remove(&format!("nudge_unknown:{}", target.unwrap_or(""))); }
+            if kind == "published" { g.alerts.remove(&format!("publish_fail:{}", target.unwrap_or(""))); }
+            if matches!(kind, "unknown" | "parked" | "nudge_unknown" | "nudge_parked" | "patrol_fail" | "publish_fail") {
                 g.alerts.insert(
                     format!("{}:{}", kind, target.unwrap_or("")),
                     reason.unwrap_or(kind).to_string(),
@@ -144,6 +152,7 @@ impl Telemetry {
     pub fn channel(&self, target: &str, info: Option<(u64, u64)>) {
         if let Ok(mut g) = self.inner.lock() {
             let c = g.counts.entry(target.into()).or_default();
+            c.channel_ok = Some(info.is_some());
             match info {
                 Some((p, a)) => {
                     c.pending = Some(p);
@@ -151,6 +160,27 @@ impl Telemetry {
                     c.channel_at_ms = Some(now_ms());
                 }
                 None => {}
+            }
+            let key = format!("channel:{}", target);
+            if info.is_some() { g.alerts.remove(&key); }
+            else { g.alerts.insert(key, "consumer_info_unavailable".into()); }
+        }
+    }
+    pub fn agent_snapshot(&self, target: &str, valid: bool, observed: u64, changed: u64) {
+        if let Ok(mut g) = self.inner.lock() {
+            let c = g.counts.entry(target.into()).or_default();
+            c.agent_valid = Some(valid);
+            if valid {
+                c.last_observed_ms = Some(observed as i64);
+                c.last_changed_ms = Some(changed as i64);
+            }
+        }
+    }
+    pub fn recent_state(&self, id: &str, state: &str, reason: Option<&str>) {
+        if let Ok(mut g) = self.inner.lock() {
+            if let Some(r) = g.recent.iter_mut().find(|r| r.id == id) {
+                r.state = state.into();
+                r.reason_code = reason.map(str::to_string);
             }
         }
     }
@@ -164,10 +194,8 @@ impl Telemetry {
         reason: Option<&str>,
     ) {
         if let Ok(mut g) = self.inner.lock() {
-            if let Some(r) = g.recent.iter_mut().find(|r| r.id == id) {
-                r.state = state.into();
-                r.reason_code = reason.map(|s| s.into());
-                return;
+            if let Some(idx) = g.recent.iter().position(|r| r.id == id) {
+                g.recent.remove(idx);
             }
             g.recent.push_front(Recent {
                 id: id.into(),
@@ -196,15 +224,15 @@ impl Telemetry {
         u64,
         Vec<String>,
     ) {
-        let g = self.inner.lock().unwrap();
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let gap = match after {
-            Some(a) => g.events.front().map(|e| a + 1 < e.seq).unwrap_or(false),
+            Some(a) => a > g.seq || g.events.front().map(|e| a.saturating_add(1) < e.seq).unwrap_or(false),
             None => false,
         };
-        let events = match after {
+        let events = if gap { Vec::new() } else { match after {
             Some(a) => g.events.iter().filter(|e| e.seq > a).cloned().collect(),
             None => Vec::new(),
-        };
+        }};
         (
             g.seq,
             gap,

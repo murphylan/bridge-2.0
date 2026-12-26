@@ -43,7 +43,7 @@ impl SystemSampler {
         };
         let total = g.0.total_memory();
         let used = g.0.used_memory();
-        let mem = if total > 0 {
+        let mem = if total > 0 && used <= total {
             Some(100.0 * used as f64 / total as f64)
         } else {
             None

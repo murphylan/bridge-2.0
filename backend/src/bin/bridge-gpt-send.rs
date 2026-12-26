@@ -27,7 +27,7 @@ impl<B:AxBackend> Sender<B>{
   let draft=s.draft.as_deref().ok_or(33)?;
   if !strip(draft).is_empty(){return Err(34);}
   if !s.rows.ends_with(before)||!self.backend.current_window(&initial.handle){return Err(32);}
-  let before_echoes=echo_count(&s.rows,message);
+  let total_deadline=Instant::now()+Duration::from_secs(22);let before_echoes=echo_count(&s.rows,message);
   if !self.pause.is_file(){return Err(17);}
   if !self.backend.set_value(&initial.handle,message){return Err(postwrite("input_failed"));}
   // 8s prepress recovery: rescan same window/session/draft, press once.
@@ -50,7 +50,7 @@ impl<B:AxBackend> Sender<B>{
   }
   let next=press_handle.unwrap();if Instant::now()>=deadline{return Err(postwrite("prepress_timeout"));}if !self.pause.is_file(){return Err(postwrite("pause_lost"));}
   let _pressed=self.backend.press(&next.handle);
-  let deadline=std::cmp::min(Instant::now()+Duration::from_secs(10),deadline+Duration::from_secs(14));
+  let deadline=std::cmp::min(Instant::now()+Duration::from_secs(10),total_deadline);
   loop{
    if Instant::now()>=deadline{break;}
    self.backend.wait(STEP);

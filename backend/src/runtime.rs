@@ -136,7 +136,10 @@ impl Runtime {
         if n.should_nudge(
             std::time::Instant::now(),
             false,
-            ch.consumer_info(target).await,
+            ch.consumer_info(target)
+                .await
+                .map(|(a, b)| a > 0 || b > 0)
+                .unwrap_or(true),
             unknown,
         ) {
             let outcome = if target == "gpt" {

@@ -130,7 +130,7 @@ impl Patrol {
         total
     }
     pub async fn channel_ok(&self, ch: &Channel) -> bool {
-        ch.consumer_info("gpt").await && ch.consumer_info("muse").await
+        ch.consumer_info("gpt").await.is_some() && ch.consumer_info("muse").await.is_some()
     }
 }
 #[cfg(test)]

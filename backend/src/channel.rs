@@ -52,13 +52,13 @@ impl Channel {
     }
 }
 impl Channel {
-    pub async fn consumer_info(&self, target: &str) -> bool {
+    pub async fn consumer_info(&self, target: &str) -> Option<(u64, usize)> {
         let Ok(stream) = self.js.get_stream("AGENT").await else {
             return true;
         };
         match stream.consumer_info(&format!("{target}-durable")).await {
-            Ok(info) => info.num_pending > 0 || info.num_ack_pending > 0,
-            Err(_) => true,
+            Ok(info) => Some((info.num_pending, info.num_ack_pending)),
+            Err(_) => None,
         }
     }
 }

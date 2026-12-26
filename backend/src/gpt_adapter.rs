@@ -98,6 +98,20 @@ fn run_worker(bin: &PathBuf, bundle: &str, input: &str) -> Result<String, Adapte
     if !out.status.success() { return Err(AdapterError::WorkerFailed(out.status.code().unwrap_or(-1), text)); }
     Ok(text)
 }
+#[derive(Debug, PartialEq)]
+pub enum SendOutcome { Delivered(String), Unknown(String), Failed(String) }
+pub fn classify(echo: bool, strong: bool, reread: bool, proof: String) -> SendOutcome {
+    if echo && (strong || reread) { SendOutcome::Delivered(proof) }
+    else if echo { SendOutcome::Unknown(proof) }
+    else { SendOutcome::Unknown("no_echo".into()) }
+}
+#[derive(Debug, PartialEq)]
+pub enum SendOutcome { Delivered(String), Unknown(String), Failed(String) }
+pub fn classify(echo: bool, strong: bool, reread: bool, proof: String) -> SendOutcome {
+    if echo && (strong || reread) { SendOutcome::Delivered(proof) }
+    else if echo { SendOutcome::Unknown(proof) }
+    else { SendOutcome::Unknown("no_echo".into()) }
+}
 impl GptAdapter {
     pub fn from_env() -> Self {
         let dir = std::env::var("BRIDGE_AX_BIN_DIR").unwrap_or_default();
@@ -117,32 +131,29 @@ impl GptAdapter {
             text: r["text"].as_str().unwrap_or_default().into(),
         }).collect())
     }
-    pub fn send(&self, body: &str) -> Result<bool, AdapterError> {
-        let before = self.read_session()?;
-        // Unknown-delivery guard: never resend a body already in recent
-        // user turns; a prior unknown may already have delivered.
-        if recent_turns(&before).iter().any(|t| t.role == "user" && t.text.contains(body)) { return Err(AdapterError::Unknown); }
-        // Native sender enforces session identity, busy, single editor,
-        // empty draft, same/current window and exact draft readback
-        // before press (bridge-gpt-send scan checks); do not duplicate.
-        let req = serde_json::json!({"send": body, "before": before.iter().map(|t| serde_json::json!({"role": t.role, "text": t.text})).collect::<Vec<_>>()});
-        let raw = match run_worker(&self.sender_bin, &self.bundle_id, &req.to_string()) {
-            Ok(r) => r,
-            Err(e) => {
-                // Postwrite failures (e.g. echo_missing) may still have
-                // delivered; reconcile by re-reading, never resend.
-                if let Ok(after) = self.read_session() {
-                    if confirm_delivery(&before, &after, body) { return Ok(true); }
-                }
-                return Err(e);
-            }
-        };
-        let receipt: serde_json::Value = serde_json::from_str(&raw).map_err(|_| AdapterError::Unknown)?;
-        if receipt["sent"].as_bool() != Some(true) || receipt["echo_confirmed"].as_bool() != Some(true) {
-            return Err(AdapterError::Unknown);
+    pub fn send(&self, body: &str) -> SendOutcome {
+        let before = match self.read_session() { Ok(b) => b, Err(_) => return SendOutcome::Failed("read_session".into()) };
+        if recent_turns(&before).iter().any(|t| t.role == "user" && t.text.contains(body)) {
+            return SendOutcome::Unknown("already_in_recent".into());
         }
-        let after = self.read_session()?;
-        Ok(confirm_delivery(&before, &after, body) || receipt["ledger_fresh_echo"].as_bool() == Some(true))
+        let req = serde_json::json!({"send": body, "before": before.iter().map(|t| serde_json::json!({"role": t.role, "text": t.text})).collect::<Vec<_>>()});
+        match run_worker(&self.sender_bin, &self.bundle_id, &req.to_string()) {
+            Ok(raw) => {
+                let receipt: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
+                let proof = receipt["ledger_echo_proof"].as_str().unwrap_or("none").to_string();
+                let strong = receipt["ledger_fresh_echo"].as_bool() == Some(true);
+                let reread = self.read_session().map(|a| confirm_delivery(&before, &a, body)).unwrap_or(false);
+                classify(receipt["sent"].as_bool() == Some(true) && receipt["echo_confirmed"].as_bool() == Some(true), strong, reread, proof)
+            }
+            Err(AdapterError::WorkerFailed(code, _)) if matches!(code, 12 | 17 | 30 | 31 | 32 | 33 | 34) => {
+                SendOutcome::Failed(format!("prewrite_code={code}"))
+            }
+            Err(e) => {
+                if self.read_session().map(|a| confirm_delivery(&before, &a, body)).unwrap_or(false) {
+                    SendOutcome::Delivered("reread".into())
+                } else { SendOutcome::Unknown(e.to_string()) }
+            }
+        }
     }
 }
 #[cfg(test)]
@@ -163,6 +174,18 @@ mod tests {
             Err(AdapterError::Busy)
         );
         assert!(check_send(AdapterState::Idle, "", "x", "x").is_ok());
+    }
+    #[test]
+    fn tri_state() {
+        assert_eq!(classify(true, true, false, "full_history".into()), SendOutcome::Delivered("full_history".into()));
+        assert_eq!(classify(true, false, false, "weak_native".into()), SendOutcome::Unknown("weak_native".into()));
+        assert_eq!(classify(true, false, true, "weak_native".into()), SendOutcome::Delivered("weak_native".into()));
+    }
+    #[test]
+    fn tri_state() {
+        assert_eq!(classify(true, true, false, "full_history".into()), SendOutcome::Delivered("full_history".into()));
+        assert_eq!(classify(true, false, false, "weak_native".into()), SendOutcome::Unknown("weak_native".into()));
+        assert_eq!(classify(true, false, true, "weak_native".into()), SendOutcome::Delivered("weak_native".into()));
     }
     #[test]
     fn echo() {

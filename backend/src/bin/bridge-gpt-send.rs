@@ -39,7 +39,7 @@ impl<B:AxBackend> Sender<B>{
    match self.backend.scan(){
     Ok(next)=>{
      let n=&next.data;
-     if self.backend.same_window(&initial.handle,&next.handle)&&n.session==s.session&&!n.busy&&n.editors==1&&n.sends==1&&n.draft.as_deref()==Some(message)&&n.rows==s.rows&&self.backend.current_window(&next.handle){
+     if self.backend.same_window(&initial.handle,&next.handle)&&n.session==s.session&&!n.busy&&n.editors==1&&n.sends==1&&n.draft.as_deref()==Some(message)&&n.rows.iter().filter(|r|r.role=="user").count()==s.rows.iter().filter(|r|r.role=="user").count()&&self.backend.current_window(&next.handle){
       press_handle=Some(next);break;
      }
      if n.draft.as_deref().is_some_and(|d|d!=message)&&self.backend.same_window(&initial.handle,&next.handle){return Err(postwrite("readback_mismatch"));}

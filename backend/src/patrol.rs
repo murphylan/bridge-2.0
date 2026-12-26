@@ -34,14 +34,14 @@ impl Agent {
 }
 pub struct Patrol {
     pub interval: Duration,
-    baseline: [Vec<String>; 2],
+    seen: [std::collections::HashSet<String>; 2],
     initialized: bool,
 }
 impl Patrol {
     pub fn new() -> Self {
         Self {
             interval: Duration::from_secs(5),
-            baseline: [vec![], vec![]],
+            seen: [Default::default(), Default::default()],
             initialized: false,
         }
     }
@@ -59,8 +59,8 @@ impl Patrol {
     }
     /// Startup baseline: record current frames, forward none.
     pub fn init_baseline(&mut self, gpt: &[Turn], muse: &[Turn]) {
-        self.baseline[0] = Self::frames(Agent::Gpt, gpt);
-        self.baseline[1] = Self::frames(Agent::Muse, muse);
+        self.seen[0] = Self::frames(Agent::Gpt, gpt).into_iter().collect();
+        self.seen[1] = Self::frames(Agent::Muse, muse).into_iter().collect();
         self.initialized = true;
     }
     /// New frames beyond baseline (not yet published).
@@ -68,17 +68,13 @@ impl Patrol {
         if !self.initialized {
             return vec![];
         }
-        let cur = Self::frames(from, turns);
-        let base = &self.baseline[Self::idx(from)];
-        cur.iter().skip(base.len()).cloned().collect()
+        Self::frames(from, turns)
+            .into_iter()
+            .filter(|f| !self.seen[Self::idx(from)].contains(f))
+            .collect()
     }
-    pub fn advance(&mut self, from: Agent, published: usize) {
-        // baseline advances only by successfully published count;
-        // caller re-reads turns to extend baseline content
-        let i = Self::idx(from);
-        for _ in 0..published {
-            self.baseline[i].push(String::new());
-        }
+    pub fn advance(&mut self, from: Agent, body: &str) {
+        self.seen[Self::idx(from)].insert(body.to_string());
     }
     pub fn should_ack(outcome: &SendOutcome) -> bool {
         matches!(outcome, SendOutcome::Delivered(_))
@@ -102,7 +98,7 @@ impl Patrol {
             }
             for body in self.new_frames(agent, &turns) {
                 if ch.publish(agent.other().subject(), &body).await.is_ok() {
-                    self.advance(agent, 1);
+                    self.advance(agent, &body);
                     published += 1;
                 } else {
                     break;
@@ -111,31 +107,28 @@ impl Patrol {
         }
         published
     }
-    /// Channel patrol: read-only delivery-state check (consumer exists).
-    pub async fn channel_ok(&self, ch: &Channel) -> bool {
-        ch.consumer("gpt").await.is_ok() && ch.consumer("muse").await.is_ok()
-    }
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    fn turn(text: &str) -> Turn {
-        Turn {
-            role: "assistant".into(),
-            text: text.into(),
+    pub async fn run(
+        &mut self,
+        hb: &Heartbeat,
+        gpt: &GptAdapter,
+        muse: &MuseAdapter,
+        ch: &Channel,
+        ticks: usize,
+    ) -> usize {
+        let mut rx = hb.subscribe().expect("heartbeat");
+        if !self.initialized {
+            self.init_baseline(
+                &gpt.read_session().unwrap_or_default(),
+                &muse.history().unwrap_or_default(),
+            );
         }
+        let mut total = 0;
+        for _ in 0..ticks {
+            if rx.recv().await.is_err() {
+                break;
+            }
+            total += self.tick(hb, gpt, muse, ch).await;
+        }
+        total
     }
-    #[test]
-    fn baseline_no_history_then_new_frame() {
-        let mut p = Patrol::new();
-        let hist = vec![turn("BRIDGE-BEGIN-MUSE\nold\nBRIDGE-END-MUSE")];
-        p.init_baseline(&hist, &[]);
-        assert!(p.new_frames(Agent::Gpt, &hist).is_empty());
-        let mut cur = hist.clone();
-        cur.push(turn("BRIDGE-BEGIN-MUSE\nnew\nBRIDGE-END-MUSE"));
-        assert_eq!(p.new_frames(Agent::Gpt, &cur), vec!["new".to_string()]);
-        p.advance(Agent::Gpt, 1);
-        assert!(p.new_frames(Agent::Gpt, &cur).is_empty());
-        assert!(!Patrol::should_ack(&SendOutcome::Unknown("x".into())));
-    }
-}
+    

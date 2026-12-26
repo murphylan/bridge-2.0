@@ -11,7 +11,7 @@ fn resolve(prog: &str) -> Option<PathBuf> {
     }
     None
 }
-const ALLOW: &[&str] = &["echo", "git", "cargo", "node", "pwd", "ls", "sleep"];
+const ALLOW: &[&str] = &["echo", "git", "cargo", "node", "pwd", "ls", "sleep", "npm"];
 #[derive(Debug)]
 pub struct ExecResult {
     pub exit_code: i32,

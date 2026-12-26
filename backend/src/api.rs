@@ -1,6 +1,7 @@
 //! REST task/project API (0214): auth + DTO + Factory mapping only.
 use crate::factory::*;
-use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Path, Query, Request, State};
+use axum::http::request::Parts;
 use axum::http::{header, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -50,10 +51,37 @@ pub struct ApiState {
         ItemsProject,
         ItemsTaskDetail
     )),
-    info(title = "Bridge 2.0 Task API", version = "0.1.0")
+    info(title = "Bridge 2.0 Task API", version = "0.1.0"), security(("bearer" = [])), modifiers(&SecurityAddon)
 )]
 struct ApiDoc;
 
+#[derive(serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Problem {
+    #[serde(rename = "type")]
+    pub type_: String,
+    pub title: String,
+    pub status: u16,
+    pub detail: String,
+    pub code: String,
+    pub instance: String,
+    pub current_revision: Option<i64>,
+    pub conflicting_id: Option<String>,
+}
+struct SecurityAddon;
+impl utoipa::Modify for SecurityAddon {
+    fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
+        let components = openapi.components.get_or_insert_with(Default::default);
+        components.add_security_scheme(
+            "bearer",
+            utoipa::openapi::security::SecurityScheme::Http(
+                utoipa::openapi::security::HttpBuilder::new()
+                    .scheme(utoipa::openapi::security::HttpAuthScheme::Bearer)
+                    .build(),
+            ),
+        );
+    }
+}
 #[derive(serde::Serialize, utoipa::ToSchema)]
 pub struct ItemsProject {
     pub items: Vec<Project>,
@@ -87,6 +115,56 @@ struct MetricsQuery {
     milestone_id: Option<String>,
 }
 
+pub struct ApiJson<T>(pub T);
+impl<S, T> FromRequest<S> for ApiJson<T>
+where
+    T: serde::de::DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = Response;
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        match Json::<T>::from_request(req, state).await {
+            Ok(Json(v)) => Ok(ApiJson(v)),
+            Err(e) => {
+                let status = e.status();
+                if status == StatusCode::PAYLOAD_TOO_LARGE {
+                    Err(problem(
+                        status,
+                        "too_large",
+                        "body exceeds 256KiB".into(),
+                        None,
+                    ))
+                } else {
+                    Err(problem(
+                        StatusCode::BAD_REQUEST,
+                        "invalid",
+                        "invalid JSON body".into(),
+                        None,
+                    ))
+                }
+            }
+        }
+    }
+}
+pub struct ApiQuery<T>(pub T);
+impl<S, T> FromRequestParts<S> for ApiQuery<T>
+where
+    T: serde::de::DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = Response;
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        match Query::<T>::from_request_parts(parts, state).await {
+            Ok(Query(v)) => Ok(ApiQuery(v)),
+            Err(_) => Err(problem(
+                StatusCode::BAD_REQUEST,
+                "invalid",
+                "invalid query".into(),
+                None,
+            )),
+        }
+    }
+}
 fn problem(
     status: StatusCode,
     code: &str,
@@ -174,8 +252,11 @@ async fn auth(State(st): State<ApiState>, req: Request, next: Next) -> Response 
     next.run(req).await
 }
 
-#[utoipa::path(post, path="/api/v1/projects", request_body=ProjectCreate, responses((status=201, body=Project)))]
-async fn create_project(State(st): State<ApiState>, Json(body): Json<ProjectCreate>) -> Response {
+#[utoipa::path(post, path="/api/v1/projects", request_body=ProjectCreate, responses((status=201, body=Project),(status=400, body=Problem),(status=401, body=Problem),(status=409, body=Problem),(status=413, body=Problem),(status=503, body=Problem)))]
+async fn create_project(
+    State(st): State<ApiState>,
+    ApiJson(body): ApiJson<ProjectCreate>,
+) -> Response {
     let f = match factory(&st) {
         Ok(f) => f,
         Err(r) => return r,
@@ -185,7 +266,7 @@ async fn create_project(State(st): State<ApiState>, Json(body): Json<ProjectCrea
         Err(e) => map_err(e),
     }
 }
-#[utoipa::path(get, path="/api/v1/projects", responses((status=200, body=ItemsProject)))]
+#[utoipa::path(get, path="/api/v1/projects", responses((status=200, body=ItemsProject),(status=401, body=Problem),(status=503, body=Problem)))]
 async fn list_projects(State(st): State<ApiState>) -> Response {
     let f = match factory(&st) {
         Ok(f) => f,
@@ -196,10 +277,10 @@ async fn list_projects(State(st): State<ApiState>) -> Response {
         Err(e) => map_err(e),
     }
 }
-#[utoipa::path(post, path="/api/v1/tasks", request_body=CreateTasksRequest, responses((status=201, body=ItemsTaskDetail)))]
+#[utoipa::path(post, path="/api/v1/tasks", request_body=CreateTasksRequest, responses((status=201, body=ItemsTaskDetail),(status=400, body=Problem),(status=401, body=Problem),(status=404, body=Problem),(status=409, body=Problem),(status=413, body=Problem),(status=503, body=Problem)))]
 async fn create_tasks(
     State(st): State<ApiState>,
-    Json(body): Json<CreateTasksRequest>,
+    ApiJson(body): ApiJson<CreateTasksRequest>,
 ) -> Response {
     let f = match factory(&st) {
         Ok(f) => f,
@@ -210,8 +291,8 @@ async fn create_tasks(
         Err(e) => map_err(e),
     }
 }
-#[utoipa::path(get, path="/api/v1/tasks", responses((status=200, body=TaskPage)))]
-async fn list_tasks(State(st): State<ApiState>, Query(q): Query<TaskQuery>) -> Response {
+#[utoipa::path(get, path="/api/v1/tasks", params(("projectId"=String,Query),("status"=Option<TaskStatus>,Query),("milestoneId"=Option<String>,Query),("limit"=Option<i64>,Query),("offset"=Option<i64>,Query)), responses((status=200, body=TaskPage),(status=400, body=Problem),(status=401, body=Problem),(status=404, body=Problem),(status=503, body=Problem)))]
+async fn list_tasks(State(st): State<ApiState>, ApiQuery(q): ApiQuery<TaskQuery>) -> Response {
     let f = match factory(&st) {
         Ok(f) => f,
         Err(r) => return r,
@@ -236,7 +317,7 @@ async fn get_task(State(st): State<ApiState>, Path(id): Path<String>) -> Respons
 async fn patch_task(
     State(st): State<ApiState>,
     Path(id): Path<String>,
-    Json(body): Json<PatchTaskRequest>,
+    ApiJson(body): ApiJson<PatchTaskRequest>,
 ) -> Response {
     let f = match factory(&st) {
         Ok(f) => f,
@@ -251,7 +332,7 @@ async fn patch_task(
 async fn patch_checks(
     State(st): State<ApiState>,
     Path(id): Path<String>,
-    Json(body): Json<PatchChecksRequest>,
+    ApiJson(body): ApiJson<PatchChecksRequest>,
 ) -> Response {
     let f = match factory(&st) {
         Ok(f) => f,
@@ -262,11 +343,11 @@ async fn patch_checks(
         Err(e) => map_err(e),
     }
 }
-#[utoipa::path(get, path="/api/v1/projects/{id}/task-metrics", params(("id"=String,Path)), responses((status=200, body=TaskMetrics)))]
+#[utoipa::path(get, path="/api/v1/projects/{id}/task-metrics", params(("id"=String,Path),("milestoneId"=Option<String>,Query)), responses((status=200, body=TaskMetrics),(status=401, body=Problem),(status=404, body=Problem),(status=503, body=Problem)))]
 async fn task_metrics(
     State(st): State<ApiState>,
     Path(id): Path<String>,
-    Query(q): Query<MetricsQuery>,
+    ApiQuery(q): ApiQuery<MetricsQuery>,
 ) -> Response {
     let f = match factory(&st) {
         Ok(f) => f,

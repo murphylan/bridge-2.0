@@ -232,6 +232,29 @@ async fn t04_concurrency_auth_and_errors() {
     let (st, body) = http(port, "GET", "/api/v1/openapi.json", Some("secret"), None).await;
     assert_eq!(st, 200);
     assert!(body.contains("/api/v1/tasks"));
+    assert!(body.contains("bearer"), "{body}");
+    assert!(body.contains("Problem"));
+    assert!(body.contains("projectId"));
+    // invalid enum / unknown field -> 400 problem+json, not 422
+    let (st, body) = http(
+        port,
+        "POST",
+        "/api/v1/tasks",
+        Some("secret"),
+        Some(r#"{"projectId":"a","tasks":[{"id":"x","title":"t","status":"Bogus"}]}"#),
+    )
+    .await;
+    assert_eq!(st, 400, "{body}");
+    assert!(body.contains("application/problem+json"));
+    let (st, _) = http(
+        port,
+        "GET",
+        "/api/v1/tasks?projectId=a&status=Bogus",
+        Some("secret"),
+        None,
+    )
+    .await;
+    assert_eq!(st, 400);
     let port2 = serve(Some(f), None).await;
     assert_eq!(
         http(port2, "GET", "/api/v1/projects", Some("x"), None)
@@ -282,4 +305,72 @@ async fn t05_real_agent_api_roundtrip() {
         f2.get("DEMO-1").await.unwrap().task.status,
         TaskStatus::Completed
     );
+}
+
+#[tokio::test]
+async fn t05b_isolated_main_lifecycle() {
+    let dir = tmp("t05b");
+    std::fs::create_dir_all(&dir).unwrap();
+    let port = 18799u16;
+    let cfg = dir.join("config.toml");
+    std::fs::write(
+        &cfg,
+        format!("data_dir = "{}"\napi_port = {port}\n", dir.display()),
+    )
+    .unwrap();
+    let bin = env!("CARGO_BIN_EXE_bridge-backend");
+    for round in 0..2 {
+        let mut child = tokio::process::Command::new(bin)
+            .env("BRIDGE_CONFIG", &cfg)
+            .env("BRIDGE_API_TOKEN", "tok")
+            .env_remove("BRIDGE_RUNTIME")
+            .spawn()
+            .unwrap();
+        let mut up = false;
+        for _ in 0..50 {
+            if tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_ok()
+            {
+                up = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        assert!(up, "main api did not bind round {round}");
+        if round == 0 {
+            let (st, _) = http(
+                port,
+                "POST",
+                "/api/v1/projects",
+                Some("tok"),
+                Some(r#"{"id":"demo","name":"Demo","root":"/tmp"}"#),
+            )
+            .await;
+            assert_eq!(st, 201);
+            let (st, _) = http(
+                port,
+                "POST",
+                "/api/v1/tasks",
+                Some("tok"),
+                Some(r#"{"projectId":"demo","tasks":[{"id":"DEMO-1","title":"one"}]}"#),
+            )
+            .await;
+            assert_eq!(st, 201);
+        } else {
+            let (st, body) = http(port, "GET", "/api/v1/tasks/DEMO-1", Some("tok"), None).await;
+            assert_eq!(st, 200, "{body}");
+        }
+        // SIGTERM: graceful shutdown must release listener promptly
+        let pid = child.id().unwrap() as i32;
+        unsafe { libc_kill(pid) };
+        let done = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await;
+        assert!(done.is_ok(), "main did not exit within 5s round {round}");
+    }
+}
+unsafe fn libc_kill(pid: i32) {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    kill(pid, 15);
 }

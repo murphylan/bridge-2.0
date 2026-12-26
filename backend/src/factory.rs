@@ -109,7 +109,7 @@ fn db_err(e: sqlx::Error) -> FactoryError {
             conflicting_id: None,
         }
     } else if s.contains("locked") || s.contains("busy") || s.contains("BUSY") {
-        FactoryError::Unavailable(s)
+        FactoryError::Unavailable("database busy".into())
     } else {
         FactoryError::Internal(s)
     }

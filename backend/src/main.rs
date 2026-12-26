@@ -53,13 +53,18 @@ async fn main() -> ExitCode {
     let hb = std::sync::Arc::new(h);
     // Task API: same backend, loopback only; failure is degraded,
     // communication runtime below stays independent.
-    let factory = match Factory::open(&c.data_dir).await {
-        Ok(f) => Some(f),
-        Err(e) => {
-            eprintln!("task api degraded: factory open failed: {e}");
-            None
-        }
-    };
+    let factory =
+        match tokio::time::timeout(Duration::from_secs(5), Factory::open(&c.data_dir)).await {
+            Ok(Ok(f)) => Some(f),
+            Ok(Err(e)) => {
+                eprintln!("task api degraded: factory open failed: {e}");
+                None
+            }
+            Err(_) => {
+                eprintln!("task api degraded: factory open timed out");
+                None
+            }
+        };
     let api_state = ApiState {
         factory: factory.clone(),
         token: std::env::var("BRIDGE_API_TOKEN")
@@ -80,7 +85,6 @@ async fn main() -> ExitCode {
         }
     });
     let mut runtime_handle = None;
-    let runtime_token = tokio_util::sync::CancellationToken::new();
     if std::env::var("BRIDGE_RUNTIME").as_deref() == Ok("1") {
         let pause_ok = std::env::var("PM_PAUSE_FILE")
             .map(|p| std::path::Path::new(&p).is_absolute() && std::path::Path::new(&p).is_file())

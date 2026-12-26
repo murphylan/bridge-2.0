@@ -49,6 +49,7 @@ async fn main() -> ExitCode {
     std::mem::forget(lock_file);
     let hb = std::sync::Arc::new(h);
     let mut runtime_handle = None;
+    let runtime_token = tokio_util::sync::CancellationToken::new();
     if std::env::var("BRIDGE_RUNTIME").as_deref() == Ok("1") {
         let pause_ok = std::env::var("PM_PAUSE_FILE")
             .map(|p| std::path::Path::new(&p).is_absolute() && std::path::Path::new(&p).is_file())
@@ -64,6 +65,7 @@ async fn main() -> ExitCode {
         let hb = hb.clone();
         let heartbeat_ms = c.heartbeat_secs * 1000;
         let url = c.nats_url.clone();
+        let token = runtime_token.clone();
         runtime_handle = Some(tokio::spawn(async move {
             let gpt = std::sync::Arc::new(GptAdapter::from_env());
             let muse = std::sync::Arc::new(MuseAdapter::from_env());
@@ -73,7 +75,8 @@ async fn main() -> ExitCode {
                 match connected {
                     Ok(ch) => {
                         let ch = std::sync::Arc::new(ch);
-                        rt.run_ticks(&hb, &gpt, &muse, &ch, 0, heartbeat_ms).await;
+                        rt.run_ticks(&hb, &gpt, &muse, &ch, 0, heartbeat_ms, token)
+                            .await;
                         break;
                     }
                     Err(e) => {
@@ -89,8 +92,10 @@ async fn main() -> ExitCode {
         signal = interrupt.recv() => signal.is_some(),
     };
     if let Some(handle) = runtime_handle {
-        handle.abort();
-        let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+        // Cancel new ticks; run_ticks joins its four child tasks
+        // after in-flight bounded sends actually exit.
+        runtime_token.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(45), handle).await;
     }
     let shutdown = match std::sync::Arc::try_unwrap(hb) {
         Ok(mut h) => h.shutdown().await,

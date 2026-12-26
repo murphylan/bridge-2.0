@@ -167,6 +167,9 @@ pub struct Runtime {
     states: Mutex<HashMap<String, State>>,
     state_file: PathBuf,
     load_failed: bool,
+    /// Unfinished blocking sends per target: while present and not
+    /// finished, no isolation release and no new send (R02).
+    pending_sends: Mutex<HashMap<String, tokio::task::JoinHandle<SendOutcome>>>,
 }
 impl Runtime {
     pub fn new() -> Self {
@@ -203,6 +206,7 @@ impl Runtime {
             states: Mutex::new(states),
             state_file,
             load_failed,
+            pending_sends: Mutex::new(HashMap::new()),
         }
     }
     fn persist_map(&self, map: &HashMap<String, State>) -> bool {
@@ -217,9 +221,13 @@ impl Runtime {
             f.sync_all()?;
             drop(f);
             std::fs::rename(&tmp, &self.state_file)?;
-            if let Some(dir) = self.state_file.parent() {
-                std::fs::File::open(dir)?.sync_all()?;
-            }
+            let dir = match self.state_file.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p,
+                _ => std::path::Path::new("."),
+            };
+            // Rename already landed; dir-sync failure keeps memory
+            // uncommitted: no ACK/resend of unconfirmed terminal.
+            std::fs::File::open(dir)?.sync_all()?;
             Ok(())
         })();
         write.is_ok()
@@ -244,6 +252,17 @@ impl Runtime {
         *states = candidate;
         true
     }
+    fn send_still_running(&self, target: &str) -> bool {
+        let mut pending = self.pending_sends.lock().expect("pending lock");
+        match pending.get(target) {
+            Some(handle) if !handle.is_finished() => true,
+            Some(_) => {
+                pending.remove(target);
+                false
+            }
+            None => false,
+        }
+    }
     fn state_of(&self, id: &str) -> Option<State> {
         self.states.lock().unwrap().get(id).cloned()
     }
@@ -258,6 +277,7 @@ impl Runtime {
         ch: &Arc<Channel>,
         ticks: usize,
         heartbeat_ms: u64,
+        token: tokio_util::sync::CancellationToken,
     ) {
         let snapshots: [Arc<Mutex<Snapshot>>; 2] = [
             Arc::new(Mutex::new(Snapshot::default())),
@@ -265,40 +285,53 @@ impl Runtime {
         ];
         let mut handles = vec![];
         for (idx, agent) in [Agent::Gpt, Agent::Muse].into_iter().enumerate() {
-            let (hb, gpt, muse, ch, snap) = (
+            let (hb, gpt, muse, ch, snap, token) = (
                 hb.clone(),
                 gpt.clone(),
                 muse.clone(),
                 ch.clone(),
                 snapshots[idx].clone(),
+                token.clone(),
             );
             handles.push(tokio::spawn(async move {
                 let mut patrol = Patrol::new();
+                let mut pending_read: Option<tokio::task::JoinHandle<Result<Vec<Turn>, String>>> =
+                    None;
                 let mut rx = hb.subscribe().expect("heartbeat");
                 let mut done = 0usize;
                 loop {
                     if ticks > 0 && done >= ticks {
                         break;
                     }
-                    if !next_tick(&mut rx).await {
-                        break;
+                    tokio::select! {
+                        _ = token.cancelled() => break,
+                        ok = next_tick(&mut rx) => if !ok { break; }
                     }
                     done += 1;
-                    let (g, m) = (gpt.clone(), muse.clone());
-                    let mut read_handle = tokio::task::spawn_blocking(move || match agent {
-                        Agent::Gpt => g.read_session().map_err(|e| e.to_string()),
-                        Agent::Muse => m.history(),
-                    });
-                    let read = match tokio::time::timeout(Duration::from_secs(5), &mut read_handle)
-                        .await
-                    {
-                        Ok(Ok(r)) => r,
-                        Ok(Err(e)) => Err(format!("read_join:{e}")),
-                        Err(_) => {
-                            // Subprocess is bounded and kills its group;
-                            // reap the handle instead of discarding it.
-                            let _ = tokio::time::timeout(Duration::from_secs(5), read_handle).await;
-                            Err("read_timeout".into())
+                    if pending_read.as_ref().is_some_and(|h| h.is_finished()) {
+                        pending_read = None;
+                    }
+                    let read = if pending_read.is_some() {
+                        // Previous read still running: do not start another.
+                        Err("read_pending".into())
+                    } else {
+                        let (g, m) = (gpt.clone(), muse.clone());
+                        let mut read_handle = tokio::task::spawn_blocking(move || match agent {
+                            Agent::Gpt => g.read_session().map_err(|e| e.to_string()),
+                            Agent::Muse => m.history(),
+                        });
+                        match tokio::time::timeout(Duration::from_secs(5), &mut read_handle).await {
+                            Ok(Ok(r)) => r,
+                            Ok(Err(e)) => Err(format!("read_join:{e}")),
+                            Err(_) => {
+                                let _ =
+                                    tokio::time::timeout(Duration::from_secs(5), &mut read_handle)
+                                        .await;
+                                if !read_handle.is_finished() {
+                                    pending_read = Some(read_handle);
+                                }
+                                Err("read_timeout".into())
+                            }
                         }
                     };
                     if ch.consumer_info(agent.other().subject()).await.is_none() {
@@ -309,13 +342,14 @@ impl Runtime {
             }));
         }
         for (idx, target) in ["gpt", "muse"].into_iter().enumerate() {
-            let (rt, hb, gpt, muse, ch, snap) = (
+            let (rt, hb, gpt, muse, ch, snap, token) = (
                 self.clone(),
                 hb.clone(),
                 gpt.clone(),
                 muse.clone(),
                 ch.clone(),
                 snapshots[idx].clone(),
+                token.clone(),
             );
             handles.push(tokio::spawn(async move {
                 let mut rx = hb.subscribe().expect("heartbeat");
@@ -324,8 +358,9 @@ impl Runtime {
                     if ticks > 0 && done >= ticks {
                         break;
                     }
-                    if !next_tick(&mut rx).await {
-                        break;
+                    tokio::select! {
+                        _ = token.cancelled() => break,
+                        ok = next_tick(&mut rx) => if !ok { break; }
                     }
                     done += 1;
                     // Drain what is ready this tick; each step bounded.
@@ -362,6 +397,9 @@ impl Runtime {
     ) -> DeliverResult {
         if self.load_failed {
             return DeliverResult::Error("state_load_failed".into());
+        }
+        if self.send_still_running(target) {
+            return DeliverResult::Waiting;
         }
         let consumer = match ch.consumer(target).await {
             Ok(c) => c,
@@ -527,13 +565,19 @@ impl Runtime {
                         // Adapter subprocesses are bounded, so this reap
                         // is short; if it still cannot stop, this
                         // direction pauses in Attempting reconciliation.
-                        if tokio::time::timeout(Duration::from_secs(10), handle)
-                            .await
-                            .is_err()
-                        {
-                            eprintln!("deliver paused target={target} reason=send_not_stopped");
+                        match tokio::time::timeout(Duration::from_secs(10), &mut handle).await {
+                            Ok(joined) => {
+                                joined.unwrap_or(SendOutcome::Unknown("send_join".into()))
+                            }
+                            Err(_) => {
+                                eprintln!("deliver paused target={target} reason=send_not_stopped");
+                                self.pending_sends
+                                    .lock()
+                                    .expect("pending lock")
+                                    .insert(target.to_string(), handle);
+                                return DeliverResult::Waiting;
+                            }
                         }
-                        SendOutcome::Unknown("send_timeout".into())
                     }
                 };
                 match outcome {
@@ -732,6 +776,33 @@ mod tests {
         let rt = Runtime::load(file);
         assert!(!rt.commit("gpt:1", Some(State::Delivered)));
         assert_eq!(rt.state_of("gpt:1"), None);
+    }
+    #[tokio::test]
+    async fn unfinished_send_blocks_target() {
+        // Group 2: old send not exited -> no release, no new send.
+        let rt = Runtime::load(tmp_state("pending"));
+        let handle = tokio::task::spawn_blocking(|| {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            SendOutcome::Unknown("late".into())
+        });
+        rt.pending_sends
+            .lock()
+            .unwrap()
+            .insert("gpt".into(), handle);
+        assert!(rt.send_still_running("gpt"));
+        assert!(!rt.send_still_running("muse"));
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        assert!(!rt.send_still_running("gpt"));
+    }
+    #[test]
+    fn relative_state_file_writes_and_reloads() {
+        // Group 3: default relative path (empty parent) persists.
+        let name = format!("bridge2-relative-{}.txt", std::process::id());
+        let rt = Runtime::load(PathBuf::from(&name));
+        assert!(rt.commit("gpt:1", Some(State::Delivered)));
+        let back = Runtime::load(PathBuf::from(&name));
+        assert_eq!(back.state_of("gpt:1"), Some(State::Delivered));
+        let _ = std::fs::remove_file(&name);
     }
     #[test]
     fn historical_same_body_protection() {

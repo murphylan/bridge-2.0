@@ -1,4 +1,5 @@
 use crate::gpt_adapter::{confirm_delivery, SendOutcome, Turn};
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 /// Muse Adapter (0206): proven muse-cli protocol
 ///   <cli> status  --thread <session>
@@ -84,6 +85,7 @@ impl MuseAdapter {
                 .args(&self.cli[1..])
                 .arg(op)
                 .stdout(Stdio::piped())
+                .process_group(0)
                 .spawn()?;
             let mut stdout = child.stdout.take().expect("stdout");
             let (tx, rx) = std::sync::mpsc::channel();
@@ -96,6 +98,9 @@ impl MuseAdapter {
                 match child.try_wait()? {
                     Some(s) => break s,
                     None if std::time::Instant::now() >= deadline => {
+                        let _ = Command::new("kill")
+                            .args(["-KILL", &format!("-{}", child.id())])
+                            .status();
                         let _ = child.kill();
                         let _ = child.wait();
                         return Err(std::io::Error::new(
@@ -146,6 +151,8 @@ impl MuseAdapter {
         parse_history(&raw)
     }
     pub fn send(&self, body: &str, before: &[Turn]) -> SendOutcome {
+        // Absolute 30s budget starts before status checks.
+        let started = std::time::Instant::now();
         if body.trim().is_empty() || !self.status_ok() {
             return SendOutcome::Failed("identity".into());
         }
@@ -154,8 +161,6 @@ impl MuseAdapter {
             extra.push("--");
         }
         extra.push(body);
-        // Absolute 30s budget: status(<=5) + send(<=22) + read rest.
-        let started = std::time::Instant::now();
         match self.run("send", &extra) {
             Ok(_) => match self
                 .history_bounded(30u64.saturating_sub(started.elapsed().as_secs()).max(1))

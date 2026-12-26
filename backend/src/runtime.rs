@@ -172,7 +172,7 @@ pub struct Runtime {
     pending_sends: Mutex<HashMap<String, tokio::task::JoinHandle<SendOutcome>>>,
     /// Last delivered normal-communication receiver (1.6.2) and
     /// last nudge send time per target (timer reset, 1.6.5).
-    last_receiver: Mutex<Option<String>>,
+    awaiting_reply: Mutex<Option<String>>,
     last_nudge_ms: Mutex<HashMap<String, u64>>,
 }
 impl Runtime {
@@ -211,7 +211,7 @@ impl Runtime {
             state_file,
             load_failed,
             pending_sends: Mutex::new(HashMap::new()),
-            last_receiver: Mutex::new(None),
+            awaiting_reply: Mutex::new(None),
             last_nudge_ms: Mutex::new(HashMap::new()),
         }
     }
@@ -297,6 +297,26 @@ impl Runtime {
             },
         }
     }
+    /// Normal delivered (incl. Unknown reconciliation) activates
+    /// the receiver as awaiting-reply nudge object (1.6.2/1.6.3).
+    fn note_delivered(&self, target: &str) {
+        *self.awaiting_reply.lock().expect("awaiting lock") = Some(target.to_string());
+    }
+    /// A new legal frame from an agent is its reply: clears it as
+    /// awaiting object even if the peer queue is still backlogged.
+    fn note_legal_reply(&self, source: &str) {
+        let mut awaiting = self.awaiting_reply.lock().expect("awaiting lock");
+        if awaiting.as_deref() == Some(source) {
+            *awaiting = None;
+        }
+    }
+    fn nudge_eligible(&self, target: &str) -> bool {
+        self.awaiting_reply
+            .lock()
+            .expect("awaiting lock")
+            .as_deref()
+            == Some(target)
+    }
     fn send_still_running(&self, target: &str) -> bool {
         let mut pending = self.pending_sends.lock().expect("pending lock");
         match pending.get(target) {
@@ -330,7 +350,8 @@ impl Runtime {
         ];
         let mut handles = vec![];
         for (idx, agent) in [Agent::Gpt, Agent::Muse].into_iter().enumerate() {
-            let (hb, gpt, muse, ch, snap, token) = (
+            let (rt, hb, gpt, muse, ch, snap, token) = (
+                self.clone(),
                 hb.clone(),
                 gpt.clone(),
                 muse.clone(),
@@ -382,7 +403,9 @@ impl Runtime {
                     if ch.consumer_info(agent.other().subject()).await.is_none() {
                         eprintln!("channel degraded target={}", agent.other().subject());
                     }
-                    patrol.tick_source(agent, read, &ch, &snap).await;
+                    if patrol.tick_source(agent, read, &ch, &snap).await > 0 {
+                        rt.note_legal_reply(agent.subject());
+                    }
                 }
             }));
         }
@@ -476,7 +499,10 @@ impl Runtime {
                     Some(State::Parked {
                         before,
                         first_unknown_ms: since,
-                        reason: "nudge_unknown".into(),
+                        reason: match &state {
+                            State::Unknown { reason, .. } => reason.clone(),
+                            _ => "nudge_unknown".into(),
+                        },
                         ack_confirmed: true,
                     }),
                 ) {
@@ -505,8 +531,7 @@ impl Runtime {
         if !enabled {
             return;
         }
-        let eligible = target == "gpt"
-            || self.last_receiver.lock().expect("receiver lock").as_deref() == Some(target);
+        let eligible = self.nudge_eligible(target);
         if !eligible {
             return;
         }
@@ -692,6 +717,7 @@ impl Runtime {
                         return DeliverResult::Error("persist_delivered".into());
                     }
                     eprintln!("deliver {target} seq={seq} outcome Delivered reconciled");
+                    self.note_delivered(target);
                     if Self::ack(&msg).await {
                         self.commit(&id, None);
                         DeliverResult::Done
@@ -770,8 +796,7 @@ impl Runtime {
                 match outcome {
                     SendOutcome::Delivered(reason) => {
                         eprintln!("deliver {target} seq={seq} outcome Delivered {reason}");
-                        *self.last_receiver.lock().expect("receiver lock") =
-                            Some(target.to_string());
+                        self.note_delivered(target);
                         if !self.commit(&id, Some(State::Delivered)) {
                             return DeliverResult::Error("persist_delivered".into());
                         }
@@ -1028,6 +1053,25 @@ mod tests {
             rt.state_of(&format!("nudge:muse:{old}")),
             Some(State::Parked { .. })
         ));
+    }
+    #[test]
+    fn nudge_object_transitions() {
+        let rt = Runtime::load(tmp_state("nudge-object"));
+        // Cold start: nobody eligible.
+        assert!(!rt.nudge_eligible("gpt"));
+        assert!(!rt.nudge_eligible("muse"));
+        // Muse message delivered to GPT: GPT awaiting (1.6.3).
+        rt.note_delivered("gpt");
+        assert!(rt.nudge_eligible("gpt"));
+        // GPT legal reply clears even before Muse delivery.
+        rt.note_legal_reply("gpt");
+        assert!(!rt.nudge_eligible("gpt"));
+        // GPT message delivered to Muse; Muse legal reply clears
+        // while GPT queue may still be backlogged.
+        rt.note_delivered("muse");
+        assert!(rt.nudge_eligible("muse"));
+        rt.note_legal_reply("muse");
+        assert!(!rt.nudge_eligible("muse"));
     }
     #[test]
     fn historical_same_body_protection() {

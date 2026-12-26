@@ -64,11 +64,15 @@ pub fn check_send(
     Ok(())
 }
 pub fn confirm_delivery(before: &[Turn], after: &[Turn], body: &str) -> bool {
-    after.last() != before.last()
-        && after
-            .last()
-            .map(|t| t.role == "user" && t.text.contains(body))
-            .unwrap_or(false)
+    // Strong proof only: exact-body user-turn count increases and the
+    // new exact turn appears after the before snapshot. Historical or
+    // merely-containing messages never prove this delivery.
+    let count = |ts: &[Turn]| {
+        ts.iter()
+            .filter(|t| t.role == "user" && t.text.trim() == body.trim())
+            .count()
+    };
+    count(after) > count(before)
 }
 
 // Real AX integration: reuses the proven native workers (bridge-ax for
@@ -249,6 +253,15 @@ mod tests {
             text: "same".into(),
         }];
         assert!(!confirm_delivery(&t, &t, "same"));
+    }
+    #[test]
+    fn containing_not_delivered() {
+        let b = vec![];
+        let a = vec![Turn {
+            role: "user".into(),
+            text: "prefix hi suffix".into(),
+        }];
+        assert!(!confirm_delivery(&b, &a, "hi"));
     }
     #[test]
     fn echo() {

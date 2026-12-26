@@ -21,6 +21,8 @@ pub enum HeartbeatError {
     InvalidPeriod,
     #[error("stopped")]
     Stopped,
+    #[error("Tokio runtime required")]
+    NoRuntime,
     #[error("join: {0}")]
     Join(#[from] tokio::task::JoinError),
 }
@@ -43,6 +45,8 @@ impl Heartbeat {
         let start = Instant::now()
             .checked_add(period)
             .ok_or(HeartbeatError::InvalidPeriod)?;
+        let runtime =
+            tokio::runtime::Handle::try_current().map_err(|_| HeartbeatError::NoRuntime)?;
         let (sender, _) = broadcast::channel(1);
         let token = CancellationToken::new();
         let state = Arc::new(Mutex::new(State {
@@ -51,11 +55,24 @@ impl Heartbeat {
             running: true,
         }));
         let (s2, t2, st2) = (sender.clone(), token.clone(), state.clone());
-        let handle = tokio::spawn(async move {
+        let handle = runtime.spawn(async move {
             let mut iv = interval_at(start, period);
             iv.set_missed_tick_behavior(MissedTickBehavior::Skip);
             loop {
-                tokio::select! {biased;_ = t2.cancelled()=>break,_=iv.tick()=>{let now=Instant::now();let seq={let mut g=st2.lock().unwrap();g.sequence+=1;g.last=Some(now);g.sequence};let _=s2.send(Tick{sequence:seq,emitted_at:now});}}
+                tokio::select! {
+                    biased;
+                    _ = t2.cancelled() => break,
+                    _ = iv.tick() => {
+                        let now = Instant::now();
+                        let sequence = {
+                            let mut state = st2.lock().unwrap();
+                            state.sequence += 1;
+                            state.last = Some(now);
+                            state.sequence
+                        };
+                        let _ = s2.send(Tick { sequence, emitted_at: now });
+                    }
+                }
             }
             st2.lock().unwrap().running = false;
         });
@@ -107,36 +124,92 @@ impl Drop for Heartbeat {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::sync::broadcast::error::{RecvError, TryRecvError};
+
     #[tokio::test(start_paused = true)]
-    async fn ticks() {
+    async fn ticks_and_shutdown() {
         let mut h = Heartbeat::start(Duration::from_secs(5)).unwrap();
         let mut r = h.subscribe().unwrap();
-        tokio::time::advance(Duration::from_secs(5)).await;
+        let initial = h.status();
+        assert!(initial.running);
+        assert_eq!(initial.sequence, 0);
+        assert!(initial.last_tick_at.is_none());
         tokio::task::yield_now().await;
-        assert_eq!(r.recv().await.unwrap().sequence, 1);
+        tokio::time::advance(Duration::from_secs(4)).await;
+        tokio::task::yield_now().await;
+        assert!(matches!(r.try_recv(), Err(TryRecvError::Empty)));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let first = r.recv().await.unwrap();
+        assert_eq!(first.sequence, 1);
+        assert_eq!(h.status().last_tick_at, Some(first.emitted_at));
         assert_eq!(h.status().sequence, 1);
         h.shutdown().await.unwrap();
         h.shutdown().await.unwrap();
+        assert!(!h.status().running);
         assert!(h.subscribe().is_err());
+        assert!(matches!(r.recv().await, Err(RecvError::Closed)));
+        tokio::time::advance(Duration::from_secs(30)).await;
+        assert_eq!(h.status().sequence, 1);
+        let h = Heartbeat::start(Duration::from_secs(5)).unwrap();
+        let mut r = h.subscribe().unwrap();
+        drop(h);
+        assert!(matches!(r.recv().await, Err(RecvError::Closed)));
     }
+
     #[tokio::test]
-    async fn zero() {
-        assert!(Heartbeat::start(Duration::ZERO).is_err());
+    async fn invalid_periods() {
+        assert!(matches!(
+            Heartbeat::start(Duration::ZERO),
+            Err(HeartbeatError::InvalidPeriod)
+        ));
+        assert!(matches!(
+            Heartbeat::start(Duration::MAX),
+            Err(HeartbeatError::InvalidPeriod)
+        ));
     }
+
+    #[test]
+    fn missing_runtime_returns_error() {
+        assert!(matches!(
+            Heartbeat::start(Duration::from_secs(1)),
+            Err(HeartbeatError::NoRuntime)
+        ));
+    }
+
     #[tokio::test(start_paused = true)]
-    async fn lagged() {
+    async fn lagged_receiver_does_not_block_fast_receiver() {
         let mut h = Heartbeat::start(Duration::from_secs(1)).unwrap();
         let mut slow = h.subscribe().unwrap();
         let mut fast = h.subscribe().unwrap();
-        for _ in 0..3 {
+        tokio::task::yield_now().await;
+        for seq in 1..=3 {
             tokio::time::advance(Duration::from_secs(1)).await;
-            tokio::task::yield_now().await;
-            let _ = fast.recv().await;
+            assert_eq!(fast.recv().await.unwrap().sequence, seq);
         }
-        assert!(matches!(
-            slow.recv().await,
-            Err(broadcast::error::RecvError::Lagged(_)) | Ok(_)
-        ));
+        assert!(matches!(slow.recv().await, Err(RecvError::Lagged(2))));
+        assert_eq!(slow.recv().await.unwrap().sequence, 3);
+        drop(slow);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(fast.recv().await.unwrap().sequence, 4);
+        assert_eq!(h.status().sequence, 4);
+        h.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn missed_ticks_are_not_replayed() {
+        let mut h = Heartbeat::start(Duration::from_secs(1)).unwrap();
+        let mut r = h.subscribe().unwrap();
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let first = r.recv().await.unwrap();
+        assert_eq!(first.sequence, 1);
+        tokio::task::yield_now().await;
+        assert_eq!(h.status().sequence, 1);
+        assert!(matches!(r.try_recv(), Err(TryRecvError::Empty)));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let second = r.recv().await.unwrap();
+        assert_eq!(second.sequence, 2);
+        assert!(second.emitted_at >= first.emitted_at + Duration::from_secs(1));
         h.shutdown().await.unwrap();
     }
 }

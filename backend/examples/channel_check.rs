@@ -1,4 +1,3 @@
-
 use bridge_backend::channel::{next_body, Channel};
 #[tokio::main]
 async fn main() {
@@ -15,6 +14,11 @@ async fn main() {
         let (b1, m1) = next_body(&c).await.unwrap();
         println!("first={b1}");
         // no ack: redelivery check happens on next run with same durable
-        if mode == "consume-ack" { m1.ack().await.unwrap(); let (b2, m2) = next_body(&c).await.unwrap(); println!("second={b2}"); m2.ack().await.unwrap(); }
+        if mode == "consume-ack" {
+            m1.ack().await.unwrap();
+            let (b2, m2) = next_body(&c).await.unwrap();
+            println!("second={b2}");
+            m2.ack().await.unwrap();
+        }
     }
 }

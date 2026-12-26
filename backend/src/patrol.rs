@@ -54,7 +54,7 @@ impl Patrol {
     fn frames(from: Agent, turns: &[Turn]) -> Vec<String> {
         turns
             .iter()
-            .flat_map(|t| parse_frames(&t.text, from.other().marker()))
+            .flat_map(|t| parse_frames(&t.text, from.marker()))
             .collect()
     }
     /// Startup baseline: record current frames, forward none.

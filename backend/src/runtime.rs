@@ -53,7 +53,7 @@ enum FailedKind {
 fn classify_failed(reason: &str) -> FailedKind {
     if let Some(code) = reason.strip_prefix("prewrite_code=") {
         return match code {
-            "12" | "32" | "34" => FailedKind::Wait,
+            "12" | "32" => FailedKind::Wait, "34" => FailedKind::Wait, // draft_blocked: target not writable, keep FIFO head
             "17" | "30" | "33" => FailedKind::Unavailable,
             _ => FailedKind::Message,
         };

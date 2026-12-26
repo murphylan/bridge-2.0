@@ -47,5 +47,17 @@ mod tests {
         assert!(!n.should_nudge(t0 + Duration::from_secs(59), false, false, false));
         n.set_enabled(false);
         assert!(!n.should_nudge(t0 + Duration::from_secs(90), false, false, false));
+        n.set_enabled(true);
+    }
+    #[test]
+    fn hot_switch() {
+        let mut n = Nudge::new();
+        let t0 = Instant::now();
+        n.observe("a", t0);
+        n.set_enabled(false);
+        assert!(!n.should_nudge(t0 + Duration::from_secs(31), false, false, false));
+        n.set_enabled(true);
+        assert!(n.should_nudge(t0 + Duration::from_secs(31), false, false, false));
+        assert!(!n.should_nudge(t0 + Duration::from_secs(90), false, false, false));
     }
 }

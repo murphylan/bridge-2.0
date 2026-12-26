@@ -13,3 +13,6 @@ Read project authoritative docs and memory, verify current branch/PR/task state 
 Re-check current task, latest HEAD/PR and blockers from real sources, then continue actual work. A bare continue/confirm is not progress.
 ## Rules
 Reuse frozen design; no redesign. Evidence first: logs, test counts, Git SHAs. Never claim executing/forwarding/PASS without tool evidence. Design changes and major issues go to GPT; routine problems solved autonomously.
+
+## Pre-submit self-check
+Before requesting final review, autonomously verify: (1) frozen-design consistency; (2) related methods and call-chain completeness; (3) tests actually assert the claimed behavior; (4) full compile and test on the final version; (5) local commit equals remote HEAD. Do not report completion from stale or unverified evidence.

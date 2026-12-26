@@ -166,6 +166,15 @@ impl Runtime {
                 } else {
                     muse.send(&body)
                 };
+                let outcome_desc = match &outcome {
+                    SendOutcome::Delivered(x) => format!("Delivered {}", x),
+                    SendOutcome::Unknown(x) => format!("Unknown {}", x),
+                    SendOutcome::Failed(x) => format!("Failed {}", x),
+                };
+                eprintln!(
+                    "deliver {} seq={} outcome {}",
+                    target, info.stream_sequence, outcome_desc
+                );
                 match outcome {
                     SendOutcome::Delivered(_) => {
                         self.states.insert(id.clone(), State::Delivered);

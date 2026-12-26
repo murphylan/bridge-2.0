@@ -97,8 +97,8 @@ impl Runtime {
         ticks: usize,
     ) -> usize {
         let n = self.patrol.run(hb, gpt, muse, ch, ticks).await;
-        self.maybe_nudge("gpt", gpt, muse).await;
-        self.maybe_nudge("muse", gpt, muse).await;
+        self.maybe_nudge("gpt", gpt, muse, ch).await;
+        self.maybe_nudge("muse", gpt, muse, ch).await;
         n
     }
     pub async fn maybe_nudge(
@@ -132,7 +132,12 @@ impl Runtime {
             .states
             .iter()
             .any(|(k, s)| k.starts_with(target) && matches!(s, State::Unknown(_)));
-        if n.should_nudge(std::time::Instant::now(), false, false, unknown) {
+        if n.should_nudge(
+            std::time::Instant::now(),
+            false,
+            ch.consumer_info(target).await,
+            unknown,
+        ) {
             let outcome = if target == "gpt" {
                 gpt.send("继续")
             } else {

@@ -98,6 +98,20 @@ impl Runtime {
     ) -> usize {
         self.patrol.run(hb, gpt, muse, ch, ticks).await
     }
+    pub fn maybe_nudge(&mut self, target: &str, fingerprint: &str) -> bool {
+        let n = self
+            .nudges
+            .entry(target.to_string())
+            .or_insert_with(Nudge::new);
+        n.observe(fingerprint, std::time::Instant::now());
+        let unknown = self.states.values().any(|s| matches!(s, State::Unknown(_)));
+        if n.should_nudge(std::time::Instant::now(), false, false, unknown) {
+            n.mark(std::time::Instant::now());
+            true
+        } else {
+            false
+        }
+    }
     pub async fn deliver_one(
         &mut self,
         ch: &Channel,

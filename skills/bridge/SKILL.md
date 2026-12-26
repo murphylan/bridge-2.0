@@ -320,7 +320,7 @@ No auto-evolution or knowledge-scoring module.
 ## Formal references (relative to repository)
 - docs/DESIGN-BASELINE.md — final design baseline
 - docs/features/AGENT-COLLABORATION.md — collaboration design incl. §3.7/§3.8
-- docs/features/F01-SELF-CHECK.md — self-check, §14 knowledge, §14 knowledge
+- docs/features/F01-SELF-CHECK.md — self-check, §14 knowledge
 - docs/features/F02-PATROL.md — patrol, communication fault tolerance, nudge
 - docs/features/TASK-MANAGEMENT.md — task management
 - docs/development/QUALITY.md — test quantity/time/scope authority

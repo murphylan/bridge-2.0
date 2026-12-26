@@ -79,8 +79,6 @@ mod tests {
             p.observe(Agent::Gpt, Some("hi"));
         }
         assert!(p.should_nudge(Agent::Gpt));
-        assert!(!Patrol::should_ack(&SendOutcome::Unknown {
-            echo_proof: None
-        }));
+        assert!(!Patrol::should_ack(&SendOutcome::Unknown("x".into())));
     }
 }

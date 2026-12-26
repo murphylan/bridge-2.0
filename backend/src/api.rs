@@ -31,7 +31,8 @@ pub struct ApiState {
         get_task,
         patch_task,
         patch_checks,
-        task_metrics
+        task_metrics,
+        factory_snapshot
     ),
     components(schemas(
         Problem,
@@ -114,6 +115,7 @@ pub struct PatchChecksRequest {
     pub changes: Vec<CheckPatch>,
 }
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct MetricsQuery {
     #[serde(default)]
     milestone_id: Option<String>,
@@ -367,6 +369,7 @@ async fn openapi() -> Response {
 }
 
 #[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SnapshotQuery {
     pub project_id: Option<String>,
     pub task_id: Option<String>,
@@ -396,6 +399,9 @@ async fn factory_snapshot(
         Ok(p) => p,
         Err(e) => return map_err(e),
     };
+    if q.task_id.is_some() && q.project_id.is_none() || q.offset.is_some_and(|n| n < 0) {
+        return problem(StatusCode::BAD_REQUEST, "invalid", "taskId requires projectId; offset must be nonnegative".into(), None);
+    }
     let selected = q.project_id.clone();
     let mut tasks = serde_json::Value::Null;
     let mut metrics = serde_json::Value::Null;
@@ -427,10 +433,13 @@ async fn factory_snapshot(
             Ok(m) => metrics = serde_json::to_value(m).unwrap_or_default(),
             Err(e) => return map_err(e),
         }
-        recommended = serde_json::json!(f.recommended_pending(pid).await.ok().flatten());
+        recommended = match f.recommended_pending(pid).await {
+            Ok(id) => serde_json::json!(id),
+            Err(e) => return map_err(e),
+        };
         let tid = match &q.task_id {
             Some(id) => Some(id.clone()),
-            None => f
+            None => match f
                 .list(crate::factory::TaskQuery {
                     project_id: pid.clone(),
                     status: Some(crate::factory::TaskStatus::InProgress),
@@ -439,8 +448,10 @@ async fn factory_snapshot(
                     offset: Some(0),
                 })
                 .await
-                .ok()
-                .and_then(|p| p.items.first().map(|t| t.id.clone())),
+            {
+                Ok(p) => p.items.first().map(|t| t.id.clone()),
+                Err(e) => return map_err(e),
+            },
         };
         if let Some(id) = tid {
             match f.get(&id).await {

@@ -64,7 +64,7 @@ impl<B:AxBackend> Sender<B>{
 #[cfg(target_os="macos")]
 mod mac{
  use super::*;use std::{ffi::c_void,ptr,slice};
- extern "C"{
+ #[link(name="Cocoa",kind="framework")]#[link(name="ApplicationServices",kind="framework")]#[link(name="CoreFoundation",kind="framework")]extern "C"{
   fn bridge_ax_scan(status:*mut i32)->*mut c_void;
   fn bridge_ax_snapshot_json(handle:*mut c_void,length:*mut usize)->*const u8;
   fn bridge_ax_snapshot_element(handle:*mut c_void,which:i32)->*mut c_void;

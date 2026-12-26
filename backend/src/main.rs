@@ -14,7 +14,6 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    println!("bridge-backend api={} web={}", c.api_port, c.web_port);
     let mut term = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
         Ok(s) => s,
         Err(e) => {
@@ -22,6 +21,14 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let mut interrupt =
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::FAILURE;
+            }
+        };
     let mut h = match Heartbeat::start(Duration::from_secs(c.heartbeat_secs)) {
         Ok(h) => h,
         Err(e) => {
@@ -29,9 +36,17 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    tokio::select! {_ = term.recv()=>{},_ = tokio::signal::ctrl_c()=>{}}
+    println!("bridge-backend api={} web={}", c.api_port, c.web_port);
+    let stopped_by_signal = tokio::select! {
+        signal = term.recv() => signal.is_some(),
+        signal = interrupt.recv() => signal.is_some(),
+    };
     match h.shutdown().await {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) if stopped_by_signal => ExitCode::SUCCESS,
+        Ok(()) => {
+            eprintln!("signal listener closed");
+            ExitCode::FAILURE
+        }
         Err(e) => {
             eprintln!("{e}");
             ExitCode::FAILURE

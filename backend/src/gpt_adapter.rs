@@ -116,6 +116,9 @@ impl GptAdapter {
     }
     pub fn send(&self, body: &str) -> Result<bool, AdapterError> {
         let before = self.read_session()?;
+        // Unknown-delivery guard: never resend a body already in recent
+        // user turns; a prior unknown may already have delivered.
+        if recent_turns(&before).iter().any(|t| t.role == "user" && t.text.contains(body)) { return Err(AdapterError::Unknown); }
         // Native sender enforces session identity, busy, single editor,
         // empty draft, same/current window and exact draft readback
         // before press (bridge-gpt-send scan checks); do not duplicate.

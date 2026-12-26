@@ -106,6 +106,7 @@ impl Runtime {
         target: &str,
         gpt: &GptAdapter,
         muse: &MuseAdapter,
+        ch: &Channel,
     ) -> bool {
         let turns = if target == "gpt" {
             gpt.read_session()

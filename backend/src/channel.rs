@@ -54,12 +54,12 @@ impl Channel {
 impl Channel {
     pub async fn consumer_info(&self, target: &str) -> bool {
         let Ok(stream) = self.js.get_stream("AGENT").await else {
-            return false;
+            return true;
         };
-        stream
-            .consumer_info(&format!("{target}-durable"))
-            .await
-            .is_ok()
+        match stream.consumer_info(&format!("{target}-durable")).await {
+            Ok(info) => info.num_pending > 0 || info.num_ack_pending > 0,
+            Err(_) => true,
+        }
     }
 }
 pub async fn next_body(

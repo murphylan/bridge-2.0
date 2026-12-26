@@ -51,6 +51,17 @@ impl Channel {
             .await?)
     }
 }
+impl Channel {
+    pub async fn consumer_info(&self, target: &str) -> bool {
+        let Ok(stream) = self.js.get_stream("AGENT").await else {
+            return false;
+        };
+        stream
+            .consumer_info(&format!("{target}-durable"))
+            .await
+            .is_ok()
+    }
+}
 pub async fn next_body(
     c: &jetstream::consumer::PullConsumer,
 ) -> Option<(String, jetstream::Message)> {

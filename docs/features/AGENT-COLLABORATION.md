@@ -235,3 +235,36 @@ N01–N03 与 M02 其他通信检查共同必过。以候选精确 SHA、方向�
 | L05 发布线 | 独立 PR 实际全量 Rust 测试及 Web 必要回归、五项自检（最终HEAD一致）；GPT审查合并后按明确授权窗口正式管理三进程，复核实际 PID/版本/端口/任务/双向通信、安全停止。旧01:20观测作为旧版本证据保留；候选修复部署后重新开始同一版本24h观测，仍需完成 N01及 §3.9.2 M01–M04 缺证，不提前结项。 |
 
 此规格是原设计范围内实际缺陷修复，不改变通信、任务或催办业务语义。现有运行路径、原状态文件或现场环境无法取证时，Muse先报告首个具体缺项；不能猜测配置或扩大实现。正式实现前把已核实的 Mac 路径/命令（不含隐私、token）与冻结方法对齐；发现具体原生接口不可用则提出最小替代并经 GPT 裁决，不自行新增运维体系。
+
+
+### 3.9.6 M02 GPT发送中断、残留草稿与巡检恢复 — 方法级冻结（2026-12-27，GPT）
+
+**范围与证据**：Issue #33；代码基线 8411a5ce17c5f1ec73c7f506375fe55b44082957（PR31）。复用 F02 三态、单目标单发送、持久化意图、Unknown 仅对账、30秒隔离、合法通信优先及 §3.9.4，修复当前实际故障而非重新设计。Muse 报告 seq135 code34/echo_missing、seq138 readback_mismatch Parked、patrol code12 持续；用户截图确认正文留在输入框。这些是现场报告，不证明135和138系同一写入、窗口切换一定是触发原因或12一定是忙碌。GPT 已实读 2.0 gpt_adapter.rs、runtime.rs、patrol.rs、telemetry.rs，以及1.0冻结 tag bridge-1.0-final 的原生 sender/AX scanner：前者调用外部 bridge-gpt-send，后者写入后500ms重扫，异常即16退出；34在 Runtime 被归类Wait而可持续等待；独立 reader 的12可表示busy、AX树损坏、Conversation region计数非1或无rows，sender的12与reader的12不得混为一谈。必须复核实际部署 Worker 路径、版本/哈希、对应日志以及 AX 可访问性；未证实原因不得伪造。已有 Parked 记录不回放，不清理现场正文或账本。当前24h观测保留但曾发生通信阻塞，不能计为无故障通过；候选修复部署后重开连续24h，生产切换仍须批准。
+
+**交付边界**：独立实现 PR，修改2.0现有 Adapter/Runtime/Patrol/Telemetry 最小方法。原生 Worker 是有限寿命子进程，不新增常驻服务或独立发送队列；必须修正真正拥有 AXValue/AXPress 的 sender，而非在 Runtime 模拟点击或快捷键。1.0 main/tag/运行二进制/配置不动，不直接在公开2.0仓库复制未获授权的1.0源码。2.0专用 sender 采用现有 native scan FFI 契约（复用经核实的只读 scanner 静态库/本地构建产物），由2.0独立 Rust sender 实现下述方法；保留 bridge-ax 读取，2.0的 BRIDGE_AX_BIN_DIR 指向独立的安装目录，候选 sender 与验证过的 reader 放同目录，旧1.0目录不覆盖。只在 macOS 构建该 sender，复用 scanner 现有 build 产物与 Cocoa/ApplicationServices/CoreFoundation 链接方式，版本/ABI/链接输入固定并记录构建方法，不把机器路径写死。非macOS不启真实AX，现有全量 cargo test 不依赖本机 scanner。编码前在独立环境验证既有 scanner 符号可解析、一次只读扫描与TCC身份；如果实际安装不支持此复用方式或需把私有源码公开，报告证据由GPT裁决，不绕行重写整个AX层、不修改1.0。保持现有 CLI 配置项、固定生产发送锁与部署回滚路径，不增加第二运行实例或新依赖服务。
+
+#### 方法级契约
+
+| 位置/方法 | 输入 → 行为 → 输出及失败边界 |
+|---|---|
+| GptAdapter::send / run_worker | 仍传原 body、持久化 before；同一 id 只启动一个实际 sender；同一次调用预算沿用22秒 Worker 与现有 send_bounded 上限，禁止无限阻塞或启动第二进程。Worker 请求/成功回执兼容原 send/before、sent/echo_confirmed/ledger_fresh_echo/ledger_echo_proof 字段。非零回执仅传经白名单校验的 stage/reasonCode；绝不记录完整 stdout、草稿、会话标题、原始历史或 token。新增明确无写入的 prewrite 拒绝仍 Failed；写入已尝试/进程超时/退出码丢失或不可信均 Unknown（包括明确未按Send但草稿可能存在），不能按 Failed 重新填写。先按现有 before 只读强对账，再确认或 Unknown；不降低既有 strong echo 条件。 |
+| 原生 sender send_message：preflight | 复用 scanner 的 scan/same_window/current_window/set_value/press FFI。验证指定 bundle、唯一实际会话窗口、非空历史、before 为新扫描的合法连续尾部、单 editor、可读空草稿、idle 和 pause 文件；保留同一初始窗口的原生 handle 与会话标识/历史，只在全部成立时调用一次 AXValue。初始草稿非空返回34，绝不把正文碰巧相同等同于Bridge持有的草稿。set_value 返回错误也可能写入，按未知处理，不再次 set_value。 |
+| 原生 sender send_message：写后 prepress 复核（就地改造现有发送顺序，最多一个短辅助函数） | AXValue之后在同一活着的原生调用中保留初始 handle、before、期望正文、press_invoked=false。首轮等待500ms；预提交重扫预算最多8秒，自写入尝试起计时，留出原10秒echo及22秒外层预算，不用无限延长。对临时 scan失败、窗口/会话暂时不符、busy、按钮暂未就绪等，等待不超过500ms再读；只扫描原配置 bundle，不抢前台，不向另一个窗口操作。恢复时必须同时验证原进程/窗口身份、同一会话标识、未出现新user turn（可靠连续历史）、可读且完整字节一致的草稿、唯一editor和send按钮、idle、pause文件及当前窗口；紧接AXPress前复查这些关键事实，失效则不得提交。readback读到不同文本（包括清空）、可靠历史改变或疑似用户编辑即停止本次，不写回、不删除、不提交；若扫描本身不可读只能在预算内等。暂停文件失效立即停止。允许临时窗口切换回来后继续原一次提交，而不是重新写入。因AX没有真正事务/CAS，最后复核与press仍存在极小竞态，不宣称能完全消除；不得用抢焦点、键盘Return、自动擦除弥补。 |
+| 原生 sender send_message：提交与echo | 只在全部校验通过后先在本进程标记press_invoked=true再调用一次AXPress，即使API返回错误也视为已尝试、绝不再次press；随后只读原窗口的有效echo，复用旧 full_history/unique_user_tail 的强证据语义（exact user正文、原before及prepress连续性、唯一新尾；同文旧消息、历史窗口移位、weak_native均不算已确认），预算最多10秒且不超过总预算。只有当前强证据满足原契约才回成功；弱/无echo、press错误、异常退出、超时返回Unknown，reason区分 prepress_timeout、readback_mismatch、window_changed、echo_missing、press_uncertain。不得把存在草稿或发送按钮状态等同于Delivered。 |
+| Runtime::send_bounded / deliver_one / nudge_intent_blocking / maybe_nudge | 保留同目标唯一 handle、持久化 Attempting before、Unknown只对账、到期Parked+ACK、Delivered补ACK、催办原意图及过期语义；原sender结束前不得回收并启动下一物理发送。34属于目标当前不可写，而非消息本身失败，不按3次失败耗尽，不逐条Park掉其后正常消息；保留FIFO头及其他正常待发，禁止同目标催办抢占。依既有Heartbeat每目标最多一次只读/前置门禁检查（非反复写入），安全条件恢复时只处理当前合法未发送头；如果原尝试曾写入或按键结果不明，原id只对账/隔离，不因草稿一致再次调用send。超出8秒的残留、原Worker退出或重启后不再拥有可靠原生handle/未按键证明；禁止自动点击、清理、覆盖或重发任何遗留草稿。此时标明 draft_blocked，保留新队列，等用户自主处理或草稿真实恢复并重新核实；这不是全局停摆，不阻塞另一目标和其他服务。没有可靠草稿所有权证据时，人工确认是安全出口，不能承诺无限窗口切换后无人干预仍自动提交。 |
+| GptAdapter::read_session / Patrol::tick_source / Snapshot | 读取继续复用现有 bridge-ax 有界调用。code12保留原错误和稳定 reason，先通过脱敏只读 probe/现场确认 busy、region/rows、权限或窗口条件；不能因12直接判Busy或回退成空历史。失败立即invalidate，禁止以失效快照发新消息、推进/初始化基线、丢历史帧或回放；后续真实成功建立/恢复有效 snapshot 并按现有 new_frames 规则推进；若AX读取在切换后持续异常，独立验证 scanner 真实唯一窗口/结构及权限。仅在证据证明当前 reader/selector 缺陷时另提最小调整（不放宽唯一窗口/会话安全门）。禁止盲目重启、通过模拟键盘激活窗口、或为探测反复打开应用。 |
+| Telemetry::record / observability | 复用已有有界 alerts/event ring；每目标按稳定reason维护一个 draft_blocked（首次明确34/写后失败且残留仍疑似存在时提示，未证实残留须只称发送不确定）；重复相同告警合并，不把34前置拒绝计为已写/送达。不必要时不新增 DTO；记录观察时间和短reason，保留原unknown/parked计数不混算。仅在之后真实前置校验见空草稿或同一目标确有确认送达时解除占用告警；patrol_ok按自身实际读取恢复，不用一次旧echo替代。Web沿既有告警抽屉显示，不另加监控服务，不做自动清理按钮。 |
+
+**重要区别**：此设计只允许在同一存活 sender 中、未曾调用press且草稿与身份仍完全匹配时继续提交一次。旧 seq135/138 不自动重发，code34 不构成拥有遗留草稿的证据。若存在用户真实草稿即使等待很久也不应自动提交；“通信不中断”指可恢复临时故障自动继续、其他方向持续工作且本方向真实阻塞可见、安全恢复后继续，不以破坏草稿换取处理吞吐。普通消息不得被批量丢弃；正常合法同文“继续”仍按独立ID处理。
+
+#### 验收（最多5组新增有效测试；真实Mac现场另列）
+
+| 组 | 可观察通过标准 |
+|---|---|
+| G01 写后临时窗口/AX中断 | 使用受控 scanner/AXBackend 在一次真实 sender 方法调用内复现 write后首次scan/window_changed/busy/send按钮暂缺、原窗口恢复；断言 AXValue调用1、AXPress调用1、目标身份和草稿未变化、strong echo 后Delivered；未恢复超过8秒则press 0、Unknown、有限退出。不得以 Mock 声称Mac实机通过。 |
+| G02 草稿与重复安全 | 用户预存草稿（包括与body相同）、write后草稿编辑/清空、错误会话、pause丢失、新user turn、AXPress错误但实际出现echo，以及press后切换/echo缺失；分别断言 prewrite拒绝零写/零press、修改后零press、提交后press最多1、强/弱echo准确分类、Unknown不重复写和不重发。 |
+| G03 Runtime队列与告警 | 隔离真实JetStream/持久状态，代码34持续多个tick时GPT保留头/后继正常队列，不批量Park/不催办，Muse方向正常Delivered+ACK；一条稳定告警，有真实恢复证据后清除并继续，Unknown旧意图只对账/隔离，重启后不复写残留及Ambiguous消息。验证反复前置拒绝不伪算已送达；无读快照不推进基线。 |
+| G04 生产等价Mac接口 | 独立受控会话或明确批准的独占窗口，实测写入前/写后未press/press后切屏（可用可控等待窗口，不能把演示数据当真实结果）、切回原会话恢复、用户草稿不碰、持续 code12 后可读恢复或报告真实不能恢复原因；精确唯一正文、实际送达一次、ACK与后续消息继续；前置拒绝/无授权绝不对生产GPT注入试验。证明新Worker身份、TCC、CLI独立目录和回退路径；禁止与生产双发送。 |
+| G05 集成与发布 | 五项自检、最终HEAD、全量Rust和受影响Web回归，N01真实90秒阻塞/催办不补发仍为独立必须项；GPT终审后及时合入bridge2.0，Muse按授权窗口切换，原1.0及NATS/SQLite/状态数据不动。重新开始候选最终版本24h真实观测，必须双向持续可用、无重复、无人工清理Bridge残留草稿才能宣称相应自动恢复场景通过；用户真实草稿导致的安全等待单列。尚未实机或仍有读失败/草稿阻塞不称0018通过。 |
+
+冻结了8秒预提交恢复上限及稳定reason作为本次最小实现细节，不改变原5秒巡检、30秒催办/Unknown隔离或22秒Worker/30+10秒外层约束。若实测单次原生scan超过剩余预算、链接或身份不满足，必须保守超时/不提交并报告首个失败点。未证明本机恢复能力前不部署；本次文档不代表实现、测试或生产验收通过。

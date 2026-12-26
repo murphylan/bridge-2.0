@@ -385,6 +385,25 @@ fn sample(
 ) -> serde_json::Value {
     serde_json::json!({"state":state,"sampledAtMs":at,"source":source,"value":value})
 }
+// Only the chosen project's own knowledge file may contribute metadata.
+fn knowledge_sample(project: Option<&Project>, now: i64) -> serde_json::Value {
+    let unavailable = || sample("unavailable", None, "knowledge", serde_json::Value::Null);
+    let Some(project) = project else { return unavailable(); };
+    let Ok(root) = std::fs::canonicalize(&project.root) else { return unavailable(); };
+    let knowledge = root.join("bridge").join("KNOWLEDGE.md");
+    let resolved = match std::fs::canonicalize(&knowledge) {
+        Ok(path) if path.starts_with(&root) => path,
+        Ok(_) => return unavailable(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return sample("fresh", Some(now), "knowledge", json!({"exists":false,"modifiedAtMs":null}));
+        }
+        Err(_) => return unavailable(),
+    };
+    let Ok(meta) = std::fs::metadata(resolved) else { return unavailable(); };
+    if !meta.is_file() { return unavailable(); }
+    let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64);
+    sample("fresh", Some(now), "knowledge", json!({"exists":true,"modifiedAtMs":modified}))
+}
 #[utoipa::path(get, path="/api/v1/factory/snapshot", params(("projectId"=Option<String>,Query),("taskId"=Option<String>,Query),("afterEpoch"=Option<String>,Query),("afterSeq"=Option<u64>,Query),("offset"=Option<i64>,Query)), responses((status=200, body=serde_json::Value),(status=400, body=Problem),(status=401, body=Problem),(status=404, body=Problem),(status=503, body=Problem)))]
 async fn factory_snapshot(
     State(st): State<ApiState>,
@@ -519,6 +538,7 @@ async fn factory_snapshot(
         None => sample("unavailable", None, "system", serde_json::Value::Null),
     };
     let counts_json = serde_json::to_value(&counts).unwrap_or_default();
+    let knowledge = knowledge_sample(projects.iter().find(|p| selected.as_ref() == Some(&p.id)), now);
     Json(serde_json::json!({
   "generatedAtMs":now,"epoch":epoch,"startedAtMs":started,"eventCursor":cursor,"cursorGap":gap,
   "projects":projects,"selectedProjectId":selected,"tasks":tasks,"taskMetrics":metrics,
@@ -529,7 +549,7 @@ async fn factory_snapshot(
   "communication":sample("fresh",Some(now),"telemetry",serde_json::json!({"counts":counts_json,"nudgeAttempts":na,"nudgeDelivered":nd,"sinceStartedAtMs":started})),
   "shell":sample("unavailable",None,"executor",serde_json::Value::Null),
   "skill":sample("unavailable",None,"skill",serde_json::Value::Null),
-  "knowledge":sample("fresh",Some(now),"knowledge",serde_json::json!({"exists":std::path::Path::new("bridge/KNOWLEDGE.md").is_file()})),
+  "knowledge":knowledge,
   "system":sys,"alerts":alerts,"events":events,"recentCommunications":recent,
   "version":env!("CARGO_PKG_VERSION"),"pid":std::process::id(),"uptimeMs":now-started
  })).into_response()

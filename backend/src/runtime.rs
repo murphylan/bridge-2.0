@@ -27,6 +27,18 @@ impl Runtime {
                 if let (Some(k), Some(v)) = (p.next(), p.next()) {
                     if v == "delivered" {
                         states.insert(k.to_string(), State::Delivered);
+                    } else if let Some(n) = v.strip_prefix("unknown:") {
+                        let count: usize = n.parse().unwrap_or(0);
+                        states.insert(
+                            k.to_string(),
+                            State::Unknown(vec![
+                                Turn {
+                                    role: "user".into(),
+                                    text: "\u{0}baseline".into()
+                                };
+                                count
+                            ]),
+                        );
                     }
                 }
             }
@@ -40,8 +52,9 @@ impl Runtime {
     fn persist(&self) -> bool {
         let mut out = String::new();
         for (k, v) in &self.states {
-            if matches!(v, State::Delivered) {
-                out.push_str(&format!("{k}\tdelivered\n"));
+            match v {
+                State::Delivered => out.push_str(&format!("{k}\tdelivered\n")),
+                State::Unknown(before) => out.push_str(&format!("{k}\tunknown:{}\n", before.len())),
             }
         }
         std::fs::write(&self.state_file, out).is_ok()
@@ -63,15 +76,12 @@ impl Runtime {
         gpt: &GptAdapter,
         muse: &MuseAdapter,
     ) -> bool {
-        let Ok(mut consumer) = ch.consumer(target).await else {
+        let Ok(consumer) = ch.consumer(target).await else {
             return false;
         };
-        let Some((body, msg)) = next_body(&mut consumer).await else {
+        let Some((body, msg)) = next_body(&consumer).await else {
             return false;
         };
-        let id = msg
-            .info()
-            .map(|i| format!("{}:{}", target, i.stream_sequence));
         let Ok(info) = msg.info() else { return false };
         let id = format!("{}:{}", target, info.stream_sequence);
         match self.states.get(&id).cloned() {
@@ -85,14 +95,18 @@ impl Runtime {
                 }
             }
             Some(State::Unknown(before)) => {
-                let after = if target == "gpt" {
-                    gpt.read_session().unwrap_or_default()
+                let Ok(after) = (if target == "gpt" {
+                    gpt.read_session().map_err(|e| e.to_string())
                 } else {
-                    muse.history().unwrap_or_default()
+                    muse.history()
+                }) else {
+                    return false;
                 };
                 if confirm_delivery(&before, &after, &body) {
                     self.states.insert(id.clone(), State::Delivered);
-                    self.persist();
+                    if !self.persist() {
+                        return false;
+                    }
                     if msg.ack().await.is_ok() {
                         self.states.remove(&id);
                         self.persist();
@@ -105,11 +119,19 @@ impl Runtime {
                 }
             }
             None => {
-                let before = if target == "gpt" {
-                    gpt.read_session().unwrap_or_default()
+                let Ok(before) = (if target == "gpt" {
+                    gpt.read_session().map_err(|e| e.to_string())
                 } else {
-                    muse.history().unwrap_or_default()
+                    muse.history()
+                }) else {
+                    return false;
                 };
+                self.states
+                    .insert(id.clone(), State::Unknown(before.clone()));
+                if !self.persist() {
+                    self.states.remove(&id);
+                    return false;
+                }
                 let outcome = if target == "gpt" {
                     gpt.send(&body)
                 } else {
@@ -118,7 +140,9 @@ impl Runtime {
                 match outcome {
                     SendOutcome::Delivered(_) => {
                         self.states.insert(id.clone(), State::Delivered);
-                        self.persist();
+                        if !self.persist() {
+                            return false;
+                        }
                         if msg.ack().await.is_ok() {
                             self.states.remove(&id);
                             self.persist();
@@ -128,12 +152,40 @@ impl Runtime {
                         }
                     }
                     SendOutcome::Unknown(_) => {
-                        self.states.insert(id, State::Unknown(before));
+                        self.persist();
                         false
                     }
-                    SendOutcome::Failed(_) => false,
+                    SendOutcome::Failed(_) => {
+                        self.states.remove(&id);
+                        self.persist();
+                        false
+                    }
                 }
             }
         }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn persist_unknown_and_delivered_reload() {
+        let dir = std::env::temp_dir().join(format!("bridge-state-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("state.txt");
+        std::env::set_var("BRIDGE_STATE_FILE", &file);
+        let mut rt = Runtime::new();
+        rt.states.insert(
+            "gpt:1".into(),
+            State::Unknown(vec![Turn {
+                role: "user".into(),
+                text: "x".into(),
+            }]),
+        );
+        rt.states.insert("muse:2".into(), State::Delivered);
+        assert!(rt.persist());
+        let rt2 = Runtime::new();
+        assert!(matches!(rt2.states.get("gpt:1"), Some(State::Unknown(_))));
+        assert!(matches!(rt2.states.get("muse:2"), Some(State::Delivered)));
     }
 }

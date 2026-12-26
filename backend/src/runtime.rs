@@ -109,6 +109,8 @@ impl Runtime {
     ) -> bool {
         let turns = if target == "gpt" {
             gpt.read_session()
+                .map_err(|e| format!("{e:?}"))
+                .map_err(|e| format!("{e:?}"))
         } else {
             muse.history()
         };

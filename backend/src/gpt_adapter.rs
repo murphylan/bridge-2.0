@@ -20,6 +20,8 @@ pub enum AdapterError {
     ReadbackMismatch,
     #[error("unknown delivery")]
     Unknown,
+    #[error("worker failed code={0} out={1}")]
+    WorkerFailed(i32, String),
 }
 pub fn parse_frames(text: &str, target: &str) -> Vec<String> {
     let begin = format!("BRIDGE-BEGIN-{target}");
@@ -92,8 +94,9 @@ fn run_worker(bin: &PathBuf, bundle: &str, input: &str) -> Result<String, Adapte
         .map_err(|_| AdapterError::Unknown)?;
     child.stdin.take().ok_or(AdapterError::Unknown)?.write_all(input.as_bytes()).map_err(|_| AdapterError::Unknown)?;
     let out = child.wait_with_output().map_err(|_| AdapterError::Unknown)?;
-    if !out.status.success() { return Err(AdapterError::Unknown); }
-    String::from_utf8(out.stdout).map_err(|_| AdapterError::Unknown)
+    let text = String::from_utf8(out.stdout).map_err(|_| AdapterError::Unknown)?;
+    if !out.status.success() { return Err(AdapterError::WorkerFailed(out.status.code().unwrap_or(-1), text)); }
+    Ok(text)
 }
 impl GptAdapter {
     pub fn from_env() -> Self {
@@ -123,7 +126,17 @@ impl GptAdapter {
         // empty draft, same/current window and exact draft readback
         // before press (bridge-gpt-send scan checks); do not duplicate.
         let req = serde_json::json!({"send": body, "before": before.iter().map(|t| serde_json::json!({"role": t.role, "text": t.text})).collect::<Vec<_>>()});
-        let raw = run_worker(&self.sender_bin, &self.bundle_id, &req.to_string())?;
+        let raw = match run_worker(&self.sender_bin, &self.bundle_id, &req.to_string()) {
+            Ok(r) => r,
+            Err(e) => {
+                // Postwrite failures (e.g. echo_missing) may still have
+                // delivered; reconcile by re-reading, never resend.
+                if let Ok(after) = self.read_session() {
+                    if confirm_delivery(&before, &after, body) { return Ok(true); }
+                }
+                return Err(e);
+            }
+        };
         let receipt: serde_json::Value = serde_json::from_str(&raw).map_err(|_| AdapterError::Unknown)?;
         if receipt["sent"].as_bool() != Some(true) || receipt["echo_confirmed"].as_bool() != Some(true) {
             return Err(AdapterError::Unknown);

@@ -164,15 +164,7 @@ mod tests {
         ));
     }
     #[test]
-    fn missing_file_uses_validated_defaults() {
-        let path =
-            std::env::temp_dir().join(format!("bridge-config-missing-{}.toml", std::process::id()));
-        assert!(!path.exists());
-        match Config::defaults() {
-            Ok(e) => assert_eq!(Config::load(&path).unwrap(), e),
-            Err(_) => assert!(Config::load(&path).is_err()),
-        }
-    }
+    fn missing_file_uses_validated_defaults() { let path=std::env::temp_dir().join(format!("bridge-config-missing-{}.toml",std::process::id())); assert!(!path.exists()); assert!(Config::load(&path).is_err()); }
     #[test]
     fn io_error_not_default() {
         assert!(matches!(

@@ -581,8 +581,13 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/tasks/{id}/checks", patch(patch_checks))
         .route("/api/v1/projects/{id}/task-metrics", get(task_metrics))
         .route("/api/v1/factory/snapshot", get(factory_snapshot))
+        .route("/api/v1/settings/pm", get(pm_get).patch(pm_patch))
         .route("/api/v1/openapi.json", get(openapi))
         .layer(DefaultBodyLimit::max(256 * 1024))
         .layer(middleware::from_fn_with_state(state.clone(), auth))
         .with_state(state)
 }
+
+async fn pm_get()->Response{let saved=crate::config::Config::load_effective().ok().and_then(|c|c.services.nudge_enabled);let eff=std::env::var("BRIDGE_PM_NUDGE").ok().map(|v|v=="1");Json(json!({"savedNudgeEnabled":saved,"effectiveNudgeEnabled":eff,"restartRequired":saved!=eff,"available":saved.is_some()})).into_response()}
+#[derive(Deserialize)]#[serde(rename_all="camelCase",deny_unknown_fields)]struct PmPatch{nudge_enabled:bool}
+async fn pm_patch(Json(b):Json<PmPatch>)->Response{match crate::config::save_nudge_enabled(b.nudge_enabled){Ok(v)=>{let eff=std::env::var("BRIDGE_PM_NUDGE").ok().map(|x|x=="1");Json(json!({"savedNudgeEnabled":v,"effectiveNudgeEnabled":eff,"restartRequired":Some(v)!=eff,"available":true})).into_response()}Err(_)=>(StatusCode::BAD_REQUEST,Json(json!({"title":"invalid"}))).into_response()}}

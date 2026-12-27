@@ -137,6 +137,7 @@ impl Config {
         Ok(())
     }
 }
+pub fn save_nudge_enabled(v:bool)->Result<bool,ConfigError>{let p=Config::effective_path()?.ok_or_else(||ConfigError::Invalid("no managed config".into()))?;let cfg=Config::load(&p)?;if cfg.services.runtime_enabled!=Some(true){return Err(ConfigError::Invalid("runtime not enabled".into()))}if cfg.services.nudge_enabled==Some(v){return Ok(v)}let s=std::fs::read_to_string(&p)?;let mut out=String::new();let mut done=false;for line in s.lines(){if line.trim_start().starts_with("nudge_enabled"){out.push_str(&format!("nudge_enabled = {}\n",v));done=true}else{out.push_str(line);out.push('\n')}}if !done{out.push_str(&format!("[services]\nnudge_enabled = {}\n",v))}let tmp=p.with_extension("toml.tmp");std::fs::write(&tmp,&out)?;Config::load(&tmp)?;std::fs::rename(&tmp,&p)?;Ok(Config::load(&p)?.services.nudge_enabled.unwrap_or(v))}
 #[cfg(test)]
 mod tests {
     use super::*;

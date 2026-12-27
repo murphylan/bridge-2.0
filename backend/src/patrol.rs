@@ -94,6 +94,7 @@ impl Agent {
 /// initializes, collects and advances independently (D02).
 pub struct Patrol {
     pub interval: Duration,
+    pub data_dir: std::path::PathBuf,
     seen: [Vec<String>; 2],
     initialized: [bool; 2],
 }
@@ -101,6 +102,11 @@ impl Patrol {
     pub fn new() -> Self {
         Self {
             interval: Duration::from_secs(5),
+            data_dir: std::path::PathBuf::from(
+                std::env::var("BRIDGE_DATA_DIR").unwrap_or_else(|_| {
+                    format!("{}/.bridge-2.0", std::env::var("HOME").unwrap_or_default())
+                }),
+            ),
             seen: [vec![], vec![]],
             initialized: [false, false],
         }
@@ -170,10 +176,7 @@ impl Patrol {
             // F02 restart recovery: pending checkpoint means a publish
             // intent was persisted but not confirmed; keep it for
             // same-ID recovery, do not blind-replay history.
-            let data_dir = std::env::var("BRIDGE_DATA_DIR").unwrap_or_else(|_| {
-                format!("{}/.bridge-2.0", std::env::var("HOME").unwrap_or_default())
-            });
-            let ckpt = std::path::Path::new(&data_dir)
+            let ckpt = self.data_dir
                 .join(format!("patrol-{}-pending.json", agent.subject()));
             if let Ok(raw) = std::fs::read_to_string(&ckpt) {
                 eprintln!("patrol pending recovery source={} bytes={}", agent.subject(), raw.len());
@@ -196,10 +199,7 @@ impl Patrol {
             }
             let msg_id = format!("{}-{:016x}", agent.subject(), h);
             // F02: atomic pending-intent checkpoint in data_dir
-            let data_dir = std::env::var("BRIDGE_DATA_DIR").unwrap_or_else(|_| {
-                format!("{}/.bridge-2.0", std::env::var("HOME").unwrap_or_default())
-            });
-            let ckpt = std::path::Path::new(&data_dir)
+            let ckpt = self.data_dir
                 .join(format!("patrol-{}-pending.json", agent.subject()));
             let tmp = ckpt.with_extension("tmp");
             if std::fs::write(&tmp, format!("{{\"msgId\":\"{}\",\"body\":{:?}}}", msg_id, body)).is_err()

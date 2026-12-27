@@ -34,7 +34,7 @@ async fn main() {
     let state = std::env::var("ISSUE42_STATE").expect("ISSUE42_STATE");
     let mode = std::env::var("ISSUE42_MODE").expect("ISSUE42_MODE");
     let rt = Arc::new(Runtime::from_state_file(state.into()));
-    let ch = Arc::new(Channel::connect_stream(&url, &stream).await.unwrap());
+    let ch = Arc::new(Channel::connect_stream(&url, &stream, None).await.unwrap());
     let gpt = ch.consumer("gpt").await.unwrap();
     let muse = ch.consumer("muse").await.unwrap();
     match mode.as_str() {

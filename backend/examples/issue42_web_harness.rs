@@ -15,7 +15,7 @@ async fn main() {
         .unwrap_or_else(|_| "18766".into())
         .parse()
         .unwrap();
-    let ch = Arc::new(Channel::connect_stream(&url, "AGENT_CLEAR_WEB").await.unwrap());
+    let ch = Arc::new(Channel::connect_stream(&url, "AGENT_CLEAR_WEB", None).await.unwrap());
     let gpt = ch.consumer("gpt").await.unwrap();
     let muse = ch.consumer("muse").await.unwrap();
     ch.publish("gpt", "hist-gpt").await.unwrap();

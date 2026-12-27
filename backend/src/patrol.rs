@@ -887,7 +887,7 @@ mod tests {
         // D03: fresh isolated NATS (NOT production), persist intent,
         // publish once without committing (simulated lost PubAck),
         // then reconstruct Patrol from disk. Consumer sees one sequence.
-        let ch = Channel::connect_stream("nats://127.0.0.1:14227", "AGENT_A06").await.unwrap();
+        let ch = Channel::connect_stream("nats://127.0.0.1:14227", "AGENT_A06", std::env::var("BRIDGE_TEST_NATS_TOKEN").ok().as_deref()).await.unwrap();
         let dir = test_dir("nats");
         let hist = vec![turn("origin")];
         let c = baseline(Agent::Muse, &hist, Some("thread"), now_ms());

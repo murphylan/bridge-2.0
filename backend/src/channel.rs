@@ -113,20 +113,41 @@ pub struct Channel {
     clear_mutex: Arc<tokio::sync::Mutex<()>>,
 }
 impl Channel {
-    pub async fn connect(url: &str) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::connect_stream(url, "AGENT").await
+    pub async fn connect(url: &str, token: &str) -> Result<Self, Box<dyn std::error::Error>> {
+        if token.trim().is_empty() {
+            return Err("nats credential required".into());
+        }
+        Self::connect_stream(url, "AGENT", Some(token)).await
     }
     /// Same construction with an explicit stream name; production uses
     /// AGENT, isolated acceptance uses its own stream. No second
     /// connection is created for clearing.
+    /// token=None is an explicit isolated-test fixture only; production
+    /// connect() always requires a token (A07, no unauth fallback).
     pub async fn connect_stream(
         url: &str,
         stream_name: &str,
+        token: Option<&str>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let url = url.to_string();
         let name = stream_name.to_string();
+        if matches!(token, Some(t) if t.trim().is_empty()) {
+            return Err("nats credential required".into());
+        }
+        let token = token.map(|t| t.to_string());
         let js = tokio::time::timeout(NET_LIMIT, async {
-            let client = async_nats::connect(&url).await?;
+            let client = match &token {
+                Some(t) => async_nats::ConnectOptions::with_token(t.clone())
+                    .connect(&url).await?,
+                None => async_nats::connect(&url).await?,
+            };
+            // A07 round2: a valid local token against a legacy
+            // unauthenticated server must fail closed. Verify the
+            // server INFO actually requires auth before creating
+            // the stream / starting PM. None is isolated-fixture only.
+            if token.is_some() && !client.server_info().auth_required {
+                return Err("nats server does not require authentication".into());
+            }
             let js = jetstream::new(client);
             js.get_or_create_stream(StreamConfig {
                 name: name.clone(),

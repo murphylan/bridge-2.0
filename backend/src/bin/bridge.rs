@@ -161,14 +161,16 @@ fn state(c: &Config, s: &Svc) -> St {
 fn atomic_record(c: &Config, s: &Svc, r: &Record) -> R<()> {
     let path = c.data_dir.join(s.file);
     let tmp = c.data_dir.join(format!(".{}.{}.tmp", s.file, std::process::id()));
+    let created = std::cell::Cell::new(false);
     let result = (|| -> R<()> {
         let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).map_err(|e| e.to_string())?;
+        created.set(true);
         serde_json::to_writer(&mut f, r).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
         fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
         Ok(())
     })();
-    if result.is_err() { let _ = fs::remove_file(&tmp); }
+    if result.is_err() && created.get() { let _ = fs::remove_file(&tmp); }
     result
 }
 fn read_token(c: &Config) -> R<String> {
@@ -176,9 +178,7 @@ fn read_token(c: &Config) -> R<String> {
         Ok(v) => v,
         Err(_) => {
             let p = c.services.api_token_file.as_ref().ok_or("API token source required")?;
-            let m = fs::metadata(p).map_err(|_| "API token file unavailable")?;
-            if !m.is_file() || m.permissions().mode() & 0o077 != 0 { return Err("API token file must be private".into()); }
-            fs::read_to_string(p).map_err(|_| "API token file unreadable")?
+            Config::credential_file(p).map_err(|_| "API token file must be private and owned by the effective user".to_string())?
         }
     };
     let t = token.trim();
@@ -209,7 +209,9 @@ fn nats_ready(c: &Config) -> bool {
     let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return false; };
     rt.block_on(async {
         tokio::time::timeout(Duration::from_secs(4), async {
-            let client = async_nats::connect(c.nats_url.as_str()).await.ok()?;
+            let tok = c.nats_token().ok()?;
+            let client = async_nats::ConnectOptions::with_token(tok).connect(c.nats_url.as_str()).await.ok()?;
+            if !client.server_info().auth_required { return None; }
             let msg = client.request("$JS.API.INFO", Vec::<u8>::new().into()).await.ok()?;
             let v: serde_json::Value = serde_json::from_slice(&msg.payload).ok()?;
             (v.get("error").is_none() && v.get("memory").is_some() && v.get("storage").is_some()).then_some(())
@@ -260,7 +262,7 @@ fn existing_path(p: Option<&PathBuf>, name: &str, dir: bool) -> R<PathBuf> {
     if !p.is_absolute() || if dir { !p.is_dir() } else { !p.is_file() } { return Err(format!("{name} invalid or unavailable")); }
     fs::canonicalize(p).map_err(|_| format!("{name} unavailable"))
 }
-struct StartConfig { config_path: PathBuf, nats: PathBuf, node: PathBuf, web: PathBuf, store: PathBuf, backend: PathBuf, state: PathBuf, token: String, runtime: bool, nudge: bool }
+struct StartConfig { config_path: PathBuf, nats: PathBuf, node: PathBuf, web: PathBuf, store: PathBuf, backend: PathBuf, state: PathBuf, token: String, nats_conf: PathBuf, runtime: bool, nudge: bool }
 fn preflight(c: &Config, config_path: Option<&Path>) -> R<StartConfig> {
     let sv = &c.services;
     let config_path = config_path.ok_or("explicit or default bridge.toml required for start")?.to_path_buf();
@@ -285,8 +287,39 @@ fn preflight(c: &Config, config_path: Option<&Path>) -> R<StartConfig> {
            !sv.muse_cli_cmd.as_deref().and_then(|x|x.split_whitespace().next()).is_some_and(|x|Path::new(x).is_absolute() && Path::new(x).is_file()) { return Err("explicit Agent identity/absolute CLI required".into()); }
     }
     let token = read_token(c)?;
+    // A07: dedicated token -> protected nats-server config (0600).
+    // Token never in argv/URL/log; only in this trusted local file.
+    let nats_token = c.nats_token().map_err(|e| e.to_string())?;
+    if nats_token == token { return Err("nats token must differ from api token".into()); }
+    let nats_conf = c.data_dir.join("nats-auth.conf");
+    {
+        use std::io::Write as _;
+        let body = format!("authorization {{ token: \"{}\" }}\n", nats_token);
+        // F02: exclusive-create private temp (never follow/truncate an
+        // existing path), verify before writing, atomic rename, cleanup.
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let tmp = c.data_dir.join(format!(".nats-auth.conf.{}.{}.tmp", std::process::id(), nonce));
+        let created = std::cell::Cell::new(false);
+        let write_result = (|| -> R<()> {
+            let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600)
+                .open(&tmp).map_err(|_| "nats auth config write failed".to_string())?;
+            created.set(true);
+            let m = f.metadata().map_err(|_| "nats auth config write failed".to_string())?;
+            if !m.is_file() || m.permissions().mode() & 0o077 != 0 {
+                return Err("nats auth config write failed".into());
+            }
+            f.write_all(body.as_bytes()).map_err(|_| "nats auth config write failed".to_string())?;
+            f.sync_all().map_err(|_| "nats auth config write failed".to_string())?;
+            drop(f);
+            fs::rename(&tmp, &nats_conf).map_err(|_| "nats auth config write failed".to_string())?;
+            Ok(())
+        })();
+        if write_result.is_err() && created.get() { let _ = fs::remove_file(&tmp); }
+        write_result?;
+    }
     let _ = svcs(c)?;
-    Ok(StartConfig{config_path,nats,node,web,store,backend,state,token,runtime,nudge})
+    Ok(StartConfig{config_path,nats,node,web,store,backend,state,token,nats_conf,runtime,nudge})
 }
 fn base_cmd(exe: &Path, cwd: &Path) -> Command {
     let mut cmd = Command::new(exe);
@@ -300,7 +333,8 @@ fn launch_cmd(c:&Config,s:&Svc,p:&StartConfig)->Command{
     let sv=&c.services;
     match s.name {
         "nats"=>{let mut cmd=base_cmd(&p.nats,&c.data_dir);
-            cmd.args(["-js","-a","127.0.0.1","-p",&s.port.to_string(),"-sd"]).arg(&p.store);cmd}
+            cmd.args(["-js","-a","127.0.0.1","-p",&s.port.to_string(),"-sd"]).arg(&p.store)
+                .arg("-c").arg(&p.nats_conf);cmd}
         "backend"=>{let mut cmd=base_cmd(&p.backend,&c.data_dir);
             cmd.env("BRIDGE_CONFIG",&p.config_path).env("BRIDGE_RUNTIME",if p.runtime{"1"}else{"0"})
                 .env("BRIDGE_PM_NUDGE",if p.nudge{"1"}else{"0"}).env("BRIDGE_STATE_FILE",&p.state)

@@ -137,16 +137,24 @@ async fn main() -> ExitCode {
         let heartbeat_ms = c.heartbeat_secs * 1000;
         let data_dir = c.data_dir.clone();
         let url = c.nats_url.clone();
+        let nats_token = match c.nats_token() {
+            Ok(t) if !t.trim().is_empty() => Some(t),
+            _ => {
+                eprintln!("runtime degraded: nats credential missing or invalid; PM/Channel not started");
+                None
+            }
+        };
         let token = runtime_token.clone();
         let rt = runtime.clone();
         let slot = channel_slot.clone();
+        if let Some(nats_token) = nats_token {
         runtime_handle = Some(tokio::spawn(async move {
             let gpt = std::sync::Arc::new(GptAdapter::from_env());
             let muse = std::sync::Arc::new(MuseAdapter::from_env());
             loop {
                 let connected = tokio::select! {
                     _ = token.cancelled() => break,
-                    result = Channel::connect(&url) => result.map_err(|e| e.to_string()),
+                    result = Channel::connect(&url, &nats_token) => result.map_err(|_| "channel connect failed".to_string()),
                 };
                 match connected {
                     Ok(ch) => {
@@ -166,6 +174,7 @@ async fn main() -> ExitCode {
                 }
             }
         }));
+        }
     }
     let stopped_by_signal = tokio::select! {
         signal = term.recv() => signal.is_some(),

@@ -134,6 +134,11 @@ impl Patrol {
                 best = k;
             }
         }
+        if best == 0 && !prev.is_empty() && !cur.is_empty() {
+            // F01 gap/ambiguous (1.0 gap boundary): do not replay whole
+            // window; only the newest frame is provably new.
+            return cur[cur.len() - 1..].to_vec();
+        }
         cur[best..].to_vec()
     }
     pub fn advance(&mut self, from: Agent, body: &str) {
@@ -162,6 +167,17 @@ impl Patrol {
         snapshot.lock().unwrap().observe(turns.clone(), now_ms());
         let idx = Self::idx(agent);
         if !self.initialized[idx] {
+            // F02 restart recovery: pending checkpoint means a publish
+            // intent was persisted but not confirmed; keep it for
+            // same-ID recovery, do not blind-replay history.
+            let data_dir = std::env::var("BRIDGE_DATA_DIR").unwrap_or_else(|_| {
+                format!("{}/.bridge-2.0", std::env::var("HOME").unwrap_or_default())
+            });
+            let ckpt = std::path::Path::new(&data_dir)
+                .join(format!("patrol-{}-pending.json", agent.subject()));
+            if let Ok(raw) = std::fs::read_to_string(&ckpt) {
+                eprintln!("patrol pending recovery source={} checkpoint={}", agent.subject(), raw.chars().take(80).collect::<String>());
+            }
             self.seen[idx] = Self::frames(agent, &turns);
             self.initialized[idx] = true;
             return 0;

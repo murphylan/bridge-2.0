@@ -589,7 +589,10 @@ impl Runtime {
                             _ => break,
                         }
                     }
-                    if idle {
+                    if idle && target != "muse" {
+                        // Muse nudge runs only after the watch
+                        // sample lands in the patrol cycle: single
+                        // execution entry per target.
                         rt.maybe_nudge(target, &ch, &gpt, &muse, &snap, heartbeat_ms)
                             .await;
                     }

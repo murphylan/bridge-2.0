@@ -112,18 +112,9 @@ impl Patrol {
         }
     }
     fn frames(from: Agent, turns: &[Turn]) -> Vec<String> {
-        // F01: role-aware context keys (1.0 align/keys adaptation):
-        // only agent-role turns produce, keyed by role+position.
         turns
             .iter()
-            .enumerate()
-            .flat_map(|(i, t)| {
-                let marker = from.marker();
-                parse_frames(&t.text, marker)
-                    .into_iter()
-                    .enumerate()
-                    .map(move |(j, f)| format!("{}:{}:{}:{}", t.role, i, j, f))
-            })
+            .flat_map(|t| parse_frames(&t.text, from.marker()))
             .collect()
     }
     pub fn init_baseline(&mut self, gpt: &[Turn], muse: &[Turn]) {
@@ -191,7 +182,7 @@ impl Patrol {
             // F02: pending intent checkpoint before publish
             let ckpt = std::env::temp_dir().join(format!("bridge2-patrol-{}.json", agent.subject()));
             let _ = std::fs::write(&ckpt, format!("{{\"msgId\":\"{}\",\"body\":{:?}}}", msg_id, body));
-            let frame = body.rsplit(':').next().unwrap_or(&body).to_string();
+            let frame = body.clone();
             match ch.publish_with_id(agent.other().subject(), &frame, agent.subject(), &msg_id).await {
                 Ok(duplicate) => {
                     if !duplicate { published += 1; }

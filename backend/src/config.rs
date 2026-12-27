@@ -137,6 +137,109 @@ impl Config {
         Ok(())
     }
 }
+// All settings writes use the same config file selected by the CLI.
+// Preserve syntax/comments/unknown keys; never serialize the resolved defaults.
+static PM_CONFIG_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static PM_TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn managed_pm_config(c: &Config) -> Result<bool, ConfigError> {
+    if c.services.runtime_enabled != Some(true) {
+        return Err(ConfigError::Invalid("PM runtime not enabled".into()));
+    }
+    c.services.nudge_enabled.ok_or_else(|| ConfigError::Invalid("PM mode missing".into()))
+}
+
+pub fn saved_nudge_enabled() -> Result<bool, ConfigError> {
+    let path = Config::effective_path()?.ok_or_else(|| ConfigError::Invalid("managed config missing".into()))?;
+    managed_pm_config(&Config::load(&path)?)
+}
+
+pub fn save_nudge_enabled(value: bool) -> Result<bool, ConfigError> {
+    let path = Config::effective_path()?.ok_or_else(|| ConfigError::Invalid("managed config missing".into()))?;
+    save_nudge_at(&path, value)
+}
+
+fn config_conflict() -> ConfigError {
+    ConfigError::Invalid("configuration conflict".into())
+}
+
+fn same_config_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    a.is_file() && b.is_file()
+        && a.dev() == b.dev() && a.ino() == b.ino()
+        && a.len() == b.len() && a.mode() == b.mode()
+        && a.uid() == b.uid() && a.gid() == b.gid()
+        && a.mtime() == b.mtime() && a.mtime_nsec() == b.mtime_nsec()
+        && a.ctime() == b.ctime() && a.ctime_nsec() == b.ctime_nsec()
+}
+
+fn save_nudge_at(path: &Path, value: bool) -> Result<bool, ConfigError> {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::sync::atomic::Ordering;
+    let _guard = PM_CONFIG_WRITE.lock().map_err(|_| config_conflict())?;
+    let mut original = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
+    original.try_lock().map_err(|_| config_conflict())?;
+    let meta = original.metadata()?;
+    if !same_config_file(&meta, &std::fs::symlink_metadata(path)?) || meta.nlink() != 1 {
+        return Err(config_conflict());
+    }
+    let mut content = String::new();
+    original.read_to_string(&mut content)?;
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let before = Config::resolve(toml::from_str(&content)?, home.clone())?;
+    let old_value = managed_pm_config(&before)?;
+    if old_value == value {
+        if !same_config_file(&meta, &std::fs::symlink_metadata(path)?) || std::fs::read(path)? != content.as_bytes() {
+            return Err(config_conflict());
+        }
+        return Ok(value); // no write or timestamp change
+    }
+    // toml_edit is already part of the locked TOML dependency graph.
+    let mut doc = content.parse::<toml_edit::DocumentMut>()
+        .map_err(|_| ConfigError::Invalid("invalid configuration".into()))?;
+    let entry = doc.get_mut("services").and_then(toml_edit::Item::as_table_like_mut)
+        .and_then(|table| table.get_mut("nudge_enabled"))
+        .and_then(toml_edit::Item::as_value_mut)
+        .ok_or_else(|| ConfigError::Invalid("PM mode missing".into()))?;
+    let decoration = entry.decor().clone();
+    *entry = toml_edit::Value::from(value);
+    *entry.decor_mut() = decoration;
+    let updated = doc.to_string();
+    let mut expected = before.clone();
+    expected.services.nudge_enabled = Some(value);
+    if Config::resolve(toml::from_str(&updated)?, home)? != expected {
+        return Err(ConfigError::Invalid("unexpected configuration change".into()));
+    }
+    let parent = path.parent().ok_or_else(|| ConfigError::Invalid("invalid configuration path".into()))?;
+    let seq = PM_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp = parent.join(format!(".bridge-pm-{}-{seq}.tmp", std::process::id()));
+    // create_new rejects existing files/symlinks; mode starts private.
+    let mut output = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp)?;
+    let result = (|| {
+        let prepared = output.metadata()?;
+        if prepared.uid() != meta.uid() || prepared.gid() != meta.gid() {
+            return Err(ConfigError::Invalid("configuration ownership mismatch".into()));
+        }
+        output.write_all(updated.as_bytes())?;
+        output.set_permissions(std::fs::Permissions::from_mode(meta.mode() & 0o7777))?;
+        output.sync_all()?;
+        // Detect edits/replacements by non-cooperating editors before commit.
+        let current = std::fs::symlink_metadata(path)?;
+        if !same_config_file(&meta, &current)
+            || std::fs::read(path)? != content.as_bytes()
+            || !same_config_file(&meta, &std::fs::symlink_metadata(path)?) {
+            return Err(config_conflict());
+        }
+        // Same-directory rename commits the fully validated file in one step.
+        std::fs::rename(&temp, path)?;
+        Ok(value)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -212,5 +315,59 @@ mod tests {
             Config::load(&std::env::temp_dir()),
             Err(ConfigError::Io(_))
         ));
+    }
+
+    // Explicit absolute data_dir avoids environment mutation in concurrent tests.
+    fn pm_fixture(label: &str, content: &str) -> PathBuf {
+        let seq = PM_TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("bridge-pm-test-{}-{label}-{seq}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("bridge.toml");
+        std::fs::write(&path, content).unwrap();
+        path
+    }
+
+    #[test]
+    fn pm_save_preserves_other_keys_comments_permissions_and_noop() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let original = "data_dir = '/tmp/bridge-test'\n[services]\nruntime_enabled = true\nnudge_enabled = true # keep comment\nnudge_enabled_extra = 'keep'\n[other]\nnudge_enabled = true\n";
+        let path = pm_fixture("save", original);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(!save_nudge_at(&path, false).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original.replace("nudge_enabled = true #", "nudge_enabled = false #"));
+        let metadata = std::fs::metadata(&path).unwrap();
+        assert_eq!(metadata.mode() & 0o777, 0o640);
+        assert!(!save_nudge_at(&path, false).unwrap());
+        assert!(same_config_file(&metadata, &std::fs::metadata(&path).unwrap()));
+        assert!(save_nudge_at(&path, true).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn pm_save_rejects_invalid_or_unmanaged_unchanged() {
+        for (i, content) in [
+            "data_dir = '/tmp/bridge-test'\n[services]\nruntime_enabled = false\nnudge_enabled = false",
+            "data_dir = '/tmp/bridge-test'\n[services]\nruntime_enabled = true",
+            "data_dir = '/tmp/bridge-test'\n[services]\nruntime_enabled = true\nnudge_enabled = 'false'",
+            "bad = [",
+        ].into_iter().enumerate() {
+            let path = pm_fixture(&format!("invalid-{i}"), content);
+            assert!(save_nudge_at(&path, true).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+            std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn pm_save_refuses_locked_config_without_changes() {
+        let content = "data_dir = '/tmp/bridge-test'\n[services]\nruntime_enabled = true\nnudge_enabled = true\n";
+        let path = pm_fixture("lock", content);
+        let file = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        file.try_lock().unwrap();
+        assert!(save_nudge_at(&path, false).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+        drop(file);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 }

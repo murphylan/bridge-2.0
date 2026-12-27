@@ -1,5 +1,5 @@
 'use client';
-import {createContext,useCallback,useContext,useEffect,useState,type KeyboardEvent} from 'react';
+import {createContext,useCallback,useContext,useEffect,useRef,useState,type KeyboardEvent} from 'react';
 import AnimatedNumber from '../../components/AnimatedNumber';
 import {useFactoryStore, type Snapshot, type Counts, type Event} from '../../lib/store';
 type Drawer='task'|'alerts'|'settings'|'communication'|'metric'|null;
@@ -187,10 +187,53 @@ function MetricDetail({selection}:{selection:Selection}){
  }
  return <>{facts}<h3>本批相关增量事件</h3>{events.length?events.map(e=><article key={e.seq}><strong>{e.seq} · {e.kind}</strong><p>{e.source} → {e.target??'—'}</p><small>{timeText(e.atMs)} · {e.correlationId??'—'} · {e.reasonCode??'—'}</small></article>):<p>本批无相关增量事件</p>}{snap.cursorGap&&<p>事件游标断档，此处不是完整历史。</p>}</>;
 }
+type PmStatus={available:boolean;savedNudgeEnabled:boolean|null;effectiveNudgeEnabled:boolean|null;runtimeState:'off'|'observed'|'unknown';restartRequired:boolean|null};
+const pmMode=(value:boolean|null|undefined)=>value===true?'PM 巡检 + 跟催':value===false?'PM 巡检':'不可确认';
+function PmSettings(){
+ const [status,setStatus]=useState<PmStatus|null>(null),[choice,setChoice]=useState<boolean|null>(null);
+ const [pending,setPending]=useState(true),[message,setMessage]=useState(''),[reload,setReload]=useState(0);
+ const session=useRef<AbortController|null>(null);
+ useEffect(()=>{
+  const controller=new AbortController();session.current=controller;
+  setPending(true);setStatus(null);setChoice(null);setMessage('');
+  fetch('/api/factory/settings/pm',{cache:'no-store',signal:controller.signal})
+   .then(async r=>{if(!r.ok)throw Error(String(r.status));return await r.json() as PmStatus;})
+   .then(s=>{if(!controller.signal.aborted){setStatus(s);setChoice(s.savedNudgeEnabled);}})
+   .catch(()=>{if(!controller.signal.aborted)setMessage('读取配置失败，请重新读取。');})
+   .finally(()=>{if(!controller.signal.aborted)setPending(false);});
+  return()=>{controller.abort();session.current=null;};
+ },[reload]);
+ async function save(){
+  const controller=session.current;
+  if(!controller||controller.signal.aborted||pending||!status?.available||choice===null||choice===status.savedNudgeEnabled)return;
+  setPending(true);setMessage('');
+  try{
+   const r=await fetch('/api/factory/settings/pm',{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({nudgeEnabled:choice}),signal:controller.signal,cache:'no-store'});
+   if(!r.ok)throw Error(String(r.status));
+   const saved:PmStatus=await r.json();
+   if(!saved.available||saved.savedNudgeEnabled!==choice)throw Error('unconfirmed');
+   if(!controller.signal.aborted){setStatus(saved);setChoice(saved.savedNudgeEnabled);setMessage('已确认保存配置。'+(saved.restartRequired===false?'当前生效模式与保存一致。':'请手动执行 bridge restart 生效。'));}
+  }catch{
+   if(!controller.signal.aborted){setStatus(null);setChoice(null);setMessage('保存结果未确认，请重新读取配置后再试。');}
+  }finally{if(!controller.signal.aborted)setPending(false);}
+ }
+ const disabled=pending||!status?.available;
+ return <section aria-label="PM 管理"><h3>PM 管理</h3>
+  <p>已保存：{pmMode(status?.savedNudgeEnabled)}</p>
+  <p>当前生效：{status?.runtimeState==='off'?'运行已关闭（诊断状态）':pmMode(status?.effectiveNudgeEnabled)}</p>
+  <fieldset disabled={disabled}><legend>工作模式</legend>
+   <p><label><input type="radio" name="pm-mode" checked={choice===false} onChange={()=>setChoice(false)}/> PM 巡检</label></p>
+   <p><label><input type="radio" name="pm-mode" checked={choice===true} onChange={()=>setChoice(true)}/> PM 巡检 + 跟催</label></p>
+  </fieldset>
+  <p className="muted">{status?.restartRequired===true?'已保存设置待重启生效。':status?.restartRequired===false?'已保存与当前生效模式一致。':'当前生效状态不可确认。'} 保存不会停止巡检或自动重启；修改后手动执行 <code>bridge restart</code>。</p>
+  <div className="toolbar"><button type="button" disabled={disabled||choice===null||choice===status?.savedNudgeEnabled} onClick={save}>保存</button><button type="button" disabled={pending} onClick={()=>setReload(v=>v+1)}>重新读取</button></div>
+  <p role="status">{pending?'处理中…':message||(!status?.available?'配置不可得或不可写。':'')}</p>
+ </section>;
+}
 function Detail({type,task,project,close,selection}:{type:Drawer;task:string;project:string;close:()=>void;selection:Selection}){
  const snap=useFactoryStore(s=>s.snapshot),alerts=useFactoryStore(s=>s.snapshot?.alerts),recent=useFactoryStore(s=>s.snapshot?.recentCommunications),d=useFactoryStore(s=>s.snapshot?.currentTask),projects=useFactoryStore(s=>s.snapshot?.projects);
  if(!type)return null;const p=projects?.find(x=>x.id===project);
- return <aside className="drawer" role="dialog" aria-label="详细信息"><div className="toolbar"><h2>{{task:'任务详情',alerts:'告警',communication:'最近通信',settings:'设置',metric:'指标详情'}[type]}</h2><button onClick={close}>关闭</button></div><p className="muted">快照生成 {snap?new Date(snap.generatedAtMs).toLocaleString():"—"} · 本批事件 {snap?.events.length??"—"}</p> {type==='alerts'?(!alerts?<p>告警数据未取得</p>:alerts.length?alerts.map((a,i)=><p key={i}>{a}</p>):<p>当前无已记录告警</p>):type==='communication'?(!recent?<p>通信数据未取得</p>:recent.length?recent.map(r=><article key={r.id}><strong>{r.kind==='nudge'?'PM→'+r.target:(r.target==='gpt'?'Muse→GPT':'GPT→Muse')} · {state(r.state)}</strong><p>{r.preview}</p><small>{new Date(r.atMs).toLocaleString()} · {r.reasonCode??r.kind}</small></article>):<p>本运行实例暂无记录</p>):type==='metric'?<MetricDetail selection={selection}/>:type==='settings'?<><p>{p?.name??'未选择项目'}</p><p>{p?.repository}</p><p className="muted">PM 实际/已保存模式：当前快照无权威字段，不可得（来源缺口）；本页只读，配置写入与清队列待后续专项。</p>{['GPT','Muse'].map(role=><button key={role} onClick={()=>navigator.clipboard.writeText('INIT\n角色：'+role+'\n项目：'+(p?.name??'未知')+'（'+project+'）\n仓库：'+(p?.repository??'不可得，请向负责人确认')+'\n分支/root：快照无权威字段，请以仓库实际 checkout 为准，勿猜测。\n请获取正式 Skill：skills/bridge/SKILL.md，读取 bridge/KNOWLEDGE.md，执行 INIT 并回读当前任务、HEAD 与下一步验证。').then(()=>alert('已复制 '+role+' INIT 提示词')).catch(()=>alert('复制失败，请手动复制'))}>复制 {role} 初始化提示词</button>)}</>:d?.id===task?<><h3>{d.id} · {d.title}</h3><p>{d.description}</p><p>{state(d.status)} · {d.assignee??'未指派'} · revision {d.revision}</p><p>分支 {d.branch??'—'} · PR {d.prNumber??'—'}</p>{(d.checks??[]).map(c=><article key={c.id}>{c.kind} · {c.result}<p>{c.text}</p><small>{c.evidence}</small></article>)}</>:<p>等待任务数据</p>}</aside>
+ return <aside className="drawer" role="dialog" aria-label="详细信息"><div className="toolbar"><h2>{{task:'任务详情',alerts:'告警',communication:'最近通信',settings:'设置',metric:'指标详情'}[type]}</h2><button onClick={close}>关闭</button></div><p className="muted">快照生成 {snap?new Date(snap.generatedAtMs).toLocaleString():"—"} · 本批事件 {snap?.events.length??"—"}</p> {type==='alerts'?(!alerts?<p>告警数据未取得</p>:alerts.length?alerts.map((a,i)=><p key={i}>{a}</p>):<p>当前无已记录告警</p>):type==='communication'?(!recent?<p>通信数据未取得</p>:recent.length?recent.map(r=><article key={r.id}><strong>{r.kind==='nudge'?'PM→'+r.target:(r.target==='gpt'?'Muse→GPT':'GPT→Muse')} · {state(r.state)}</strong><p>{r.preview}</p><small>{new Date(r.atMs).toLocaleString()} · {r.reasonCode??r.kind}</small></article>):<p>本运行实例暂无记录</p>):type==='metric'?<MetricDetail selection={selection}/>:type==='settings'?<><p>{p?.name??'未选择项目'}</p><p>{p?.repository}</p><PmSettings/>{['GPT','Muse'].map(role=><button key={role} onClick={()=>navigator.clipboard.writeText('INIT\n角色：'+role+'\n项目：'+(p?.name??'未知')+'（'+project+'）\n仓库：'+(p?.repository??'不可得，请向负责人确认')+'\n分支/root：快照无权威字段，请以仓库实际 checkout 为准，勿猜测。\n请获取正式 Skill：skills/bridge/SKILL.md，读取 bridge/KNOWLEDGE.md，执行 INIT 并回读当前任务、HEAD 与下一步验证。').then(()=>alert('已复制 '+role+' INIT 提示词')).catch(()=>alert('复制失败，请手动复制'))}>复制 {role} 初始化提示词</button>)}</>:d?.id===task?<><h3>{d.id} · {d.title}</h3><p>{d.description}</p><p>{state(d.status)} · {d.assignee??'未指派'} · revision {d.revision}</p><p>分支 {d.branch??'—'} · PR {d.prNumber??'—'}</p>{(d.checks??[]).map(c=><article key={c.id}>{c.kind} · {c.result}<p>{c.text}</p><small>{c.evidence}</small></article>)}</>:<p>等待任务数据</p>}</aside>
 }
 export default function Factory(){
  const [project,setProject]=useState(''),[task,setTask]=useState(''),[offset,setOffset]=useState(0),[drawer,setDrawer]=useState<Drawer>(null),[selection,setSelection]=useState<Selection>({kind:'overview'});

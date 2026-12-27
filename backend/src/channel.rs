@@ -221,6 +221,10 @@ impl Channel {
         let mut headers = async_nats::HeaderMap::new();
         if let Some(id) = msg_id {
             headers.insert("Nats-Msg-Id", id);
+            // Keep a non-reserved correlation header for positive
+            // persisted-message readback. It is the SAME occurrence
+            // ID, not a second dedup mechanism or message identity.
+            headers.insert("Bridge-Capture-Id", id);
             headers.insert("Nats-Expected-Stream", self.stream_name.as_str());
         }
         tokio::time::timeout(NET_LIMIT, async {
@@ -263,26 +267,58 @@ impl Channel {
         let mut stream = bounded(deadline, self.js.get_stream(&self.stream_name)).await?.ok()?;
         let info = bounded(deadline, stream.info()).await?.ok()?;
         if info.config.name != original.name ||
-            info.created.unix_timestamp_nanos().to_string() != original.created { return None; }
+            info.created.unix_timestamp_nanos().to_string() != original.created {
+            eprintln!("capture readback failed reason=stream_identity");
+            return None;
+        }
         let cutoff = info.state.last_sequence;
         let subject = format!("agent.{target}");
-        let mut start = original.last_sequence.checked_add(1)?;
-        while start <= cutoff {
-            let msg = bounded(deadline,
-                stream.get_first_raw_message_by_subject(subject.clone(), start)).await?.ok()?;
-            if msg.sequence < start || msg.sequence > cutoff || msg.subject.as_str() != subject {
-                return None;
+        let mut seq = original.last_sequence.checked_add(1)?;
+        // Use the existing exact-sequence GET path, rather than
+        // treating subject-query failures as absence. This is a
+        // bounded read-only walk of the actual stored sequence range.
+        while seq <= cutoff {
+            let msg = match bounded(deadline, stream.get_raw_message(seq)).await {
+                Some(Ok(msg)) => msg,
+                Some(Err(e)) if matches!(e.kind(), RawMessageErrorKind::NoMessageFound) => {
+                    seq = seq.checked_add(1)?;
+                    continue;
+                }
+                _ => {
+                    eprintln!("capture readback failed reason=raw_get");
+                    return None;
+                }
+            };
+            if msg.sequence != seq { return None; }
+            if msg.subject.as_str() == subject {
+                // Header names can be normalized by the wire parser.
+                // A matching ID must be present, and any second ID
+                // header must agree. Never match on body alone.
+                let mut matching = false;
+                let mut conflicting = false;
+                for (name, values) in msg.headers.iter() {
+                    let name: &str = name.as_ref();
+                    if name.eq_ignore_ascii_case("Nats-Msg-Id") ||
+                        name.eq_ignore_ascii_case("Bridge-Capture-Id") {
+                        for value in values {
+                            if value.as_str() == id { matching = true; }
+                            else { conflicting = true; }
+                        }
+                    }
+                }
+                if matching {
+                    if conflicting || &msg.payload[..] != body.as_bytes() {
+                        eprintln!("capture readback failed reason=identity_conflict");
+                        return None;
+                    }
+                    let info = bounded(deadline, stream.info()).await?.ok()?;
+                    return (info.config.name == original.name &&
+                        info.created.unix_timestamp_nanos().to_string() == original.created).then_some(seq);
+                }
             }
-            if msg.headers.get("Nats-Msg-Id").is_some_and(|h| h.as_str() == id) {
-                if &msg.payload[..] != body.as_bytes() { return None; }
-                let seq = msg.sequence;
-                // Recheck generation after readback.
-                let info = bounded(deadline, stream.info()).await?.ok()?;
-                return (info.config.name == original.name &&
-                    info.created.unix_timestamp_nanos().to_string() == original.created).then_some(seq);
-            }
-            start = msg.sequence.checked_add(1)?;
+            seq = seq.checked_add(1)?;
         }
+        eprintln!("capture readback failed reason=id_not_found");
         None
     }
     pub async fn consumer(

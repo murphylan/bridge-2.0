@@ -302,37 +302,46 @@ fn plan(agent: Agent, cursor: &Cursor, turns: &[Turn], unverified_restart: bool)
     let mut skip = 0;
     let mut gap = None;
     let mut mutated = None;
-    let mut start = match align(&cursor.anchor, &k) {
-        Ok(n) => n,
-        Err(reason) => {
-            // 1.0 tail recovery: an assistant row can grow in-place.
-            // Only a unique prior row boundary + preserved frame prefix
-            // can prove continuation; never replay an edited prefix.
-            let tail = cursor.tail.as_ref();
-            let prefix = cursor.anchor.len().checked_sub(1)
-                .filter(|n| *n > 0).and_then(|n| align(&cursor.anchor[..n], &k).ok());
-            if let (Some(t), Some(n)) = (tail, prefix) {
-                if n < frames.len() && !t.handled.is_empty() && turns[n].role == "assistant" {
-                    let observed: Vec<_> = frames[n].iter().map(|f| f.body_key.clone()).collect();
-                    if observed.starts_with(&t.handled) {
-                        skip = t.handled.len();
-                        n
-                    } else {
-                        // Same boundary, edited/incomplete old row:
-                        // do not emit its rewritten old frames.
-                        mutated = Some(n);
-                        gap = Some(reason);
-                        0
-                    }
-                } else {
-                    gap = Some(reason);
-                    0
-                }
-            } else {
+    let aligned = align(&cursor.anchor, &k);
+    // A *short* valid overlap can belong to an older identical
+    // assistant row (A,user,A -> A,user,A+new). Check 1.0's unique
+    // preceding-user boundary before choosing that shorter overlap.
+    // Never replace a boundary that already accounts for the tail.
+    let tail_recovery = (|| {
+        let t = cursor.tail.as_ref()?;
+        let prefix_len = cursor.anchor.len().checked_sub(1).filter(|n| *n > 0)?;
+        if cursor.anchor.last() != Some(&t.row) || t.handled.is_empty() { return None; }
+        let previous = &cursor.anchor[prefix_len - 1];
+        if cursor.anchor.iter().filter(|key| *key == previous).count() != 1 ||
+            k.iter().filter(|key| *key == previous).count() != 1 { return None; }
+        let n = align(&cursor.anchor[..prefix_len], &k).ok()?;
+        if n == 0 || n >= frames.len() || k.get(n - 1) != Some(previous) ||
+            turns[n].role != "assistant" || k[n] == t.row { return None; }
+        if let Ok(boundary) = aligned {
+            if boundary > n || turns[n - 1].role != "user" { return None; }
+        }
+        let observed: Vec<_> = frames[n].iter().map(|f| f.body_key.clone()).collect();
+        Some((n, observed.starts_with(&t.handled), t.handled.len()))
+    })();
+    let mut start = match tail_recovery {
+        Some((n, true, handled)) => {
+            skip = handled;
+            n
+        }
+        Some((n, false, _)) => {
+            // Proven preceding context, but old prefix was edited
+            // or incomplete: do not forward rewritten historical frames.
+            mutated = Some(n);
+            gap = Some("mutated_tail");
+            0
+        }
+        None => match aligned {
+            Ok(n) => n,
+            Err(reason) => {
                 gap = Some(reason);
                 0
             }
-        }
+        },
     };
     // Resume the remaining frames in a partially committed row even
     // when the row fingerprint itself has not changed.
@@ -892,6 +901,10 @@ mod tests {
         let p = cp.pending.as_ref().unwrap();
         let ack = ch.publish_with_id("gpt", &p.body, "muse", &p.id).await.unwrap();
         assert!(!ack.duplicate);
+        // Pinpoint raw readback independently of the restart path.
+        assert_eq!(ch.find_publish(&p.stream, "gpt", &p.id, &p.body).await, Some(ack.sequence));
+        assert_eq!(ch.find_publish(&p.stream, "gpt", &p.id, "wrong-body").await, None);
+        assert_eq!(ch.find_publish(&p.stream, "gpt", "wrong-id", &p.body).await, None);
         // Same ID returns duplicate with original sequence, explicitly
         // exercising the actual locked async-nats return field.
         let again = ch.publish_with_id("gpt", &p.body, "muse", &p.id).await.unwrap();

@@ -1,10 +1,12 @@
 'use client';
 import {createContext,useCallback,useContext,useEffect,useRef,useState,type KeyboardEvent} from 'react';
 import AnimatedNumber from '../../components/AnimatedNumber';
-import {Badge,Button,Card,RadioGroup,Select,Separator,TextArea} from '@radix-ui/themes';
+import {connectBridgeFlow} from '../../components/bridge-flow.mjs';
+import './factory.css';
+import {Badge,Button,RadioGroup,Select,Separator,TextArea} from '@radix-ui/themes';
 import {useFactoryStore, type Snapshot, type Counts, type Event} from '../../lib/store';
-type Drawer='task'|'alerts'|'settings'|'communication'|'metric'|null;
-const labels:Record<string,string>={fresh:'实时',stale:'过期',unavailable:'不可得',off:'关闭',Pending:'待办',InProgress:'进行中',Completed:'已完成',Cancelled:'已取消',Delivered:'已送达',Unknown:'未知',Parked:'已隔离'};
+type Drawer='task'|'tasks'|'alerts'|'settings'|'communication'|'message'|'metric'|null;
+const labels:Record<string,string>={fresh:'实时',stale:'过期',unavailable:'不可得',off:'关闭',Pending:'待办',InProgress:'进行中',Completed:'已完成',Cancelled:'已取消',Delivered:'已送达',Unknown:'未知',Parked:'已隔离',Failed:'发送失败',failed:'发送失败',delivered:'已送达',unknown:'未知',parked:'已隔离'};
 const state=(s?:string)=>s?labels[s]??s:'未知';
 const fmt=(v:number)=>v.toFixed(1)+'%';
 function Num({value,format,animate=true}:{value?:number|null;format?:(v:number)=>string;animate?:boolean}){
@@ -89,113 +91,111 @@ function useRefresh(project:string,task:string,offset:number,select:(p:string)=>
   return()=>{stopped=true;clearTimeout(timer);controller?.abort();document.removeEventListener('visibilitychange',visibility);};
  },[project,task,offset,select,clearTask]);
 }
-function Tasks({onTask,offset,setOffset}:{onTask:(id:string)=>void;offset:number;setOffset:(x:number)=>void}){
- const tasks=useFactoryStore(s=>s.snapshot?.tasks),recommended=useFactoryStore(s=>s.snapshot?.recommendedTaskId);
- const items=tasks?.items??[],ordered=[...items].sort((a,b)=>['Pending','Cancelled','InProgress','Completed'].indexOf(a.status)-['Pending','Cancelled','InProgress','Completed'].indexOf(b.status));
- return <Card variant="surface" size="2" className="card"><h2>任务全貌 <Num value={tasks?.total}/></h2><div className="blocks" style={{gridTemplateColumns:'repeat('+Math.max(4,Math.ceil(Math.sqrt(items.length*1.65)))+', minmax(0,1fr))'}}>
- {ordered.map(t=><button key={t.id} data-task-id={t.id} className={'block '+(recommended===t.id?'Recommended':t.status)} title={t.id+' '+t.title+' '+state(t.status)} aria-label={t.id+' '+t.title+' '+state(t.status)} onClick={()=>onTask(t.id)}>{t.id.split('-').at(-1)}</button>)}
- </div>{!items.length&&<p className="muted">{tasks?'暂无任务':'等待项目数据'}</p>}<p className="muted">逐任务 DoR 橙边：当前任务列表无逐任务检查投影，不可得，不凭聚合推断。</p><div className="legend">绿 完成 · 蓝 进行 · 紫 推荐 · 灰 待办</div>
- {tasks&&tasks.total>tasks.limit&&<div className="toolbar"><Button size="1" variant="soft" color="gray" disabled={offset===0} onClick={()=>setOffset(Math.max(0,offset-tasks.limit))}>上一页</Button><span>{tasks.offset+1}–{tasks.offset+items.length} / {tasks.total}</span><Button size="1" variant="soft" color="gray" disabled={offset+tasks.limit>=tasks.total} onClick={()=>setOffset(offset+tasks.limit)}>下一页</Button></div>}</Card>
+const iconPaths={folder:'M2 19V5H9L12 8H22V19Z',bell:'M4 17H20L18 14V9A6 6 0 0 0 6 9V14ZM10 21H14M12 2V3',gear:'M12 2L15 5H19V9L22 12L19 15V19H15L12 22L9 19H5V15L2 12L5 9V5H9ZM15 12A3 3 0 1 1 9 12A3 3 0 1 1 15 12',full:'M3 9V3H9M15 3H21V9M3 15V21H9M15 21H21V15',grid:'M3 3H10V10H3ZM14 3H21V10H14ZM3 14H10V21H3ZM14 14H21V21H14Z',wave:'M2 13H7L10 4L14 20L17 11H22',net:'M9 3H15V9H9ZM12 9V13H5V16M12 13H19V16M2 16H8V22H2ZM16 16H22V22H16Z',target:'M21 12A9 9 0 1 1 12 3M16 12A4 4 0 1 1 12 8M12 12L21 3M17 3H21V7',cpu:'M5 5H19V19H5ZM9 9H15V15H9ZM9 2V5M15 2V5M9 19V22M15 19V22M2 9H5M2 15H5M19 9H22M19 15H22',chat:'M3 4H21V18H10L5 22V18H3ZM7 9H17M7 13H13'} as const;
+function Icon({name}:{name:keyof typeof iconPaths}){return <svg aria-hidden="true" className="icon" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="1.7" fill="none" strokeLinecap="round" strokeLinejoin="round"><path d={iconPaths[name]}/></svg>}
+function Name({icon,title,action,onClick}:{icon:keyof typeof iconPaths;title:string;action?:string;onClick?:()=>void}){return <h2><Icon name={icon}/>{title}{action&&<button className="more" type="button" onClick={onClick}>{action}</button>}</h2>}
+function useMetric(id:MetricId){return useFactoryStore(s=>metricValue(s.snapshot,metricDefs[id]))}
+const percent=(n:number)=>Number.isFinite(n)?Math.max(0,Math.min(100,n)):0;
+const eff=(s:string|undefined,stale:boolean)=>stale&&s==='fresh'?'stale':s;
+function Tasks({onTask,open}:{onTask:(id:string)=>void;open:()=>void}){
+ const tasks=useFactoryStore(s=>s.snapshot?.tasks),metrics=useFactoryStore(s=>s.snapshot?.taskMetrics),recommended=useFactoryStore(s=>s.snapshot?.recommendedTaskId);
+ const entries=tasks?.items??[];
+ const color=(t:{id:string;status:string})=>t.id===recommended&&t.status==='Pending'?'Recommended':t.status;
+ const order=['Completed','InProgress','Recommended','Pending','Cancelled'];
+ const visible=[...entries].sort((a,b)=>Number(!['InProgress','Recommended'].includes(color(a)))-Number(!['InProgress','Recommended'].includes(color(b)))).slice(0,48).sort((a,b)=>order.indexOf(color(a))-order.indexOf(color(b)));
+ const rec=metrics&&recommended?1:0;
+ return <section className="panel tasks-panel"><Name icon="grid" title="任务全貌" action="全部任务" onClick={open}/><div className="row"><span className="big"><Num value={metrics?.completed}/></span><em>/ {metrics?.total??'—'} 项完成</em><b className="push g rate"><Num value={metrics?.completionRate==null?null:metrics.completionRate*100} format={n=>n.toFixed(0)+'%'}/></b></div><div className="matrix">
+ {visible.map(t=><button type="button" key={t.id} data-task-id={t.id} className={'block '+color(t)} title={t.id+' · '+t.title+' · '+state(t.status)} aria-label={t.id+' '+t.title+' '+state(t.status)} onClick={()=>onTask(t.id)}/>)}
+ {!visible.length&&<span className="matrix-empty muted">{tasks?'暂无任务':'等待项目数据'}</span>}
+ </div><div className="row legend"><span><i className="g"/>完成 {metrics?.completed??'—'}</span><span><i className="b"/>进行 {metrics?.inProgress??'—'}</span><span><i className="a"/>推荐 {metrics?rec:'—'}</span><span><i className="dim"/>待办 {metrics?.pending==null?'—':Math.max(0,metrics.pending-rec)}</span></div></section>
 }
-function Research(){
- return <Card variant="surface" size="2" className="card"><h2>研发指标</h2><div className="metrics"><Metric id="completed"/><Metric id="inProgress"/><Metric id="pendingTasks"/><Metric id="completionRate"/><Metric id="completedToday"/><Metric id="cancelled"/><Metric id="dorOk"/><Metric id="dodOk"/><Metric id="dorReady"/><Metric id="dorNotReady"/><Metric id="dorUnspecified"/></div></Card>
-}
-const toX=(t?:string)=>t==='gpt'?100:520;
-// Central SVG geometry verbatim from Bridge 1.0
-// workbench/components/digital-factory/FactoryDashboard.tsx (bl-map)
-// + workbench/lib/live-board.ts (gridPaths/ringRadii/stationLayers/
-// baseLayers/diagramPhase/packetPos/roleDefs), adapted only to
-// 2.0 real events and a single Muse session (no muse2 station).
-const gridPaths:string[]=Array.from({length:24},(_,i)=>`M${i*50-800} 0l940 540 M${i*50+200} 0l-940 540`);
-const ringRadii=[110,152,194,252,303] as const;
-const stationLayers=[3,2,1,0] as const;
-const baseLayers=[4,3,2,1,0] as const;
-const roleDefs=[
- {id:'murphy',name:'Murphy',duty:'需求与业务决策',x:137,y:151,color:'#f7bd73'},
- {id:'gpt',name:'GPT',duty:'架构设计和技术裁决',x:583,y:151,color:'#70caff'},
- {id:'muse',name:'Muse',duty:'主会话 · 开发、验收与协调',x:137,y:418,color:'#4cf8ca'},
-] as const;
-function Scene({open}:{open:()=>void}){
+// Murphy-approved Bridge-2.0-UI-Network(1).zip SVG, viewBox and paths.
+// The production flow module subscribes only to the existing store's real pulses.
+function Scene(){
  const inspect=useContext(OpenDetail);
  const activate=(id:SceneId)=>()=>inspect({kind:'scene',id});
  const keyboard=(id:SceneId)=>(e:KeyboardEvent<SVGElement>)=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();activate(id)();}};
- const events=useFactoryStore(s=>s.pulses),epoch=useFactoryStore(s=>s.snapshot?.epoch),hb=useFactoryStore(s=>s.snapshot?.heartbeat),agent=useFactoryStore(s=>s.snapshot?.agents),chan=useFactoryStore(s=>s.snapshot?.channel),stale=useFactoryStore(s=>s.stale);
- const eff=(x?:string)=>stale&&x==='fresh'?'stale':x;const chanState=eff(chan?.state),hbState=eff(hb?.state),agentState=eff(agent?.state);const shownEvents=stale?[]:events;
+ const svgRef=useRef<SVGSVGElement>(null),labelRef=useRef<HTMLSpanElement>(null);
+ const events=useFactoryStore(s=>s.pulses),hb=useFactoryStore(s=>s.snapshot?.heartbeat),chan=useFactoryStore(s=>s.snapshot?.channel),patrol=useFactoryStore(s=>s.snapshot?.patrol),stale=useFactoryStore(s=>s.stale);
+ const hbState=eff(hb?.state,stale),chanState=eff(chan?.state,stale),patrolState=eff(patrol?.state,stale);
+ const pending=useMetric('pending'),ack=useMetric('ackPending');
+ useEffect(()=>{if(svgRef.current&&labelRef.current)return connectBridgeFlow(svgRef.current,labelRef.current,useFactoryStore);},[]);
  useEffect(()=>{if(!events.length)return;const t=setTimeout(()=>useFactoryStore.getState().clearPulses(),500);return()=>clearTimeout(t);},[events]);
- const phase={packetT:0.5};
- const active=(id:string)=>shownEvents.some(e=>e.target===id||e.source===id);
- return <Card variant="surface" size="2" className="card scene"><h2>中央协作 <Button size="1" variant="ghost" onClick={open}>通信详情</Button></h2>
- <svg className="bl-map" viewBox="0 0 720 540" role="group" aria-label="GPT、Rust PM、Muse 实际通信线路">
-  <defs>
-   <filter id="light" x="-150%" y="-150%" width="400%" height="400%"><feGaussianBlur stdDeviation="5"/></filter>
-   <linearGradient id="holo" x2="0" y2="1"><stop stopColor="#1cafff" stopOpacity="0"/><stop offset="1" stopColor="#28d6ff" stopOpacity=".32"/></linearGradient>
-   <radialGradient id="base"><stop stopColor="#123b60"/><stop offset="1" stopColor="#061427"/></radialGradient>
-  </defs>
-  {gridPaths.map((d,i)=><path key={i} d={d} stroke="#468fca" opacity=".09"/>)}
-  <g transform="translate(360 290) scale(1 .63)">
-   {ringRadii.map(r=><circle key={r} r={r} fill="none" stroke="#308ac5" opacity=".4" strokeDasharray={r===303?'2 9':'none'}/>)}
-   <g className="bl-rot">
-    <circle r="240" fill="none" stroke="#61dfff" strokeWidth="3" strokeDasharray="80 297" opacity=".65"/>
-    <circle r="165" stroke="#38acf8" fill="none" strokeWidth="6" strokeDasharray="3 14"/>
-   </g>
-   {shownEvents.some(e=>e.kind==='heartbeat'||e.kind.startsWith('patrol_'))&&<g className="bl-sweep">
-    <path d="M0 0L297 0A297 297 0 0 0 210 -210Z" fill="#1cceff" opacity=".09"/>
-    <path d="M0 0H297" stroke="#49d8ff" opacity=".7" strokeWidth="2"/>
-   </g>}
-   {shownEvents.some(e=>e.kind==='heartbeat'||e.kind.startsWith('patrol_'))&&<circle className="bl-pulse" r="210" fill="none" stroke="#51fafa" strokeWidth="3" opacity=".5"/>}
-  </g>
-  {roleDefs.map(role=>{
-   const on=active(role.id);
-   const packet={cx:360+(role.x-360)*phase.packetT,cy:290+(role.y-290)*phase.packetT};
-   return <g key={role.id}>
-    <path d={`M360 290L${role.x} ${role.y}`} stroke={role.color} opacity=".3" strokeWidth="2"/>
-    <g transform={`translate(${role.x} ${role.y})`}>
-     {stationLayers.map(j=><path key={j} transform={`translate(0 ${j*5})`} d="M-73 0L0 -33L73 0L0 33Z" stroke={role.color} strokeOpacity={on?1:.45} fill="#0f2641"/>)}
-     <g stroke={role.color} strokeWidth="3" fill="#113c59"><circle cy="-23" r="11"/><path d="M-20 3Q-20 -11 0 -9Q20 -11 20 3Z"/></g>
-    </g>
-    <text x={role.x} y={role.y+62} textAnchor="middle" fill="#e8f6ff" fontSize="15" fontWeight="700">{role.name}</text>
-    <text x={role.x} y={role.y+80} textAnchor="middle" fill="#a3b7ca" fontSize="11">{role.duty}</text>
-   </g>;})}
-  <g transform="translate(360 292)">
-   {baseLayers.map(j=><ellipse key={j} cy={j*8} rx={108-j*4} ry="47" fill="url(#base)" stroke="#2ea6e9" strokeWidth="2" opacity=".92"/>)}
-   <ellipse rx="95" ry="38" stroke="#53edff" strokeWidth="10" filter="url(#light)" fill="none"/>
-   <ellipse rx="94" ry="38" stroke="#6efaff" strokeWidth="2" fill="none"/>
-   <path d="M-79 -148V0Q0 60 79 0V-148Z" fill="url(#holo)"/>
-   <ellipse cy="-104" rx="79" ry="28" fill="none" stroke="#2da2db" strokeDasharray="4 5"/>
-   <ellipse rx="64" ry="23" fill="#1494d3" opacity=".55"/>
-   <text y="-70" textAnchor="middle" fill="#e8f6ff" fontSize="19" fontWeight="700">Rust PM</text>
-  </g>
-  <g aria-hidden="true"><rect x="278" y="230" width="164" height="44" rx="9" fill="#0B2A44" stroke={chanState==='fresh'?'#53b5ff':chanState==='stale'?'#c98a2d':'#5b7186'} strokeWidth="1.5"/><circle cx="296" cy="252" r="5.5" fill={chanState==='fresh'?'#52f2ae':chanState==='stale'?'#ffd36a':'#8fa6ba'}/><text x="370" y="250" textAnchor="middle" fill="#E6EDF5" fontSize="14" fontWeight="700">Message Channel</text><text x="370" y="266" textAnchor="middle" fill="#A3B5C7" fontSize="11.5">NATS JetStream · {state(chanState)}</text></g>
-  <g aria-hidden="true"><rect x="282" y="445" width="156" height="68" rx="10" fill="#102234" stroke={hbState==='fresh'?'#ffd36a':hbState==='stale'?'#c98a2d':'#5b7186'} strokeWidth="1.5"/><path d="M305 472h18l6-12 10 24 7-12h24" fill="none" stroke={hbState==='fresh'?'#ffd36a':hbState==='stale'?'#c98a2d':'#8fa6ba'} strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"/><text x="360" y="501" textAnchor="middle" fill="#E6EDF5" fontSize="14" fontWeight="700">Heartbeat · {state(hbState)}</text></g>
-  {shownEvents.map(e=>{
-   const src=roleDefs.find(r=>r.id===e.source),tgt=roleDefs.find(r=>r.id===e.target);
-   let d:string|null=null,color='#76ddff';
-   if(e.kind==='published'&&src){d=`M${src.x} ${src.y}L360 290`;color='#53b5ff';}
-   else if((e.kind==='attempt'||e.kind==='nudge_attempt')&&tgt){d=`M360 290L${tgt.x} ${tgt.y}`;color=e.kind==='nudge_attempt'?'#ffa65b':'#76ddff';}
-   else if(e.kind==='ack'&&tgt){d=`M${tgt.x} ${tgt.y}L360 290`;color='#c9a7ff';}
-   else if(['delivered','nudge_delivered'].includes(e.kind)&&tgt){d=`M${tgt.x} ${tgt.y}L360 290`;color=e.kind==='nudge_delivered'?'#ffa65b':'#52f2ae';}
-   else if(['unknown','parked','failed','nudge_unknown','nudge_parked','nudge_failed'].includes(e.kind)&&tgt){d=`M360 290L${tgt.x} ${tgt.y}`;color='#ff6c79';}
-   else if(e.kind==='heartbeat'){d='M360 380L360 470';color='#ffd36a';}
-   if(!d)return null;
-   return <path key={epoch+':'+e.kind+':'+e.seq+':'+e.target} className="electric" d={d} stroke={color} strokeWidth="5" fill="none" strokeLinecap="round" pathLength="100"/>;})}
-  {([{id:'gpt-line',name:'GPT 侧通信线路',x:400,y:170,w:120,h:90},{id:'muse-line',name:'Muse 侧通信线路',x:200,y:300,w:120,h:90},{id:'gpt',name:'GPT 角色',x:500,y:90,w:166,h:160},{id:'muse',name:'Muse 角色',x:54,y:357,w:166,h:160},{id:'channel',name:'Message Channel',x:278,y:230,w:164,h:44},{id:'heartbeat',name:'Heartbeat',x:282,y:445,w:156,h:68}] as const).map(({id,name,x,y,w,h})=><rect key={id} className="scene-hit" x={x} y={y} width={w} height={h} rx="8" fill="transparent" stroke="transparent" tabIndex={0} role="button" aria-label={name+'详情'} onClick={activate(id)} onKeyDown={keyboard(id)}><title>{name}详情</title></rect>)}
- </svg>
- <p className="muted">真实事件驱动 / 角色连线表示本轮协作 / 无证据不连线</p>
- <div className="toolbar"><span>Agent 观测：{state(agentState)}</span><span>心跳：{state(hbState)} <Num value={hb?.value?.sequence}/></span></div></Card>
+ const hit=(id:SceneId,name:string)=>({role:'button',tabIndex:0,'aria-label':name+'详情',onClick:activate(id),onKeyDown:keyboard(id),className:'network-hit'});
+ return <section className="panel hero"><Name icon="net" title="协作网络" action="链路详情" onClick={activate('channel')}/><div className="scene">
+ <svg ref={svgRef} viewBox="0 0 700 350" id="network" role="group" aria-label="GPT、Muse 与心跳经 Rust PM 协作">
+ <defs>
+ <pattern id="mesh" width="92" height="50" patternUnits="userSpaceOnUse"><path d="M0 0L92 50M0 50L92 0" stroke="#70bffc" opacity=".1" strokeWidth=".8"/></pattern>
+ <filter id="halo" x="-100%" y="-100%" width="300%" height="300%"><feGaussianBlur stdDeviation="4"/></filter>
+ <linearGradient id="cyl" x2="0" y2="1"><stop stopColor="#3096d7" stopOpacity=".04"/><stop offset="1" stopColor="#28cfff" stopOpacity=".34"/></linearGradient>
+ <radialGradient id="core"><stop stopColor="#168dca"/><stop offset=".72" stopColor="#0c4469"/><stop offset="1" stopColor="#0a233e"/></radialGradient>
+ <g id="actor" stroke="currentColor" strokeWidth="1.1" fill="#112b46">
+ <path d="M-76 20L0 -12L76 20L0 52Z" opacity=".44"/><path d="M-76 14L0 -18L76 14L0 46Z" opacity=".56"/><path d="M-76 8L0 -24L76 8L0 40Z" opacity=".68"/><path d="M-76 2L0 -30L76 2L0 34Z" strokeOpacity=".82"/>
+ <g fill="none" strokeWidth="3.3"><circle cy="-22" r="12"/><path d="M-21 6Q-21 -7 0 -7T21 6Z"/></g></g>
+ </defs>
+ <path fill="url(#mesh)" d="M0 0H700V350H0Z"/>
+ <g fill="none" stroke="#398fca" strokeWidth="1" opacity=".44">
+ <ellipse cx="350" cy="163" rx="228" ry="112"/><ellipse cx="350" cy="163" rx="193" ry="94"/>
+ <ellipse cx="350" cy="163" rx="166" ry="81" stroke="#51beff" strokeWidth="5" strokeDasharray="2 10"/>
+ <ellipse cx="350" cy="163" rx="149" ry="71"/><ellipse cx="350" cy="163" rx="247" ry="129" strokeDasharray="2 9"/>
+ <ellipse cx="350" cy="163" rx="220" ry="108" stroke="#5ddcfe" strokeWidth="2.6" strokeDasharray="58 113 37 145 74 119 29 177"/>
+ </g>
+ <g fill="none" strokeWidth="2"><path d="M144 92L269 157" stroke="#59bdff" opacity=".52"/><path d="M556 92L431 157" stroke="#46eac5" opacity=".52"/><path d="M350 231V285" stroke="#ffd36a" opacity=".65"/></g>
+ <g textAnchor="middle" fill="#eff8ff" fontSize="20" fontWeight="650">
+ <g transform="translate(98 72)" {...hit('gpt','GPT角色')}><use href="#actor" color="#6ac7ff"/><text y="77">GPT</text><text y="98" fontSize="13" fill="#aac0d8" fontWeight="400">架构设计与技术裁决</text></g>
+ <g transform="translate(602 72)" {...hit('muse','Muse角色')}><use href="#actor" color="#50ecc8"/><text y="77">Muse</text><text y="98" fontSize="13" fill="#aac0d8" fontWeight="400">开发、测试与部署</text></g>
+ <g stroke="#419fd6" strokeWidth="1.8" fill="#0c233c">
+ <ellipse cx="350" cy="202" rx="85" ry="31"/><ellipse cx="350" cy="195" rx="90" ry="33"/><ellipse cx="350" cy="188" rx="95" ry="34"/><ellipse cx="350" cy="181" rx="100" ry="35"/><ellipse cx="350" cy="173" rx="104" ry="37" fill="url(#core)"/>
+ <ellipse cx="350" cy="173" rx="91" ry="31" stroke="#49ffff" strokeWidth="7" filter="url(#halo)" fill="none"/><ellipse cx="350" cy="173" rx="91" ry="31" stroke="#8fffff" fill="none"/></g>
+ <path d="M274 71V172A76 25 0 0 0 426 172V71Z" fill="url(#cyl)"/><ellipse cx="350" cy="71" rx="76" ry="24" fill="none" stroke="#58c7ff" strokeDasharray="5 6" opacity=".75"/>
+ <text y="104" x="350" stroke="#0e253d" strokeWidth="5" paintOrder="stroke">Rust PM</text>
+ <g {...hit('channel','Message Channel')}><rect x="267" y="116" width="166" height="52" rx="10" fill="#0c263f" stroke={chanState==='fresh'?'#63c9ff':chanState==='stale'?'#ffc06a':'#637a91'} strokeWidth="1.6"/>
+ <text x="350" y="137" fontSize="16">Message Channel</text><text x="350" y="156" fontSize="11.5" fontWeight="400" fill="#afd1e9">NATS JetStream · {state(chanState)}</text></g>
+ <g {...hit('heartbeat','Heartbeat')}><rect x="265" y="285" width="170" height="51" rx="11" fill="#11263c" stroke={hbState==='fresh'?'#ffd36a':hbState==='stale'?'#ffc06a':'#637a91'} strokeWidth="1.6"/>
+ <path d="M279 310H288L293 299L300 321L305 310H314" fill="none" stroke={hbState==='fresh'?'#ffd36a':'#92a8c3'} strokeWidth="2.8" strokeLinejoin="round"/>
+ <text x="373" y="307" fontSize="16">Heartbeat</text><text x="373" y="323" fontSize="11.5" fill="#afd1e9" fontWeight="400">{state(hbState)}</text></g>
+ </g>
+ <path d="M144 92L269 157" fill="none" stroke="transparent" strokeWidth="14" {...hit('gpt-line','GPT侧通信线路')}/>
+ <path d="M556 92L431 157" fill="none" stroke="transparent" strokeWidth="14" {...hit('muse-line','Muse侧通信线路')}/>
+ <g id="flows" pointerEvents="none"></g>
+ </svg></div><div className="row playbar"><span ref={labelRef} role="status" aria-live="polite">等待新事件</span></div>
+ <div className="bottom"><button onClick={activate('heartbeat')}><em>心跳周期</em><b><Num value={hb?.value?.periodSecs} format={n=>n+' s'}/></b></button><button onClick={()=>inspect({kind:'metric',id:'pending'})}><em>待消费</em><b><Num value={pending}/></b></button><button onClick={()=>inspect({kind:'metric',id:'ackPending'})}><em>未 ACK</em><b><Num value={ack}/></b></button><button onClick={()=>inspect({kind:'metric',id:'patrolOk'})}><em>巡检</em><b className={patrolState==='fresh'?'g':'a'}>{state(patrolState)}</b></button></div></section>
 }
 function Current({onOpen}:{onOpen:(id:string)=>void}){
- const d=useFactoryStore(s=>s.snapshot?.currentTask),rec=useFactoryStore(s=>s.snapshot?.recommendedTaskId);
- return <Card variant="surface" size="2" className="card"><h2>当前任务</h2>{d?.id?<><Button variant="soft" className="tasklink" onClick={()=>onOpen(d.id)}>{d.id} · {d.title}</Button><p>{state(d.status)} · {d.assignee??'未指派'}</p><p>{d.blocker??'无已记录阻塞'}</p><p className="muted">登记至{d.completedAt?'完成':'当前'}：{(()=>{const a=Date.parse(d.createdAt),b=d.completedAt?Date.parse(d.completedAt):Date.now();return Number.isFinite(a)&&Number.isFinite(b)&&b>=a?Math.round((b-a)/60000)+' 分钟':'—'})()} · {(()=>{const f=(k:string)=>{const a=(d.checks??[]).filter(c=>c.kind===k);return a.length?a.filter(c=>c.result==='Pass').length+'/'+a.length:'未指定'};return 'DoR '+f('DoR')+' · DoD '+f('DoD')})()}</p><div className="checks">{(d.checks??[]).map(c=><div key={c.id}>{c.kind} · {c.result} · {c.text}</div>)}</div></>:<p className="muted">无当前进行中任务</p>}<p className="muted">推荐：{rec??'无'}</p></Card>
+ const detail=useFactoryStore(s=>s.snapshot?.currentTask),entries=useFactoryStore(s=>s.snapshot?.tasks?.items),generated=useFactoryStore(s=>s.snapshot?.generatedAtMs);
+ const active=entries?.find(t=>t.status==='InProgress')??(detail?.status==='InProgress'?detail:undefined);
+ const d=detail?.id===active?.id?detail:active;
+ const checks=detail?.id===d?.id?detail?.checks:undefined;
+ const counts=(kind:string)=>{const a=checks?.filter(c=>c.kind===kind);return a?.length?{yes:a.filter(c=>c.result==='Pass').length,total:a.length}:null;};
+ const dor=counts('DoR'),dod=counts('DoD'),elapsed=d&&generated?Math.max(0,Math.floor((generated-Date.parse(d.createdAt))/1000)):NaN;
+ const duration=Number.isFinite(elapsed)?[Math.floor(elapsed/3600),Math.floor(elapsed/60)%60,elapsed%60].map(n=>String(n).padStart(2,'0')).join(':'):'—';
+ return <section className="panel current-panel"><Name icon="target" title="当前任务" action={d?'详情':undefined} onClick={()=>d&&onOpen(d.id)}/>{d?<div className="spread"><div className="pair"><small title={d.id}>{d.id}</small><span className="tag">{state(d.status)}</span></div><button className="task" title={d.title} onClick={()=>onOpen(d.id)}>{d.title}</button><div className="pair"><em>{d.assignee??'未指派'}</em><span>已用时 <span className="nowrap">{duration}</span></span></div><div className="pair"><span>DoR　{dor?dor.yes+' / '+dor.total:'—'}</span><span>DoD　{dod?dod.yes+' / '+dod.total:'—'}</span></div><div className="track" aria-label={dod?'DoD通过比例':'DoD未定义'}>{dod&&<i className="b" style={{width:percent(dod.yes/dod.total*100)+'%'}}/>}</div></div>:<div className="spread"><p className="muted">无当前进行中任务或数据未取得</p></div>}</section>
 }
 function sum(c:Record<string,Counts>|undefined,key:keyof Counts){const a=c?.gpt?.[key],b=c?.muse?.[key];return typeof a==='number'&&typeof b==='number'?a+b:null;}
 function Communication({open}:{open:()=>void}){
- const comm=useFactoryStore(s=>s.snapshot?.communication);
- const c=comm?.value?.counts;
- return <Card variant="surface" size="2" className="card"><h2>通信指标 <Button size="1" variant="ghost" onClick={open}>近10条</Button></h2><span className="muted">全局 · 本运行实例 · {state(comm?.state)}</span><div className="metrics"><Metric id="published"/><Metric id="delivered"/><Metric id="ack"/><Metric id="pending"/><Metric id="ackPending"/><Metric id="failed"/><Metric id="unknown"/><Metric id="parked"/><Metric id="nudgeDelivered"/></div><p className="muted">Muse→GPT 送达 {c?.gpt?.delivered??'—'} · Unknown {c?.gpt?.unknown??'—'}；GPT→Muse 送达 {c?.muse?.delivered??'—'} · Unknown {c?.muse?.unknown??'—'}</p></Card>
+ const comm=useFactoryStore(s=>s.snapshot?.communication),stale=useFactoryStore(s=>s.stale),delivered=useMetric('delivered'),nudge=useMetric('nudgeDelivered'),failed=useMetric('failed'),unknown=useMetric('unknown'),parked=useMetric('parked');
+ const counts=comm?.state==='off'||comm?.state==='unavailable'?undefined:comm?.value?.counts;
+ const inspect=useContext(OpenDetail);
+ return <section className="panel communication-panel"><Name icon="wave" title="通信指标" action="本次运行" onClick={open}/><div className="spread"><div className="pair"><button className="main-delivered" onClick={()=>inspect({kind:'metric',id:'delivered'})}><small>已确认送达</small><span className="big"><Num value={delivered} format={n=>n.toLocaleString()}/></span></button><div className="mini-placeholder" title="当前快照不提供可靠历史时序"><small>历史趋势不可得</small></div></div><div className="pair direction-count"><span className="g dot">发往 GPT　<Num value={counts?.gpt?.delivered}/></span><span className="p dot">发往 Muse　<Num value={counts?.muse?.delivered}/></span></div><div className="row stats rule">{([{id:'nudgeDelivered',name:'催办送达',value:nudge},{id:'failed',name:'失败尝试',value:failed},{id:'unknown',name:'未知',value:unknown},{id:'parked',name:'隔离',value:parked}] as const).map(m=><button key={m.id} onClick={()=>inspect({kind:'metric',id:m.id})}><small>{m.name}</small><b className={m.id==='failed'&&m.value?'a':''}><Num value={m.value}/></b></button>)}</div>{stale&&<small className="a">数据过期</small>}</div></section>
 }
-function Runtime(){
- const sys=useFactoryStore(s=>s.snapshot?.system),p=useFactoryStore(s=>s.snapshot?.patrol),c=useFactoryStore(s=>s.snapshot?.channel),k=useFactoryStore(s=>s.snapshot?.knowledge),shell=useFactoryStore(s=>s.snapshot?.shell),skill=useFactoryStore(s=>s.snapshot?.skill);
- return <Card variant="surface" size="2" className="card"><h2>运行与系统</h2><div className="metrics two"><Metric id="cpu"/><Metric id="memory"/><Metric id="gptPatrol"/><Metric id="musePatrol"/><Metric id="patrolOk"/><Metric id="patrolFail"/></div><p className="muted">系统 {state(sys?.state)} · 巡检 {state(p?.state)} · Channel {state(c?.state)}</p><p>Shell {state(shell?.state)} · Skill {state(skill?.state)}</p><p>知识：{k?.value?k.value.exists?'已存在':'未找到':state(k?.state)}</p></Card>
+function Runtime({open,openMode}:{open:()=>void;openMode:()=>void}){
+ const sys=useFactoryStore(s=>s.snapshot?.system),ag=useFactoryStore(s=>s.snapshot?.agents),ch=useFactoryStore(s=>s.snapshot?.channel),stale=useFactoryStore(s=>s.stale);
+ const cpu=useMetric('cpu'),mem=useMetric('memory'),inspect=useContext(OpenDetail);
+ const health=(a:{state:string;value:Record<string,Counts>|null}|undefined,key:'agentValid'|'channelOk')=>{const e=eff(a?.state,stale);if(e!=='fresh')return state(e);const g=a?.value?.gpt?.[key],m=a?.value?.muse?.[key];return g===false||m===false?'异常':g===true&&m===true?'正常':'未知';};
+ const session=health(ag,'agentValid'),channel=health(ch,'channelOk');
+ return <section className="panel runtime-panel"><Name icon="cpu" title="运行与系统" action="巡检详情" onClick={open}/><div className="spread">{([{id:'cpu',label:'CPU',value:cpu,c:'b'},{id:'memory',label:'内存',value:mem,c:'p'}] as const).map(x=><button key={x.id} className="meter" onClick={()=>inspect({kind:'metric',id:x.id})}><span>{x.label}</span><div className="track">{x.value!==null&&<i className={x.c} style={{width:percent(x.value)+'%'}}/>}</div><b><Num value={x.value} format={fmt} animate={sys?.state==='fresh'}/></b></button>)}<div className="pair rule"><em>会话巡检</em><span className={'dot '+(session==='正常'?'g':'a')}>{session}</span></div><div className="pair"><em>通道巡检</em><span className={'dot '+(channel==='正常'?'g':'a')}>{channel}</span></div><div className="pair"><em>巡检模式</em><button className="plain" onClick={openMode}>查看详情 ›</button></div></div></section>
+}
+type Recent=Snapshot['recentCommunications'][number];
+type Filter='all'|'gpt-muse'|'muse-gpt'|'exception';
+const messageDirection=(r:Recent):[string,string]=>[r.kind==='nudge'?'PM':r.target==='gpt'?'Muse':r.target==='muse'?'GPT':'未知',r.target==='gpt'?'GPT':r.target==='muse'?'Muse':'未知'];
+const messageState=(r:Recent)=>state(r.state),exception=(r:Recent)=>/unknown|parked|fail/i.test(r.state);
+function MessageDirection({row}:{row:Recent}){const [from,to]=messageDirection(row);const cls=(n:string)=>n==='GPT'?'g':n==='Muse'?'p':'a';return <span className="row direction"><b className={cls(from)}>{from}</b><em>→</em><b className={cls(to)}>{to}</b></span>}
+function MessageStatus({row}:{row:Recent}){return <span className={'dot '+(row.state.toLowerCase()==='delivered'?'g':exception(row)?'a':'muted')}>{messageState(row)}</span>}
+function RecentCommunications({open,onMessage}:{open:()=>void;onMessage:(id:string)=>void}){
+ const recent=useFactoryStore(s=>s.snapshot?.recentCommunications),stale=useFactoryStore(s=>s.stale);
+ const [filter,setFilter]=useState<Filter>('all');
+ const rows=[...new Map((recent??[]).map(r=>[r.id,r])).values()].sort((a,b)=>b.atMs-a.atMs).filter(r=>filter==='all'||filter==='exception'&&exception(r)||filter==='gpt-muse'&&r.kind!=='nudge'&&r.target==='muse'||filter==='muse-gpt'&&r.kind!=='nudge'&&r.target==='gpt').slice(0,4);
+ return <section className="panel log"><h2><Icon name="chat"/>实时通信<div className="tabs" aria-label="通信筛选">{([{id:'all',label:'全部'},{id:'gpt-muse',label:'GPT → Muse'},{id:'muse-gpt',label:'Muse → GPT'},{id:'exception',label:'异常'}] as const).map(f=><button className={filter===f.id?'active':''} key={f.id} aria-pressed={filter===f.id} onClick={()=>setFilter(f.id)}>{f.label}</button>)}</div>{stale&&<small className="a">过期</small>}<button className="more" onClick={open}>全部记录</button></h2><div className="entry head"><span>时间</span><span>通信方向</span><span>消息摘要</span><span>关联任务</span><span>送达状态</span><span/></div><div className="message-rows">{rows.map(r=><button key={r.id} className="entry" onClick={()=>onMessage(r.id)}><span className="muted">{new Date(r.atMs).toLocaleTimeString('zh-CN',{hour12:false})}</span><MessageDirection row={r}/><span title={r.preview}>{r.preview||'—'}</span><span className="muted">—</span><MessageStatus row={r}/><span className="arrow">›</span></button>)}{!rows.length&&<div className="empty-row muted">{recent?'当前筛选暂无通信记录':'通信数据未取得'}</div>}</div></section>
 }
 const sceneNames:Record<SceneId,string>={gpt:'GPT 角色',muse:'Muse 角色',channel:'Message Channel',heartbeat:'Heartbeat','gpt-line':'GPT 侧通信线路','muse-line':'Muse 侧通信线路'};
 const timeText=(ms?:number|null)=>typeof ms==='number'&&Number.isFinite(ms)?new Date(ms).toLocaleString():'—';
@@ -243,7 +243,7 @@ function MetricDetail({selection}:{selection:Selection}){
    facts=<article><h3>{sceneNames[id]}</h3><p>{target==='gpt'?'GPT→Muse':'Muse→GPT'} · 向 Channel 发布 {shown(out?.published)}</p><p>{target==='gpt'?'Muse→GPT':'GPT→Muse'} · 从 Channel 送达 {shown(v?.delivered)} · ACK {shown(v?.ack)}</p><p>Unknown {shown(v?.unknown)} · Parked {shown(v?.parked)} · 待消费 {shown(q?.pending)} · 待 ACK {shown(q?.ackPending)}</p><SampleFact name="通信" sample={snap.communication} stale={stale}/><SampleFact name="消息通道" sample={snap.channel} stale={stale}/></article>;
   }
  }else{
-  facts=<>{(['heartbeat','agents','patrol','channel','communication','system'] as const).map(k=><SampleFact key={k} name={k} sample={snap[k]} stale={stale}/>)}</>;
+  facts=<><h3>通信指标</h3><div className="metrics">{(['published','delivered','ack','pending','ackPending','failed','unknown','parked','nudgeDelivered'] as const).map(id=><Metric key={id} id={id}/>)}</div><h3>巡检与资源</h3><div className="metrics">{(['cpu','memory','gptPatrol','musePatrol','patrolOk','patrolFail'] as const).map(id=><Metric key={id} id={id}/>)}</div>{(['heartbeat','agents','patrol','channel','communication','system','shell','skill','knowledge'] as const).map(k=><SampleFact key={k} name={k} sample={snap[k]} stale={stale}/>)}</>;
  }
  return <>{facts}<h3>本批相关增量事件</h3>{events.length?events.map(e=><article key={e.seq}><strong>{e.seq} · {e.kind}</strong><p>{e.source} → {e.target??'—'}</p><small>{timeText(e.atMs)} · {e.correlationId??'—'} · {e.reasonCode??'—'}</small></article>):<p>本批无相关增量事件</p>}{snap.cursorGap&&<p>事件游标断档，此处不是完整历史。</p>}</>;
 }
@@ -337,13 +337,27 @@ function ClearPending(){
    <p>合计：已清除 {report.clearedTotal} · 保留 {report.retainedTakenTotal} · 剩余 {report.remainingTotal} · 新消息 {report.newAfterCutoffTotal}{report.reason?' · '+report.reason:''}</p></>}
  </section>;
 }
-function Detail({type,task,project,close,selection}:{type:Drawer;task:string;project:string;close:()=>void;selection:Selection}){
+function Detail({type,task,project,close,selection,offset,setOffset,onTask,onMessage,messageId,openList,openTasks}:{type:Drawer;task:string;project:string;close:()=>void;selection:Selection;offset:number;setOffset:(v:number)=>void;onTask:(id:string)=>void;onMessage:(id:string)=>void;messageId:string;openList:()=>void;openTasks:()=>void}){
  const snap=useFactoryStore(s=>s.snapshot),alerts=useFactoryStore(s=>s.snapshot?.alerts),recent=useFactoryStore(s=>s.snapshot?.recentCommunications),d=useFactoryStore(s=>s.snapshot?.currentTask),projects=useFactoryStore(s=>s.snapshot?.projects),stale=useFactoryStore(s=>s.stale);
- if(!type)return null;const p=projects?.find(x=>x.id===project);
- return <aside className="drawer" role="dialog" aria-label="详细信息"><div className="toolbar"><h2>{{task:'任务详情',alerts:'告警',communication:'最近通信',settings:'设置',metric:'指标详情'}[type]}</h2><Badge variant="soft" color={stale?'amber':'green'}>{stale?'数据过期':'实时'}</Badge><Button size="1" variant="soft" color="gray" onClick={close}>关闭</Button></div><p className="muted">快照生成 {snap?new Date(snap.generatedAtMs).toLocaleString():"—"} · 本批事件 {snap?.events.length??"—"}</p><Separator size="4" my="2"/> {type==='alerts'?(!alerts?<p>告警数据未取得</p>:alerts.length?alerts.map((a,i)=><p key={i}>{a}</p>):<p>当前无已记录告警</p>):type==='communication'?(!recent?<p>通信数据未取得</p>:recent.length?recent.map(r=><article key={r.id}><strong>{r.kind==='nudge'?'PM→'+r.target:(r.target==='gpt'?'Muse→GPT':'GPT→Muse')} · {state(r.state)}</strong><p>{r.preview}</p><small>{new Date(r.atMs).toLocaleString()} · {r.reasonCode??r.kind}</small></article>):<p>本运行实例暂无记录</p>):type==='metric'?<MetricDetail selection={selection}/>:type==='settings'?<><p>{p?.name??'未选择项目'}</p><p>{p?.repository}</p><PmSettings/><ClearPending/>{['GPT','Muse'].map(role=>{const prompt=buildInitPrompt(role,p,project);return <div key={role}><h4>{role} 初始化提示词</h4><TextArea readOnly rows={10} style={{width:'100%'}} value={prompt} aria-label={role+' 初始化提示词'}/><Button variant="soft" disabled={!project||!p?.repository} onClick={()=>navigator.clipboard.writeText(prompt).then(()=>alert('已复制 '+role+' INIT 提示词')).catch(()=>alert('复制失败，请手动复制上方正文'))}>复制 {role} 初始化提示词</Button></div>})}</>:d?.id===task?<><h3>{d.id} · {d.title}</h3><p>{d.description}</p><p>{state(d.status)} · {d.assignee??'未指派'} · revision {d.revision}</p><p>分支 {d.branch??'—'} · PR {d.prNumber??'—'}</p>{(d.checks??[]).map(c=><article key={c.id}>{c.kind} · {c.result}<p>{c.text}</p><small>{c.evidence}</small></article>)}</>:<p>等待任务数据</p>}</aside>
+ const dialog=useRef<HTMLDialogElement>(null),opened=!!type;
+ useEffect(()=>{if(!opened||!dialog.current)return;const node=dialog.current,opener=document.activeElement;if(!node.open)node.showModal();return()=>{if(node.open)node.close();if(opener instanceof HTMLElement&&opener.isConnected)opener.focus();};},[opened]);
+ if(!type)return null;
+ const p=projects?.find(x=>x.id===project),rows=[...new Map((recent??[]).map(r=>[r.id,r])).values()].sort((a,b)=>b.atMs-a.atMs),message=rows.find(r=>r.id===messageId);
+ return <dialog ref={dialog} className="drawer" aria-labelledby="drawer-title" onCancel={e=>{e.preventDefault();close();}} onClick={e=>{if(e.target===e.currentTarget&&e.clientX<e.currentTarget.getBoundingClientRect().left)close();}}>
+ <div className="drawer-head"><h2 id="drawer-title">{{task:'任务详情',tasks:'项目任务',alerts:'告警中心',communication:'通信记录',message:'通信详情',settings:'设置',metric:'指标详情'}[type]}</h2><Badge variant="soft" color={stale?'amber':snap?'green':'gray'}>{stale?'数据过期':snap?'实时':'未取得'}</Badge><button className="drawer-close" aria-label="关闭" onClick={close}>×</button></div>
+ <p className="muted">快照生成 {snap?new Date(snap.generatedAtMs).toLocaleString():'—'} · 本批事件 {snap?.events.length??'—'}</p><Separator size="4" my="2"/>
+ {type==='alerts'?(!alerts?<p>告警数据未取得</p>:alerts.length?alerts.map((a,i)=><article key={i}>{a}</article>):<p>当前无已记录告警</p>)
+ :type==='communication'?<><p className="muted">本运行实例 · 当前快照可取得的最近 {rows.length} 条（非完整历史）</p>{!recent?<p>通信数据未取得</p>:rows.length?rows.map(r=><button className="drawer-item" key={r.id} onClick={()=>onMessage(r.id)}><div className="pair"><MessageDirection row={r}/><MessageStatus row={r}/></div><p>{r.preview||'—'}</p><small>{timeText(r.atMs)} · {r.reasonCode??r.kind}</small></button>):<p>本运行实例暂无记录</p>}</>
+ :type==='message'?<>{message?<><article><div className="pair"><em>时间</em>{timeText(message.atMs)}</div><div className="pair"><em>方向</em><MessageDirection row={message}/></div><div className="pair"><em>送达状态</em><MessageStatus row={message}/></div><div className="pair"><em>关联任务</em>—</div><div className="pair"><em>原因</em>{message.reasonCode??'—'}</div><h3>消息摘要</h3><p>{message.preview||'—'}</p><small>现有快照仅提供摘要，不代表完整正文或完整送达过程。</small></article></>:<p>该记录已不在当前快照范围内。</p>}<button className="drawer-item" onClick={openList}>查看通信记录 ›</button></>
+ :type==='tasks'?<><h3>研发指标</h3><div className="metrics">{(['completed','inProgress','pendingTasks','completionRate','completedToday','cancelled','dorOk','dodOk','dorReady','dorNotReady','dorUnspecified'] as const).map(id=><Metric id={id} key={id}/>)}</div><h3>任务列表</h3>{snap?.tasks?.items.map(t=><button key={t.id} className="drawer-item" onClick={()=>onTask(t.id)}><small>{t.id} · {state(t.status)}{t.prNumber?' · PR '+t.prNumber:''}</small><p>{t.title}</p></button>)}{snap?.tasks&&snap.tasks.total>snap.tasks.limit&&<div className="pair"><Button size="1" disabled={offset===0} onClick={()=>setOffset(Math.max(0,offset-snap.tasks!.limit))}>上一页</Button><small>{snap.tasks.offset+1}–{snap.tasks.offset+snap.tasks.items.length} / {snap.tasks.total}</small><Button size="1" disabled={offset+snap.tasks.limit>=snap.tasks.total} onClick={()=>setOffset(offset+snap.tasks!.limit)}>下一页</Button></div>}</>
+ :type==='metric'?<MetricDetail selection={selection}/>
+ :type==='settings'?<><p>{p?.name??'未选择项目'}</p><p>{p?.repository}</p><PmSettings/><ClearPending/>{['GPT','Muse'].map(role=>{const prompt=buildInitPrompt(role,p,project);return <div key={role}><h4>{role} 初始化提示词</h4><TextArea readOnly rows={10} style={{width:'100%'}} value={prompt} aria-label={role+' 初始化提示词'}/><Button variant="soft" disabled={!project||!p?.repository} onClick={()=>navigator.clipboard.writeText(prompt).then(()=>alert('已复制 '+role+' INIT 提示词')).catch(()=>alert('复制失败，请手动复制上方正文'))}>复制 {role} 初始化提示词</Button></div>})}</>
+ :d?.id===task?<><h3>{d.id} · {d.title}</h3><p>{d.description}</p><p>{state(d.status)} · {d.assignee??'未指派'} · revision {d.revision}</p><p>分支 {d.branch??'—'} · PR {d.prNumber??'—'}</p><p>阻塞：{d.blocker??'无已记录阻塞'}</p>{(d.checks??[]).map(c=><article key={c.id}>{c.kind} · {c.result}<p>{c.text}</p><small>{c.evidence}</small></article>)}<button className="drawer-item" onClick={openTasks}>查看全部任务 ›</button></>:<p>等待任务数据</p>}
+ </dialog>
 }
+function Clock(){const [now,setNow]=useState('—');useEffect(()=>{const tick=()=>setNow(new Date().toLocaleTimeString('zh-CN',{hour12:false}));tick();const t=setInterval(tick,1000);return()=>clearInterval(t);},[]);return <time>{now}</time>}
 export default function Factory(){
- const [project,setProject]=useState(''),[task,setTask]=useState(''),[offset,setOffset]=useState(0),[drawer,setDrawer]=useState<Drawer>(null),[selection,setSelection]=useState<Selection>({kind:'overview'});
+ const [project,setProject]=useState(''),[task,setTask]=useState(''),[offset,setOffset]=useState(0),[drawer,setDrawer]=useState<Drawer>(null),[selection,setSelection]=useState<Selection>({kind:'overview'}),[messageId,setMessageId]=useState('');
  const projects=useFactoryStore(s=>s.snapshot?.projects),stale=useFactoryStore(s=>s.stale),alertCount=useFactoryStore(s=>s.snapshot?.alerts.length);
  const select=useCallback((id:string)=>{useFactoryStore.getState().clearProject();setProject(id);setTask('');setOffset(0);if(id)try{localStorage.setItem('bridge.factory.project',id)}catch{}},[]);
  const clearTask=useCallback(()=>setTask(''),[]);
@@ -351,11 +365,9 @@ export default function Factory(){
  const openMetric=useCallback((s:Selection)=>{setSelection(s);setDrawer('metric');},[]);
  const onTask=(id:string)=>{setTask(id);setDrawer('task');};
  const close=()=>{setDrawer(null);setTask('');};
- return <OpenDetail.Provider value={openMetric}><main className="factory"><style>{`
- .factory{--bridge-bg:#08131F;--bridge-panel:#102234;--bridge-drawer:#0D1E31;--bridge-border:var(--gray-a6,#274057);--bridge-text:var(--gray-12,#E6EDF5);--bridge-muted:var(--gray-11,#A3B5C7);--bridge-accent:var(--accent-9,#53b5ff);--bridge-hover:var(--gray-a3,#17324D);min-height:100vh;background:var(--bridge-bg);color:var(--bridge-text);font:14px "PingFang SC","Microsoft YaHei","Noto Sans CJK SC",-apple-system,system-ui;padding:10px 16px;box-sizing:border-box}
- .factory *{box-sizing:border-box}.factory button:not(.rt-Button):not(.block){font:inherit;color:var(--bridge-text);background:var(--bridge-panel);border:1px solid var(--bridge-border);border-radius:6px;padding:5px 10px;cursor:pointer}.factory button:not(.rt-Button):not(.block):hover{background:var(--bridge-hover)}.factory button:focus-visible{outline:2px solid var(--bridge-accent);outline-offset:2px}.factory button:disabled{opacity:.45;cursor:default}
- .header,.toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.header{margin-bottom:8px}.header h1{font-size:22px;font-weight:700;margin:0 auto 0 0}
- .grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}.card{min-width:0;background:var(--bridge-panel);border:1px solid var(--bridge-border);border-radius:10px;padding:8px 12px;min-height:200px;box-shadow:none}.card h2,.drawer h2{font-size:16px;font-weight:600;margin:0 0 8px;display:flex;align-items:center;justify-content:space-between;gap:8px}.card h2 .num{font-size:17px}.muted,.legend,small{color:var(--bridge-muted);font-size:12px}.metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}.metrics.two{grid-template-columns:repeat(2,minmax(0,1fr))}.metric{display:flex;flex-direction:column;gap:2px;min-width:0}.factory .metric{background:transparent;border:1px solid transparent;text-align:left;padding:3px;align-items:flex-start}.factory .metric{height:auto;justify-content:flex-start}.factory .metric:hover,.factory .metric:focus-visible{border-color:var(--bridge-accent);background:var(--bridge-hover)}.metric>span:first-child{font-size:12px;color:var(--bridge-muted)}.scene-hit{cursor:pointer}.scene-hit:hover,.scene-hit:focus{stroke:#53b5ff;stroke-width:2;outline:none}.num{display:inline-block;font-variant-numeric:tabular-nums;font-size:26px;font-weight:700;line-height:1.2;color:var(--bridge-text)}.num>span{display:inline-block}.toolbar .num{font-size:14px}.blocks{display:grid;align-content:end;gap:5px;min-height:120px;max-height:220px;overflow:auto}.factory .blocks .block{display:flex;align-items:center;justify-content:center;width:100%;font-size:11px;font-weight:700;line-height:1;white-space:nowrap;overflow:hidden;color:#fff;aspect-ratio:1;min-width:0;max-height:42px;padding:0;border:0;border-radius:4px;cursor:pointer}.factory .blocks .block.Completed{background:#15803D}.factory .blocks .block.InProgress{background:#2563EB}.factory .blocks .block.Pending{background:#94a3b8}.factory .blocks .block.Cancelled{background:#64748B}.factory .blocks .block.Recommended{background:#7c3aed}.factory .blocks .block:hover{filter:brightness(1.18)}.legend{margin-top:8px}.scene{background:radial-gradient(ellipse at 50% 45%,#173f68,#0a1c30 75%);color:#e5eff9;border-color:#254762}.scene h2{color:#e5eff9}.scene .muted{color:#a3b7ca}.scene .num{color:#ffd36a}.bl-rot{transform-origin:0 0;animation:blrot 40s linear infinite}.bl-sweep{transform-origin:0 0;animation:blrot 5s linear infinite}.bl-pulse{animation:blpulse 5s linear infinite}@keyframes blrot{to{transform:rotate(360deg)}}@keyframes blpulse{0%{opacity:.9}100%{opacity:0}}.scene svg{width:100%;display:block}.quiet{font-size:12px!important}.checks{max-height:120px;overflow:auto;font-size:12px;color:var(--bridge-muted)}.tasklink{text-align:left;justify-content:flex-start;white-space:normal;height:auto}.drawer{position:fixed;inset:0 0 0 auto;width:min(440px,95vw);padding:16px;background:var(--bridge-drawer);color:var(--bridge-text);border-left:1px solid var(--bridge-border);box-shadow:-10px 0 40px #0003;z-index:5;overflow:auto}.drawer article{background:var(--gray-a2);border:1px solid var(--bridge-border);border-radius:10px;padding:12px;margin:10px 0;overflow-wrap:anywhere}.drawer .toolbar{justify-content:space-between;position:sticky;top:-16px;background:var(--bridge-drawer);padding:10px 0 6px;z-index:1}.drawer .toolbar h2{margin:0}.drawer p{overflow-wrap:anywhere}.electric{pointer-events:none;stroke-dasharray:22 78;animation:flow .45s linear both;filter:drop-shadow(0 0 5px currentColor)}@keyframes flow{from{stroke-dashoffset:100;opacity:0}20%{opacity:1}to{stroke-dashoffset:0;opacity:0}}@keyframes bu{0%{transform:scaleY(.92)}40%{transform:translateY(-8px)}70%{transform:translateY(2px)}100%{transform:none}}@keyframes bd{0%{transform:none}40%{transform:translateY(5px)}100%{transform:none}}.bounce-up{animation:bu .42s ease}.bounce-down{animation:bd .42s ease}@media(max-width:980px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))}}@media(max-width:650px){.grid{grid-template-columns:1fr}.factory{padding:8px}}.block{transition:transform .15s}.block:hover{transform:translateY(-2px) scale(1.06)}.drawer .rt-Button{margin:4px 6px 4px 0}.drawer .rt-TextAreaRoot{width:100%}.drawer fieldset{border:1px solid var(--bridge-border);border-radius:10px;padding:8px 12px;margin:10px 0}.drawer label{display:flex;align-items:center;gap:8px;cursor:pointer}.drawer code{color:#7dd3fc}@media(prefers-reduced-motion:reduce){.bounce-up,.bounce-down{animation:none}.electric{display:none}}
- `}</style><header className="header"><h1>Bridge 数字工厂</h1><Select.Root value={project||undefined} onValueChange={select}><Select.Trigger aria-label="项目" placeholder="选择项目"/><Select.Content>{projects?.map(p=><Select.Item key={p.id} value={p.id}>{p.name}</Select.Item>)}</Select.Content></Select.Root><Badge variant="soft" color={stale?'amber':projects?'green':'gray'}>{stale?'数据过期':projects?'快照已连接':'加载中'}</Badge><Button variant="soft" color="gray" onClick={()=>setDrawer('alerts')}>告警 {alertCount??'—'}</Button><Button variant="soft" color="gray" onClick={()=>openMetric({kind:'overview'})}>指标详情</Button><Button variant="soft" color="gray" onClick={()=>setDrawer('settings')}>设置</Button></header><div className="grid"><Tasks onTask={onTask} offset={offset} setOffset={setOffset}/><Scene open={()=>setDrawer('communication')}/><Research/><Current onOpen={onTask}/><Communication open={()=>setDrawer('communication')}/><Runtime/></div><Detail selection={selection} type={drawer} project={project} task={task} close={close}/></main></OpenDetail.Provider>
+ const onMessage=(id:string)=>{setMessageId(id);setDrawer('message');};
+ const openTasks=()=>{setTask('');setDrawer('tasks');};
+ const openList=()=>setDrawer('communication');
+ const toggleFull=async()=>{try{if(document.fullscreenElement)await document.exitFullscreen();else await document.documentElement.requestFullscreen();}catch{alert('当前环境不支持全屏，请使用浏览器的全屏功能。');}};
+ return <OpenDetail.Provider value={openMetric}><div className="factory"><header className="header"><div className="row brand-wrap"><svg className="logo" viewBox="0 0 48 42" aria-hidden="true"><defs><linearGradient id="factory-logo-blue"><stop stopColor="#52edfa"/><stop offset="1" stopColor="#4077ff"/></linearGradient></defs><path fill="none" stroke="url(#factory-logo-blue)" strokeWidth="4" d="M3 34V17L14 8v26M34 34V8l11 9v17M0 26H48M14 10Q24 30 34 10M24 20v6"/></svg><div className="brand">Bridge <small>2.0</small></div></div><strong>数字工厂</strong><Select.Root value={project||undefined} onValueChange={select}><Select.Trigger className="project" aria-label="项目" placeholder="选择项目"/><Select.Content>{projects?.map(p=><Select.Item key={p.id} value={p.id}>{p.name}</Select.Item>)}</Select.Content></Select.Root><small className={'push '+(stale?'a':'muted')}>{stale?'数据过期':projects?'快照已连接':'加载中'}</small><Clock/><button title="告警" className="header-icon" aria-label={'告警 '+(alertCount??'未知')} onClick={()=>setDrawer('alerts')}><Icon name="bell"/>{!!alertCount&&<sup/>}</button><button title="设置" className="header-icon" aria-label="设置" onClick={()=>setDrawer('settings')}><Icon name="gear"/></button><button title="全屏" className="header-icon" aria-label="切换全屏" onClick={toggleFull}><Icon name="full"/></button></header><main className="factory-grid"><Tasks onTask={onTask} open={openTasks}/><Scene/><Communication open={()=>openMetric({kind:'overview'})}/><Current onOpen={onTask}/><Runtime open={()=>openMetric({kind:'overview'})} openMode={()=>setDrawer('settings')}/><RecentCommunications open={openList} onMessage={onMessage}/></main><Detail selection={selection} type={drawer} project={project} task={task} close={close} offset={offset} setOffset={setOffset} onTask={onTask} onMessage={onMessage} messageId={messageId} openList={openList} openTasks={openTasks}/></div></OpenDetail.Provider>
 }
-

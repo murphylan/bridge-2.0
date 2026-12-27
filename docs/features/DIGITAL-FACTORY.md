@@ -233,3 +233,10 @@ Murphy 在 PR50 后明确要求 Web 采用 1.0 原有样式、风格、字体、
 ## 14. 最终中央图局部修订（Murphy，2026-12-28）
 
 用户最后裁决：中央图以当前已部署 Web 的 1.0 延续版 SVG 为视觉基础，不使用 §13 原型机器人/立方体。去掉 Murphy 节点及其线路；GPT 左、Muse 右、Rust PM/Message Channel 居中、Heartbeat 下，沿用当前平台、人物图标、网格、环、通道标签、Heartbeat卡片的图元及颜色；适配至原型中间宽面板，四指标条保持原型布局。GPT→PM 发布、PM→目标投递、目标→PM 送达/ACK、催办/失败颜色区分；实际 Heartbeat→PM 心跳及真实 Agent 巡检事件分别点亮对应线路，有限播放、不在静置时假造消息；断连停止事件动效，状态按真实快照。节点/线路/Heartbeat 打开现有详情，移除 Murphy 不代表改变用户产品负责人权责。其余 §13 原型的字体、配色、页面布局、底部满宽实时通信及抽屉等仍严格保留。用户明确授权 GPT 直接实施 Web 独立 PR，Muse 执行独立测试和部署验收；不包含生产切换授权。
+
+
+## 15. 中央图最终源码交付（Murphy）
+
+以用户直接提供的 `Bridge-2.0-UI-Network(1).zip` 为最终中央图视觉及电流源码，替代 §14 手工适配版本；其余 §13/§14 不变。原始 `index.html`、`bridge-flow.mjs`、`bridge-flow.d.mts` 留存于 `docs/references/bridge-2.0-ui-network/`（HTML SHA-256 `dfe462e9e341643fe9180e6a3d1157c978ce8d7e11f1d9d7af55c6461972d94d`）。不公开交接文件中的私有预览链接。
+
+原样移植 SVG 700×350、GPT 左/Muse 右/Rust PM 与 Message Channel 居中/Heartbeat 下，保留几何、图元、色彩、辉光与点击详情。原始模块 `connectBridgeFlow` 连接现有 Zustand pulses 订阅；实际发布/投递/确认/催办/异常及巡检事件按源角色/目标、状态和方向有限播放，Heartbeat 依最终源码中央至下方线路；加入真实巡检类型与 stale 初始状态适配、明确无填充，去除原型回放按钮和旧电流层。无事件不播、过期和 epoch 重置停止播放，支持 reduced motion。保留 Number Bounce 与主屏真实数据/全宽实时通信。沿用 §13.3 实机验收，不授权生产切换。

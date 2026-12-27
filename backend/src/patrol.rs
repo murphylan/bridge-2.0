@@ -296,6 +296,22 @@ mod tests {
         assert!(p.new_frames(Agent::Gpt, &cur).is_empty());
     }
     #[test]
+    fn a06_gap_ambiguous_publishes_nothing() {
+        // D01/D02 counterexample: seen [A,B,C], shrunk window [A,B]
+        let mut p = Patrol::new();
+        let hist = vec![
+            turn("BRIDGE-BEGIN-MUSE\nA\nBRIDGE-END-MUSE"),
+            turn("BRIDGE-BEGIN-MUSE\nB\nBRIDGE-END-MUSE"),
+            turn("BRIDGE-BEGIN-MUSE\nC\nBRIDGE-END-MUSE"),
+        ];
+        p.init_baseline(&hist, &[]);
+        let shrunk = vec![
+            turn("BRIDGE-BEGIN-MUSE\nA\nBRIDGE-END-MUSE"),
+            turn("BRIDGE-BEGIN-MUSE\nB\nBRIDGE-END-MUSE"),
+        ];
+        assert!(p.new_frames(Agent::Gpt, &shrunk).is_empty());
+    }
+    #[test]
     fn idle_timing_state_transitions() {
         let mut s = Snapshot::default();
         s.observe(vec![turn("hi")], 0);

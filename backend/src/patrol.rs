@@ -179,9 +179,18 @@ impl Patrol {
                 h = h.wrapping_mul(0x100000001b3);
             }
             let msg_id = format!("{}-{:016x}", agent.subject(), h);
-            // F02: pending intent checkpoint before publish
-            let ckpt = std::env::temp_dir().join(format!("bridge2-patrol-{}.json", agent.subject()));
-            let _ = std::fs::write(&ckpt, format!("{{\"msgId\":\"{}\",\"body\":{:?}}}", msg_id, body));
+            // F02: atomic pending-intent checkpoint in data_dir
+            let data_dir = std::env::var("BRIDGE_DATA_DIR").unwrap_or_else(|_| {
+                format!("{}/.bridge-2.0", std::env::var("HOME").unwrap_or_default())
+            });
+            let ckpt = std::path::Path::new(&data_dir)
+                .join(format!("patrol-{}-pending.json", agent.subject()));
+            let tmp = ckpt.with_extension("tmp");
+            if std::fs::write(&tmp, format!("{{\"msgId\":\"{}\",\"body\":{:?}}}", msg_id, body)).is_err()
+                || std::fs::rename(&tmp, &ckpt).is_err() {
+                eprintln!("patrol checkpoint failed source={}", agent.subject());
+                break;
+            }
             let frame = body.clone();
             match ch.publish_with_id(agent.other().subject(), &frame, agent.subject(), &msg_id).await {
                 Ok(duplicate) => {

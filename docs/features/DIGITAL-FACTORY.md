@@ -267,6 +267,8 @@ Murphy 在 PR50 后明确要求 Web 采用 1.0 原有样式、风格、字体、
 ### 17.1 动态任务与 PR
 数字工厂不是固定任务清单。用户聊天提出的已授权新独立目标按 TASK-MANAGEMENT §3.1 登记，统一 5 秒有效 snapshot/list/metrics 反映真实总数、新增方块与状态，不用固定26/28个方块或预造任务；在固定容器内继续自适应，超容量通过已有分页抽屉访问。小方块可无常驻文字，悬停/键盘及点击展示真实 taskId、标题、状态及已有 PR，任务 ID 与 PR 不混淆。当前任务卡读取同一个真实 currentTask 详情，显示实际 assignee、当前 PR、DoR/DoD 通过数/总数和已有耗时；已定义但无通过显示0/总数，未登记/未取得分别明示。PR仅在有真实 prNumber 及项目仓库时提供安全链接。新任务登记、实际接管、检查结果、完成以 API/SQLite 为准，不以动画、通信或 PR 合并自动推断。
 
+**0113 事实投影补齐（GPT 终审，2026-12-28）**：现有 `api::factory_snapshot` 在指定 `taskId` 时将所选任务详情填入旧 `currentTask`（§9.3 兼容语义），不能让查看历史任务改变 `当前任务` 卡。复用原 `Factory::list(status=InProgress,limit=1,offset=0)` + `get` 查询，保持原优先级排序；同一个 snapshot 兼容新增 `activeTask: TaskDetail|null`，不依赖 `taskId` 或列表分页，永远只表示真实当前进行中任务。未指定 taskId 时复用 activeTask 作为旧 currentTask；指定 taskId 时旧 currentTask 仍为所选详情，ID 相同时复用查询结果。前端 Current 仅消费 activeTask，旧后端不提供该字段时仅在未指定 taskId 的有效快照中使用确认 InProgress 的旧 currentTask，否则明确不可得，绝不拿点击任务/分页首项冒充。任务详情仍使用 currentTask 匹配请求 ID。保持同一轮询、同一 API、既有查询/权限/错误边界和排序，不新增调度/服务/独立请求。OpenAPI/TS 契约同步兼容扩展。验收：当前进行中 A，点击已完成 B（含不同 PR/DoR/DoD）及翻页，卡仍显示 A、抽屉显示 B；实际切换至 C 后按有效快照更新，零进行中显示无当前任务。通信若没有可验证关联字段，标记“关联不可得”，区别于明确未关联；不按文本/当前任务猜测，不在本 PR 引入通信关联写入机制。
+
 ### 17.2 任务详情抽屉
 点击任意任务按真实 taskId/项目读取同一 TaskDetail；完整显示任务描述（需求、目标、范围、设计引用）、负责人、状态、优先级、里程碑、实际分支/PR、创建/更新时间及可证明耗时、阻塞/处置说明、DoR/DoD 分组、结果及证据链接。安全 Markdown 支持段落、标题、列表、引用与代码块，不插入任意 HTML/脚本；抽屉独立滚动。无定义或缺详情不造数据，Agent 按已有正式设计补录缺失 description/checks，保持历史状态，禁止补造 PASS。全站字重上限400，当前任务标题1.05em；保留既有布局、字号层级和 Number Bounce。
 

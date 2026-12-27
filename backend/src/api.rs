@@ -588,6 +588,6 @@ pub fn router(state: ApiState) -> Router {
         .with_state(state)
 }
 
-async fn pm_get()->Response{let saved=crate::config::Config::load_effective().ok().and_then(|c|c.services.nudge_enabled);let eff=std::env::var("BRIDGE_PM_NUDGE").ok().map(|v|v=="1");Json(json!({"savedNudgeEnabled":saved,"effectiveNudgeEnabled":eff,"restartRequired":saved!=eff,"available":saved.is_some()})).into_response()}
+async fn pm_get()->Response{let saved=crate::config::Config::load_effective().ok().and_then(|c|c.services.nudge_enabled);let eff=if std::env::var("BRIDGE_RUNTIME").ok().as_deref()==Some("1"){std::env::var("BRIDGE_PM_NUDGE").ok().and_then(|v|match v.as_str(){"1"=>Some(true),"0"=>Some(false),_=>None})}else{None};Json(json!({"savedNudgeEnabled":saved,"effectiveNudgeEnabled":eff,"restartRequired":saved!=eff,"available":saved.is_some()})).into_response()}
 #[derive(Deserialize)]#[serde(rename_all="camelCase",deny_unknown_fields)]struct PmPatch{nudge_enabled:bool}
 async fn pm_patch(Json(b):Json<PmPatch>)->Response{match crate::config::save_nudge_enabled(b.nudge_enabled){Ok(v)=>{let eff=std::env::var("BRIDGE_PM_NUDGE").ok().map(|x|x=="1");Json(json!({"savedNudgeEnabled":v,"effectiveNudgeEnabled":eff,"restartRequired":Some(v)!=eff,"available":true})).into_response()}Err(_)=>(StatusCode::BAD_REQUEST,Json(json!({"title":"invalid"}))).into_response()}}

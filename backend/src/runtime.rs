@@ -433,6 +433,9 @@ impl Runtime {
                 let mut patrol = Patrol::new();
                 let mut pending_read: Option<tokio::task::JoinHandle<Result<Vec<Turn>, String>>> =
                     None;
+                let mut pending_watch: Option<
+                    tokio::task::JoinHandle<crate::gpt_adapter::AdapterState>,
+                > = None;
                 let mut rx = hb.subscribe().expect("heartbeat");
                 let mut done = 0usize;
                 loop {
@@ -445,6 +448,11 @@ impl Runtime {
                     }
                     done += 1;
                     let cycle_start = std::time::Instant::now();
+                    if agent == Agent::Muse {
+                        // Old state unusable from before this cycle's
+                        // history read until the new watch sample.
+                        snap.lock().unwrap().mark_state_pending();
+                    }
                     if pending_read.as_ref().is_some_and(|h| h.is_finished()) {
                         pending_read = None;
                     }
@@ -485,24 +493,35 @@ impl Runtime {
                         // sharing this cycle's 5s budget with history:
                         // no cross-cycle overlap, forwarding first.
                         // Until it lands the old state is unusable.
-                        snap.lock().unwrap().mark_state_pending();
                         let remaining = Duration::from_secs(5)
                             .saturating_sub(cycle_start.elapsed());
-                        let state = if remaining.is_zero() {
+                        if pending_watch.as_ref().is_some_and(|h| h.is_finished()) {
+                            pending_watch = None;
+                        }
+                        let state = if remaining < Duration::from_secs(1)
+                            || pending_watch.is_some()
+                        {
+                            // Insufficient budget or previous watch
+                            // still running: Unknown, no overlap.
                             crate::gpt_adapter::AdapterState::Unknown
                         } else {
                             let m = muse.clone();
                             let budget = remaining.as_secs();
-                            tokio::time::timeout(
-                                remaining,
+                            let mut watch_handle =
                                 tokio::task::spawn_blocking(move || {
                                     m.watch_state(budget)
-                                }),
-                            )
-                            .await
-                            .ok()
-                            .and_then(|r| r.ok())
-                            .unwrap_or(crate::gpt_adapter::AdapterState::Unknown)
+                                });
+                            match tokio::time::timeout(remaining, &mut watch_handle)
+                                .await
+                            {
+                                Ok(Ok(s)) => s,
+                                _ => {
+                                    if !watch_handle.is_finished() {
+                                        pending_watch = Some(watch_handle);
+                                    }
+                                    crate::gpt_adapter::AdapterState::Unknown
+                                }
+                            }
                         };
                         snap.lock().unwrap().observe_state(state, now_ms());
                     }

@@ -192,6 +192,7 @@ impl MuseAdapter {
 pub fn parse_watch_state(raw: &str) -> AdapterState {
     let mut task: Option<String> = None;
     let mut agent_online = false;
+    let mut agent_other = false;
     let mut conflict = false;
     for line in raw.lines() {
         if line.trim().is_empty() {
@@ -209,12 +210,16 @@ pub fn parse_watch_state(raw: &str) -> AdapterState {
                 task = Some(s);
             }
             Some("agent.status") => {
-                agent_online = v["activity_text"].as_str() == Some("online");
+                if v["activity_text"].as_str() == Some("online") {
+                    agent_online = true;
+                } else {
+                    agent_other = true;
+                }
             }
             _ => {}
         }
     }
-    if conflict {
+    if conflict || (agent_online && agent_other) {
         return AdapterState::Unknown;
     }
     match task.as_deref() {
@@ -271,6 +276,8 @@ mod tests {
         let no_agent = "{\"event\":\"task.status\",\"status\":\"completed\"}";
         assert_eq!(parse_watch_state(no_agent), AdapterState::Unknown);
         assert_eq!(parse_watch_state("not json"), AdapterState::Unknown);
+        let agent_conflict = "{\"event\":\"agent.status\",\"activity_text\":\"online\"}\n{\"event\":\"agent.status\",\"activity_text\":\"Waiting\"}\n{\"event\":\"task.status\",\"status\":\"completed\"}";
+        assert_eq!(parse_watch_state(agent_conflict), AdapterState::Unknown);
     }
     #[test]
     fn identity_failed() {

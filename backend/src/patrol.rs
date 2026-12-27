@@ -112,9 +112,18 @@ impl Patrol {
         }
     }
     fn frames(from: Agent, turns: &[Turn]) -> Vec<String> {
+        // F01: role-aware context keys (1.0 align/keys adaptation):
+        // only agent-role turns produce, keyed by role+position.
         turns
             .iter()
-            .flat_map(|t| parse_frames(&t.text, from.marker()))
+            .enumerate()
+            .flat_map(|(i, t)| {
+                let marker = from.marker();
+                parse_frames(&t.text, marker)
+                    .into_iter()
+                    .enumerate()
+                    .map(move |(j, f)| format!("{}:{}:{}:{}", t.role, i, j, f))
+            })
             .collect()
     }
     pub fn init_baseline(&mut self, gpt: &[Turn], muse: &[Turn]) {
@@ -179,13 +188,21 @@ impl Patrol {
                 h = h.wrapping_mul(0x100000001b3);
             }
             let msg_id = format!("{}-{:016x}", agent.subject(), h);
-            if ch.publish_with_id(agent.other().subject(), &body, agent.subject(), &msg_id).await.is_ok() {
+            // F02: pending intent checkpoint before publish
+            let ckpt = std::env::temp_dir().join(format!("bridge2-patrol-{}.json", agent.subject()));
+            let _ = std::fs::write(&ckpt, format!("{{\"msgId\":\"{}\",\"body\":{:?}}}", msg_id, body));
+            let frame = body.rsplit(':').next().unwrap_or(&body).to_string();
+            match ch.publish_with_id(agent.other().subject(), &frame, agent.subject(), &msg_id).await {
+                Ok(duplicate) => {
+                    if !duplicate { published += 1; }
                 self.advance(agent, &body);
-                published += 1;
-            } else {
+                    let _ = std::fs::remove_file(&ckpt);
+                }
+                Err(_) => {
                 crate::telemetry::record("publish_fail", agent.subject(), Some(agent.other().subject()), None, Some("publish_failed"));
                 eprintln!("patrol publish failed source={}", agent.subject());
                 break;
+                }
             }
         }
         published

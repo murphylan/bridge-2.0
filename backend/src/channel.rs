@@ -179,22 +179,8 @@ impl Channel {
         body: &str,
         source: &str,
         msg_id: &str,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let source = source.to_string();
-        let mut headers = async_nats::HeaderMap::new();
-        headers.insert("Nats-Msg-Id", msg_id);
-        tokio::time::timeout(NET_LIMIT, async {
-            let ack = self.js
-                .publish_with_headers(format!("agent.{target}"), headers, body.to_string().into())
-                .await?
-                .await?;
-            let id = format!("{target}:{}", ack.sequence);
-            crate::telemetry::record("published", &source, Some(target), Some(&id), None);
-            Ok::<_, Box<dyn std::error::Error>>(())
-        })
-        .await
-        .map_err(|_| "publish timeout")??;
-        Ok(())
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        self.publish_inner(target, body, source, Some(msg_id)).await
     }
     pub async fn publish_from(
         &self,
@@ -202,19 +188,34 @@ impl Channel {
         body: &str,
         source: &str,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        self.publish_inner(target, body, source, None).await.map(|_| ())
+    }
+    async fn publish_inner(
+        &self,
+        target: &str,
+        body: &str,
+        source: &str,
+        msg_id: Option<&str>,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
         let source = source.to_string();
-        tokio::time::timeout(NET_LIMIT, async {
+        let mut headers = async_nats::HeaderMap::new();
+        if let Some(id) = msg_id {
+            headers.insert("Nats-Msg-Id", id);
+        }
+        let duplicate = tokio::time::timeout(NET_LIMIT, async {
             let ack = self.js
-                .publish(format!("agent.{target}"), body.to_string().into())
+                .publish_with_headers(format!("agent.{target}"), headers, body.to_string().into())
                 .await?
                 .await?;
-            let id = format!("{target}:{}", ack.sequence);
-            crate::telemetry::record("published", &source, Some(target), Some(&id), None);
-            Ok::<_, Box<dyn std::error::Error>>(())
+            if !ack.duplicate {
+                let id = format!("{target}:{}", ack.sequence);
+                crate::telemetry::record("published", &source, Some(target), Some(&id), None);
+            }
+            Ok::<_, Box<dyn std::error::Error>>(ack.duplicate)
         })
         .await
         .map_err(|_| "publish timeout")??;
-        Ok(())
+        Ok(duplicate)
     }
     pub async fn consumer(
         &self,

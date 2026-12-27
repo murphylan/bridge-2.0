@@ -167,13 +167,26 @@ impl Channel {
         target: &str,
         body: &str,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        self.publish_from(target, body, if target == "gpt" { "muse" } else { "gpt" })
+            .await
+    }
+    /// Publish with an explicit source. Tool receipts use
+    /// "executor" so they are never recorded as the peer Agent's
+    /// speech. Ok means broker PubAck (queued), not Agent delivery.
+    pub async fn publish_from(
+        &self,
+        target: &str,
+        body: &str,
+        source: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let source = source.to_string();
         tokio::time::timeout(NET_LIMIT, async {
             let ack = self.js
                 .publish(format!("agent.{target}"), body.to_string().into())
                 .await?
                 .await?;
             let id = format!("{target}:{}", ack.sequence);
-            crate::telemetry::record("published", if target == "gpt" { "muse" } else { "gpt" }, Some(target), Some(&id), None);
+            crate::telemetry::record("published", &source, Some(target), Some(&id), None);
             Ok::<_, Box<dyn std::error::Error>>(())
         })
         .await

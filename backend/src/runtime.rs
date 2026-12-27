@@ -198,6 +198,11 @@ fn observe_delivery(id: &str, state: &str, reason: Option<&str>) {
         }
     }
 }
+/// Tool receipts are not peer-Agent speech: delivering one must
+/// not make the receiver an awaiting-reply nudge object.
+fn is_shell_receipt(body: &str) -> bool {
+    body.starts_with("[Bridge Shell Executor] requestId=")
+}
 pub struct Runtime {
     states: Mutex<HashMap<String, State>>,
     state_file: PathBuf,
@@ -916,7 +921,9 @@ impl Runtime {
                         return DeliverResult::Error("persist_delivered".into());
                     }
                     eprintln!("deliver {target} seq={seq} outcome Delivered reconciled");
-                    self.note_delivered(target);
+                    if !is_shell_receipt(&body) {
+                        self.note_delivered(target);
+                    }
                     if Self::ack(&msg, target, &id).await {
                         self.commit(&id, None);
                         DeliverResult::Done
@@ -1016,7 +1023,9 @@ impl Runtime {
                 match outcome {
                     SendOutcome::Delivered(reason) => {
                         eprintln!("deliver {target} seq={seq} outcome Delivered {reason}");
-                        self.note_delivered(target);
+                        if !is_shell_receipt(&body) {
+                            self.note_delivered(target);
+                        }
                         if !self.commit(&id, Some(State::Delivered)) {
                             return DeliverResult::Error("persist_delivered".into());
                         }

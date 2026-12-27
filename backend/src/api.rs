@@ -24,6 +24,8 @@ pub struct ApiState {
     pub channel:
         std::sync::Arc<std::sync::RwLock<Option<std::sync::Arc<crate::channel::Channel>>>>,
     pub runtime: Option<std::sync::Arc<crate::runtime::Runtime>>,
+    /// Issue44: shell execution gate (concurrency + shutdown).
+    pub shell: std::sync::Arc<crate::executor::ShellService>,
 }
 
 #[derive(OpenApi)]
@@ -40,7 +42,9 @@ pub struct ApiState {
         factory_snapshot,
         pm_get,
         pm_patch,
-        clear_pending
+        clear_pending,
+        shell_create,
+        shell_get
     ),
     components(schemas(
         Problem,
@@ -67,6 +71,8 @@ pub struct ApiState {
         PmPatch,
         PmStatus,
         ClearRequest,
+        ShellCreateRequest,
+        ShellExecution,
         crate::channel::ClearReport,
         crate::channel::ClearDirection
     )),
@@ -578,7 +584,7 @@ async fn factory_snapshot(
   "patrol":agents,
   "channel":channel,
   "communication":comm,
-  "shell":sample("unavailable",None,"executor",serde_json::Value::Null),
+  "shell":shell_sample(&st, now).await,
   "skill":sample("unavailable",None,"skill",serde_json::Value::Null),
   "knowledge":knowledge,
   "system":sys,"alerts":alerts,"events":events,"recentCommunications":recent,
@@ -596,6 +602,8 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/factory/snapshot", get(factory_snapshot))
         .route("/api/v1/settings/pm", get(pm_get).patch(pm_patch))
         .route("/api/v1/channel/clear-pending", post(clear_pending))
+        .route("/api/v1/shell/executions", post(shell_create))
+        .route("/api/v1/shell/executions/{requestId}", get(shell_get))
         .route("/api/v1/openapi.json", get(openapi))
         .layer(DefaultBodyLimit::max(256 * 1024))
         .layer(middleware::from_fn_with_state(state.clone(), auth))
@@ -753,6 +761,300 @@ async fn clear_pending(State(st): State<ApiState>, ApiJson(body): ApiJson<ClearR
         Json(report),
     )
         .into_response()
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ShellCreateRequest {
+    request_id: String,
+    project_id: String,
+    argv: Vec<String>,
+    timeout_secs: u64,
+    target: String,
+}
+
+fn shell_response(status: StatusCode, execution: &ShellExecution) -> Response {
+    (
+        status,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(execution.clone()),
+    )
+        .into_response()
+}
+
+/// Issue44 R02: formal Agent -> loopback REST -> Rust executor entry.
+/// Bearer auth and strict JSON as elsewhere; the server binds
+/// loopback only. No cwd/env/command-path fields exist to abuse.
+/// POST claims the requestId atomically in SQLite before spawning;
+/// the same ID never executes twice. 202 is not success: GET the
+/// same ID for the authoritative terminal result.
+#[utoipa::path(post, path="/api/v1/shell/executions", request_body=ShellCreateRequest, responses((status=202, body=ShellExecution),(status=400, body=Problem),(status=401, body=Problem),(status=404, body=Problem),(status=409, body=Problem),(status=429, body=Problem),(status=503, body=Problem)))]
+async fn shell_create(State(st): State<ApiState>, ApiJson(body): ApiJson<ShellCreateRequest>) -> Response {
+    let invalid = |detail: &str| {
+        problem(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            detail.into(),
+            None,
+        )
+    };
+    if body.request_id.is_empty()
+        || body.request_id.len() > 128
+        || !body
+            .request_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return invalid("requestId must be 1..=128 chars of [A-Za-z0-9._-]");
+    }
+    if body.argv.is_empty()
+        || body.argv.len() > 64
+        || body.argv[0].is_empty()
+        || body.argv.iter().any(|a| a.len() > 4096)
+    {
+        return invalid("argv must be 1..=64 strings, first non-empty, each <=4096 chars");
+    }
+    if body.timeout_secs == 0 || body.timeout_secs > crate::executor::MAX_TIMEOUT_SECS {
+        return invalid("timeoutSecs out of range");
+    }
+    if body.target != "gpt" && body.target != "muse" {
+        return invalid("target must be gpt or muse");
+    }
+    let f = match factory(&st) {
+        Ok(f) => f,
+        Err(r) => return r,
+    };
+    let project = match f.project(&body.project_id).await {
+        Ok(p) => p,
+        Err(e) => return map_err(e),
+    };
+    if let Err(e) = crate::executor::validate(&body.argv) {
+        return invalid(&e);
+    }
+    let root = std::path::PathBuf::from(&project.root);
+    match root.canonicalize() {
+        Ok(c) if c.is_dir() => {}
+        _ => return invalid("registered project root is not a valid directory"),
+    }
+    if !st.shell.accepting() {
+        return problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "shell executor shutting down".into(),
+            None,
+        );
+    }
+    let Some(permit) = st.shell.try_acquire() else {
+        return problem(
+            StatusCode::TOO_MANY_REQUESTS,
+            "busy",
+            "shell executor busy".into(),
+            None,
+        );
+    };
+    // Claim -> execute -> finish -> notify runs in one controlled
+    // independent task: HTTP disconnect/cancellation at any point
+    // (including during claim commit) cannot leave a running row
+    // without an owner, and never re-executes.
+    enum ClaimOutcome {
+        Accepted(ShellExecution),
+        Conflict,
+        Closed,
+        Failed(String),
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel::<ClaimOutcome>();
+    let channel_slot = st.channel.clone();
+    let shell = st.shell.clone();
+    let shutdown = st.shell.shutdown.clone();
+    let request_id = body.request_id.clone();
+    let project_id = body.project_id.clone();
+    let argv = body.argv.clone();
+    let target = body.target.clone();
+    let timeout_secs = body.timeout_secs;
+    tokio::spawn(async move {
+        let _permit = permit;
+        let Some(gate) = shell.claim_gate().await else {
+            let _ = tx.send(ClaimOutcome::Closed);
+            return;
+        };
+        let claim = f
+            .claim_shell_execution(
+                &request_id,
+                &project_id,
+                &argv,
+                timeout_secs as i64,
+                &target,
+            )
+            .await;
+        drop(gate);
+        let execution = match claim {
+            Ok(ShellClaim::Conflict) => {
+                let _ = tx.send(ClaimOutcome::Conflict);
+                return;
+            }
+            Ok(ShellClaim::Existing(existing)) => {
+                let _ = tx.send(ClaimOutcome::Accepted(existing));
+                return;
+            }
+            Ok(ShellClaim::Claimed(created)) => {
+                let _ = tx.send(ClaimOutcome::Accepted(created.clone()));
+                created
+            }
+            Err(e) => {
+                let _ = tx.send(ClaimOutcome::Failed(e.to_string()));
+                return;
+            }
+        };
+        let result = crate::executor::agent_run_cancellable(
+            &f,
+            &project_id,
+            &argv,
+            timeout_secs,
+            Some(shutdown),
+        )
+        .await;
+        let mut result = match result {
+            Ok(r) => r,
+            Err(e) => crate::executor::ExecResult {
+                status: "unknown".into(),
+                exit_code: None,
+                signal: None,
+                stdout: String::new(),
+                stderr: e,
+                stdout_truncated: false,
+                stderr_truncated: false,
+                duration_ms: 0,
+            },
+        };
+        if let Err(e) = f.finish_shell_execution(&request_id, &result).await {
+            // Result persistence failed: record unknown honestly,
+            // never report success, never re-run.
+            eprintln!("shell execution {request_id} result persist failed: {e}");
+            let reason = format!("result persist failed: {e}");
+            if let Err(e2) = f.mark_shell_unknown(&request_id, &reason).await {
+                eprintln!("shell execution {request_id} mark unknown failed: {e2}");
+                return;
+            }
+            result.status = "unknown".into();
+            result.exit_code = None;
+            result.stderr = reason;
+        }
+        // One brief receipt via the existing Channel instance after
+        // the terminal result is durable. PubAck means broker
+        // queued, not Agent delivered; any publish error may mean
+        // the ack was lost, so it is unknown and never resent.
+        let channel = channel_slot.read().expect("channel slot").clone();
+        let notify = match channel {
+            None => "unavailable",
+            Some(ch) => {
+                let receipt = format!(
+                    "[Bridge Shell Executor] requestId={} status={} exitCode={} durationMs={} project={} command={} Detail: GET /api/v1/shell/executions/{}",
+                    request_id,
+                    result.status,
+                    result
+                        .exit_code
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "null".into()),
+                    result.duration_ms,
+                    execution.project_id,
+                    argv[0],
+                    request_id,
+                );
+                match ch.publish_from(&target, &receipt, "executor").await {
+                    Ok(()) => "queued",
+                    Err(e) => {
+                        eprintln!(
+                            "shell execution {request_id} receipt publish unknown: {e}"
+                        );
+                        "unknown"
+                    }
+                }
+            }
+        };
+        if let Err(e) = f.set_shell_notify(&request_id, notify).await {
+            eprintln!("shell execution {request_id} notify persist failed: {e}");
+        }
+    });
+    match rx.await {
+        Ok(ClaimOutcome::Accepted(execution)) => {
+            shell_response(StatusCode::ACCEPTED, &execution)
+        }
+        Ok(ClaimOutcome::Conflict) => problem(
+            StatusCode::CONFLICT,
+            "conflict",
+            "requestId already used with different input".into(),
+            None,
+        ),
+        Ok(ClaimOutcome::Closed) => problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "shell executor shutting down".into(),
+            None,
+        ),
+        Ok(ClaimOutcome::Failed(detail)) => problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            detail,
+            None,
+        ),
+        Err(_) => problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "shell execution task unavailable".into(),
+            None,
+        ),
+    }
+}
+
+#[utoipa::path(get, path="/api/v1/shell/executions/{requestId}", responses((status=200, body=ShellExecution),(status=401, body=Problem),(status=404, body=Problem),(status=503, body=Problem)))]
+async fn shell_get(State(st): State<ApiState>, Path(request_id): Path<String>) -> Response {
+    let f = match factory(&st) {
+        Ok(f) => f,
+        Err(r) => return r,
+    };
+    match f.shell_execution(&request_id).await {
+        Ok(Some(execution)) => shell_response(StatusCode::OK, &execution),
+        Ok(None) => problem(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "shell execution not found".into(),
+            None,
+        ),
+        Err(e) => map_err(e),
+    }
+}
+
+async fn shell_sample(st: &ApiState, now: i64) -> serde_json::Value {
+    let tools: Vec<serde_json::Value> = crate::executor::discover_tools()
+        .into_iter()
+        .map(|(name, path)| json!({"name":name,"available":path.is_some(),"path":path.map(|p|p.to_string_lossy().into_owned())}))
+        .collect();
+    let Some(f) = &st.factory else {
+        return sample("unavailable", None, "executor", json!({"tools":tools}));
+    };
+    match f.shell_snapshot().await {
+        Ok((total, running, latest)) => sample(
+            "fresh",
+            Some(now),
+            "executor",
+            json!({
+                "total": total,
+                "running": running,
+                "inFlight": st.shell.running(),
+                "latest": latest.map(|e| json!({
+                    "requestId": e.request_id,
+                    "projectId": e.project_id,
+                    "status": e.status,
+                    "exitCode": e.exit_code,
+                    "durationMs": e.duration_ms,
+                    "notifyStatus": e.notify_status,
+                    "finishedAt": e.finished_at,
+                })),
+                "tools": tools,
+            }),
+        ),
+        Err(_) => sample("unavailable", None, "executor", json!({"tools":tools})),
+    }
 }
 
 #[cfg(test)]

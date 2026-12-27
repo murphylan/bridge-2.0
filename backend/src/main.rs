@@ -68,6 +68,23 @@ async fn main() -> ExitCode {
                 None
             }
         };
+    let shell = std::sync::Arc::new(
+        bridge_backend::executor::ShellService::with_token(runtime_token.clone()),
+    );
+    if let Some(f) = &factory {
+        match f.recover_shell_executions().await {
+            Ok(n) if n > 0 => {
+                eprintln!("shell executions recovered as unknown: {n}")
+            }
+            Ok(_) => {}
+            Err(e) => {
+                // Fail closed: no new shell executions until the
+                // store is trustworthy again. GET stays available.
+                eprintln!("shell execution recovery failed, shell closed: {e}");
+                shell.close();
+            }
+        }
+    }
     let runtime = std::sync::Arc::new(runtime::Runtime::new());
     let channel_slot: std::sync::Arc<
         std::sync::RwLock<Option<std::sync::Arc<Channel>>>,
@@ -85,6 +102,7 @@ async fn main() -> ExitCode {
         factory: factory.clone(),
         channel: channel_slot.clone(),
         runtime: Some(runtime.clone()),
+        shell: shell.clone(),
         token: std::env::var("BRIDGE_API_TOKEN")
             .ok()
             .filter(|s| !s.is_empty()),
@@ -154,6 +172,9 @@ async fn main() -> ExitCode {
     };
     runtime_token.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(10), api_handle).await;
+    // In-flight shell executions are killed via the shared token;
+    // give them a bounded window to land results before DB close.
+    shell.drain(Duration::from_secs(10)).await;
     if let Some(f) = &factory {
         f.close().await;
     }

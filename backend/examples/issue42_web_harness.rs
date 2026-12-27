@@ -40,6 +40,7 @@ async fn main() {
         heartbeat_secs: 5,
         system: None,
         channel: slot,
+        shell: Default::default(),
         runtime: Some(Arc::new(Runtime::from_state_file(
             std::env::temp_dir().join("issue42-web-harness-state.txt"),
         ))),

@@ -121,6 +121,7 @@ async fn clear_pending_isolated() {
             heartbeat_secs: 5,
             system: None,
             channel: slot2,
+            shell: Default::default(),
             runtime: Some(Arc::new(Runtime::from_state_file(
                 std::env::temp_dir().join(format!("issue42-api-state-{}.txt", std::process::id())),
             ))),
@@ -229,6 +230,7 @@ async fn serve_api(
             heartbeat_secs: 5,
             system: None,
             channel: slot,
+            shell: Default::default(),
             runtime,
         })).await;
     });

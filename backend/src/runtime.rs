@@ -444,6 +444,7 @@ impl Runtime {
                         ok = next_tick(&mut rx) => if !ok { break; }
                     }
                     done += 1;
+                    let cycle_start = std::time::Instant::now();
                     if pending_read.as_ref().is_some_and(|h| h.is_finished()) {
                         pending_read = None;
                     }
@@ -480,17 +481,29 @@ impl Runtime {
                     let read_ok = read.is_ok();
                     let published_now = patrol.tick_source(agent, read, &ch, &snap).await;
                     if agent == Agent::Muse && read_ok {
-                        // Finite watch sample after history publish:
-                        // failure only marks nudge state Unknown.
-                        let m = muse.clone();
-                        let state = tokio::time::timeout(
-                            Duration::from_secs(5),
-                            tokio::task::spawn_blocking(move || m.watch_state()),
-                        )
-                        .await
-                        .ok()
-                        .and_then(|r| r.ok())
-                        .unwrap_or(crate::gpt_adapter::AdapterState::Unknown);
+                        // Finite watch sample after history publish,
+                        // sharing this cycle's 5s budget with history:
+                        // no cross-cycle overlap, forwarding first.
+                        // Until it lands the old state is unusable.
+                        snap.lock().unwrap().mark_state_pending();
+                        let remaining = Duration::from_secs(5)
+                            .saturating_sub(cycle_start.elapsed());
+                        let state = if remaining.is_zero() {
+                            crate::gpt_adapter::AdapterState::Unknown
+                        } else {
+                            let m = muse.clone();
+                            let budget = remaining.as_secs();
+                            tokio::time::timeout(
+                                remaining,
+                                tokio::task::spawn_blocking(move || {
+                                    m.watch_state(budget)
+                                }),
+                            )
+                            .await
+                            .ok()
+                            .and_then(|r| r.ok())
+                            .unwrap_or(crate::gpt_adapter::AdapterState::Unknown)
+                        };
                         snap.lock().unwrap().observe_state(state, now_ms());
                     }
                     if let Some(t) = crate::telemetry::global() {

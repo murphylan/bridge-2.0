@@ -146,8 +146,12 @@ impl MuseAdapter {
     /// Finite watch snapshot (PM-NUDGE-WATCH-DECISION): bounded
     /// sampling, no resident subscription. Any failure or
     /// conflict maps to Unknown; never affects history/send.
-    pub fn watch_state(&self) -> AdapterState {
-        match self.run_bounded("watch", &["--all", "--timeout", "3", "--n", "4"], 5) {
+    pub fn watch_state(&self, budget_secs: u64) -> AdapterState {
+        match self.run_bounded(
+            "watch",
+            &["--all", "--timeout", "3", "--n", "4"],
+            budget_secs.max(1),
+        ) {
             Ok(raw) => parse_watch_state(&raw),
             Err(_) => AdapterState::Unknown,
         }
@@ -190,8 +194,11 @@ pub fn parse_watch_state(raw: &str) -> AdapterState {
     let mut agent_online = false;
     let mut conflict = false;
     for line in raw.lines() {
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+        if line.trim().is_empty() {
             continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+            return AdapterState::Unknown;
         };
         match v["event"].as_str() {
             Some("task.status") => {
@@ -263,6 +270,7 @@ mod tests {
         assert_eq!(parse_watch_state(conflict), AdapterState::Unknown);
         let no_agent = "{\"event\":\"task.status\",\"status\":\"completed\"}";
         assert_eq!(parse_watch_state(no_agent), AdapterState::Unknown);
+        assert_eq!(parse_watch_state("not json"), AdapterState::Unknown);
     }
     #[test]
     fn identity_failed() {

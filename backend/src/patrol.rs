@@ -51,6 +51,12 @@ impl Snapshot {
     /// Watch state observation: Busy/Unknown interrupt idle
     /// timing; entering Idle restarts the continuous-idle clock.
     /// Text changes reset it through observe() as before.
+    /// History updated, watch sample pending: previous state is
+    /// no longer usable for nudge until the new sample lands,
+    /// without resetting the continuous-idle clock.
+    pub fn mark_state_pending(&mut self) {
+        self.state_observed_at_ms = 0;
+    }
     pub fn observe_state(&mut self, state: AdapterState, now: u64) {
         if state != AdapterState::Idle || self.agent_state != AdapterState::Idle {
             self.last_changed_at_ms = now;
@@ -262,6 +268,9 @@ mod tests {
         s.observe_state(AdapterState::Idle, 110_000);
         assert_eq!(s.last_changed_at_ms, 110_000);
         s.observe(vec![turn("new")], 120_000);
+        assert_eq!(s.last_changed_at_ms, 120_000);
+        s.mark_state_pending();
+        assert_eq!(s.state_observed_at_ms, 0);
         assert_eq!(s.last_changed_at_ms, 120_000);
     }
     #[test]

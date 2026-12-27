@@ -89,7 +89,21 @@ impl Config {
         extern "C" { fn geteuid() -> u32; }
         let bad = || ConfigError::Invalid("credential file must be private and owned by the effective user".into());
         let before = std::fs::symlink_metadata(path).map_err(|_| bad())?;
-        let mut f = std::fs::File::open(path).map_err(|_| bad())?;
+        // Type pre-check BEFORE open: opening a FIFO (or device/socket)
+        // for reading blocks until a writer appears, hanging startup.
+        if !before.is_file() || before.file_type().is_symlink() {
+            return Err(bad());
+        }
+        // O_NONBLOCK closes the check/open race (path swapped for a FIFO
+        // after the pre-check); harmless on regular files. Post-open
+        // identity/owner/mode checks below remain authoritative.
+        use std::os::unix::fs::OpenOptionsExt as _;
+        #[cfg(target_os = "macos")]
+        const O_NONBLOCK: i32 = 0x0004;
+        #[cfg(not(target_os = "macos"))]
+        const O_NONBLOCK: i32 = 0o4000;
+        let mut f = std::fs::OpenOptions::new().read(true)
+            .custom_flags(O_NONBLOCK).open(path).map_err(|_| bad())?;
         let m = f.metadata().map_err(|_| bad())?;
         // SAFETY: geteuid has no preconditions and cannot fail.
         let euid = unsafe { geteuid() };
@@ -397,6 +411,10 @@ mod tests {
         c.services.nats_token_file = Some(nats.clone());
         c.services.api_token_file = Some(api.clone());
         assert!(c.nats_token().is_err());
+        // FIFO must be rejected by the pre-open type check, not block.
+        let fifo = dir.join("fifo.token");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        assert!(Config::credential_file(&fifo).is_err());
         std::fs::write(&api, "api-secret-1234567").unwrap();
         std::fs::set_permissions(&api, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(c.nats_token().unwrap(), "nats-secret-123456");

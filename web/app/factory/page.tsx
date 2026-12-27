@@ -10,7 +10,7 @@ function Num({value,format}:{value?:number|null;format?:(v:number)=>string}){
  const stale=useFactoryStore(s=>s.stale),reset=useFactoryStore(s=>s.epochReset);
  return <AnimatedNumber value={value} format={format} animate={!stale} reset={reset}/>;
 }
-function Metric({label,value,format}:{label:string;value?:number|null;format?:(v:number)=>string}){return <div className="metric"><span>{label}</span><Num value={value} format={format}/></div>}
+function Metric({label,value,format}:{label:string;value?:number|null;format?:(v:number)=>string}){return <div className="metric" role="button" tabIndex={0} onClick={()=>window.dispatchEvent(new Event("bridge-metric"))}><span>{label}</span><Num value={value} format={format}/></div>}
 function useRefresh(project:string,task:string,offset:number,select:(p:string)=>void,clearTask:()=>void){
  useEffect(()=>{
   let stopped=false,busy=false,baseline=true,fail=0,timer:ReturnType<typeof setTimeout>|undefined,controller:AbortController|undefined;
@@ -102,7 +102,7 @@ export default function Factory(){
  const projects=useFactoryStore(s=>s.snapshot?.projects),stale=useFactoryStore(s=>s.stale),alertCount=useFactoryStore(s=>s.snapshot?.alerts.length);
  const select=useCallback((id:string)=>{useFactoryStore.getState().clearProject();setProject(id);setTask('');setOffset(0);if(id)try{localStorage.setItem('bridge.factory.project',id)}catch{}},[]);
  const clearTask=useCallback(()=>setTask(''),[]);
- useRefresh(project,task,offset,select,clearTask);
+ useRefresh(project,task,offset,select,clearTask);useEffect(()=>{const f=()=>setDrawer("metric");window.addEventListener("bridge-metric",f);return()=>window.removeEventListener("bridge-metric",f)},[]);
  const onTask=(id:string)=>{setTask(id);setDrawer('task');};
  const close=()=>{setDrawer(null);setTask('');};
  return <main className="factory"><style>{`

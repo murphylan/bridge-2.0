@@ -1,4 +1,4 @@
-use crate::channel::{next_body, Channel};
+use crate::channel::{Channel, FETCH_BUSY};
 use crate::gpt_adapter::{confirm_delivery, GptAdapter, SendOutcome, Turn};
 use crate::heartbeat::{Heartbeat, Tick};
 use crate::muse_adapter::MuseAdapter;
@@ -694,6 +694,20 @@ impl Runtime {
         }
         ok
     }
+    /// Highest local delivery-state sequence for a target
+    /// (Attempting/Unknown/Failed/Delivered/Parked), for the
+    /// Issue42 broker-watermark conflict check. Nudge intents use
+    /// non-sequence ids and are excluded.
+    pub fn max_local_seq(&self, target: &str) -> Option<u64> {
+        let prefix = format!("{target}:");
+        self.states
+            .lock()
+            .unwrap()
+            .keys()
+            .filter_map(|id| id.strip_prefix(&prefix))
+            .filter_map(|seq| seq.parse::<u64>().ok())
+            .max()
+    }
     pub async fn deliver_one(
         &self,
         ch: &Channel,
@@ -722,9 +736,12 @@ impl Runtime {
                 return DeliverResult::Error(e.to_string());
             }
         };
-        let (body, msg) = match next_body(&consumer).await {
+        let (body, msg) = match ch.fetch_next(target, &consumer).await {
             Ok(Some(pair)) => pair,
             Ok(None) => return DeliverResult::Idle,
+            // Issue42 clear holds the fetch gate: do not start a new
+            // pull; started sends/ACKs/publishes are unaffected.
+            Err(e) if e == FETCH_BUSY => return DeliverResult::Waiting,
             Err(e) => {
                 eprintln!("deliver fetch failed target={target} reason={e}");
                 return DeliverResult::Error(e);

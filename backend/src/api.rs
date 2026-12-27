@@ -19,6 +19,11 @@ pub struct ApiState {
     pub heartbeat: Option<std::sync::Arc<crate::heartbeat::Heartbeat>>,
     pub heartbeat_secs: u64,
     pub system: Option<std::sync::Arc<crate::system::SystemSampler>>,
+    /// Issue42: controlled clear-only reference to the existing
+    /// connected Channel instance, filled when runtime connects.
+    pub channel:
+        std::sync::Arc<std::sync::RwLock<Option<std::sync::Arc<crate::channel::Channel>>>>,
+    pub runtime: Option<std::sync::Arc<crate::runtime::Runtime>>,
 }
 
 #[derive(OpenApi)]
@@ -34,7 +39,8 @@ pub struct ApiState {
         task_metrics,
         factory_snapshot,
         pm_get,
-        pm_patch
+        pm_patch,
+        clear_pending
     ),
     components(schemas(
         Problem,
@@ -59,7 +65,10 @@ pub struct ApiState {
         ItemsProject,
         ItemsTaskDetail,
         PmPatch,
-        PmStatus
+        PmStatus,
+        ClearRequest,
+        crate::channel::ClearReport,
+        crate::channel::ClearDirection
     )),
     info(title = "Bridge 2.0 Task API", version = "0.1.0"), security(("bearer" = [])), modifiers(&SecurityAddon)
 )]
@@ -586,6 +595,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/projects/{id}/task-metrics", get(task_metrics))
         .route("/api/v1/factory/snapshot", get(factory_snapshot))
         .route("/api/v1/settings/pm", get(pm_get).patch(pm_patch))
+        .route("/api/v1/channel/clear-pending", post(clear_pending))
         .route("/api/v1/openapi.json", get(openapi))
         .layer(DefaultBodyLimit::max(256 * 1024))
         .layer(middleware::from_fn_with_state(state.clone(), auth))
@@ -663,6 +673,75 @@ async fn pm_patch(State(st): State<ApiState>, ApiJson(body): ApiJson<PmPatch>) -
         Ok(Err(crate::config::ConfigError::Invalid(message))) if message == "configuration conflict" =>
             problem(StatusCode::CONFLICT, "conflict", "PM configuration changed or busy".into(), None),
         _ => problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "PM configuration could not be confirmed; reload before retrying".into(), None),
+    }
+}
+
+
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ClearRequest {
+    confirm: bool,
+}
+
+/// Issue42: one explicit confirmation clears both directions'
+/// provably untaken pending messages. No subject/stream/path
+/// parameters; bearer auth and strict JSON as elsewhere. Busy and
+/// refused are explicit 409 with the zero-delete report; partial
+/// and unknown are reported as-is, never as success, never retried.
+#[utoipa::path(post, path="/api/v1/channel/clear-pending", request_body=ClearRequest, responses((status=200, body=crate::channel::ClearReport),(status=400, body=Problem),(status=401, body=Problem),(status=409, body=crate::channel::ClearReport),(status=503, body=Problem)))]
+async fn clear_pending(State(st): State<ApiState>, ApiJson(body): ApiJson<ClearRequest>) -> Response {
+    if !body.confirm {
+        return problem(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            "explicit confirmation required".into(),
+            None,
+        );
+    }
+    let channel = st.channel.read().expect("channel slot").clone();
+    let Some(channel) = channel else {
+        return problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "message channel unavailable".into(),
+            None,
+        );
+    };
+    let runtime = st.runtime.clone();
+    let report = channel
+        .clear_pending(&|target| {
+            runtime
+                .as_ref()
+                .and_then(|rt| rt.max_local_seq(target))
+        })
+        .await;
+    let status = match report.status.as_str() {
+        "busy" | "refused" => StatusCode::CONFLICT,
+        _ => StatusCode::OK,
+    };
+    (
+        status,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(report),
+    )
+        .into_response()
+}
+
+#[cfg(test)]
+mod clear_request_tests {
+    use super::*;
+
+    #[test]
+    fn clear_request_is_strict() {
+        assert!(serde_json::from_str::<ClearRequest>(r#"{"confirm":true}"#).is_ok());
+        for bad in [
+            r#"{"confirm":true,"target":"gpt"}"#,
+            r#"{"confirm":"true"}"#,
+            "{}",
+            "null",
+        ] {
+            assert!(serde_json::from_str::<ClearRequest>(bad).is_err(), "{bad}");
+        }
     }
 }
 

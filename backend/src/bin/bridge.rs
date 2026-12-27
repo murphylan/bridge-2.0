@@ -294,15 +294,26 @@ fn preflight(c: &Config, config_path: Option<&Path>) -> R<StartConfig> {
     {
         use std::io::Write as _;
         let body = format!("authorization {{ token: \"{}\" }}\n", nats_token);
-        let tmp = c.data_dir.join(".nats-auth.conf.tmp");
-        let mut f = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600)
-            .open(&tmp).map_err(|_| "nats auth config write failed".to_string())?;
-        f.write_all(body.as_bytes()).map_err(|_| "nats auth config write failed".to_string())?;
-        f.sync_all().map_err(|_| "nats auth config write failed".to_string())?;
-        drop(f);
-        fs::rename(&tmp, &nats_conf).map_err(|_| "nats auth config write failed".to_string())?;
-        fs::set_permissions(&nats_conf, fs::Permissions::from_mode(0o600))
-            .map_err(|_| "nats auth config write failed".to_string())?;
+        // F02: exclusive-create private temp (never follow/truncate an
+        // existing path), verify before writing, atomic rename, cleanup.
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let tmp = c.data_dir.join(format!(".nats-auth.conf.{}.{}.tmp", std::process::id(), nonce));
+        let write_result = (|| -> R<()> {
+            let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600)
+                .open(&tmp).map_err(|_| "nats auth config write failed".to_string())?;
+            let m = f.metadata().map_err(|_| "nats auth config write failed".to_string())?;
+            if !m.is_file() || m.permissions().mode() & 0o077 != 0 {
+                return Err("nats auth config write failed".into());
+            }
+            f.write_all(body.as_bytes()).map_err(|_| "nats auth config write failed".to_string())?;
+            f.sync_all().map_err(|_| "nats auth config write failed".to_string())?;
+            drop(f);
+            fs::rename(&tmp, &nats_conf).map_err(|_| "nats auth config write failed".to_string())?;
+            Ok(())
+        })();
+        if write_result.is_err() { let _ = fs::remove_file(&tmp); }
+        write_result?;
     }
     let _ = svcs(c)?;
     Ok(StartConfig{config_path,nats,node,web,store,backend,state,token,nats_conf,runtime,nudge})

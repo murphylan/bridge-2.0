@@ -114,6 +114,9 @@ pub struct Channel {
 }
 impl Channel {
     pub async fn connect(url: &str, token: &str) -> Result<Self, Box<dyn std::error::Error>> {
+        if token.trim().is_empty() {
+            return Err("nats credential required".into());
+        }
         Self::connect_stream(url, "AGENT", Some(token)).await
     }
     /// Same construction with an explicit stream name; production uses
@@ -128,6 +131,9 @@ impl Channel {
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let url = url.to_string();
         let name = stream_name.to_string();
+        if matches!(token, Some(t) if t.trim().is_empty()) {
+            return Err("nats credential required".into());
+        }
         let token = token.map(|t| t.to_string());
         let js = tokio::time::timeout(NET_LIMIT, async {
             let client = match &token {

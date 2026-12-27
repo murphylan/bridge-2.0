@@ -100,28 +100,84 @@ function Research(){
  return <section className="card"><h2>研发指标</h2><div className="metrics"><Metric id="completed"/><Metric id="inProgress"/><Metric id="pendingTasks"/><Metric id="completionRate"/><Metric id="completedToday"/><Metric id="cancelled"/><Metric id="dorOk"/><Metric id="dodOk"/><Metric id="dorReady"/><Metric id="dorNotReady"/><Metric id="dorUnspecified"/></div></section>
 }
 const toX=(t?:string)=>t==='gpt'?100:520;
-function pulse(e:Event){
- const x=toX(e.target),y=100;
- if(e.kind==='heartbeat')return {d:'M 310 112 L 310 176',color:'#ffd36a'};
- if(e.kind==='published')return {d:'M '+toX(e.source)+' '+y+' L 310 '+y,color:'#53b5ff'};
- if(e.kind==='attempt'||e.kind==='nudge_attempt')return {d:'M 310 '+y+' L '+x+' '+y,color:e.kind==='nudge_attempt'?'#ffa65b':'#76ddff'};
- if(e.kind==='ack')return {d:'M '+x+' 122 L 310 122',color:'#c9a7ff'}; if(['delivered','unknown','parked','failed','nudge_delivered'].includes(e.kind))return {d:'M '+x+' 100 L 310 100',color:['unknown','parked','failed'].includes(e.kind)?'#ff6c79':e.kind==='nudge_delivered'?'#ffa65b':'#52f2ae'};
- return null;
-}
+// Central SVG geometry verbatim from Bridge 1.0
+// workbench/components/digital-factory/FactoryDashboard.tsx (bl-map)
+// + workbench/lib/live-board.ts (gridPaths/ringRadii/stationLayers/
+// baseLayers/diagramPhase/packetPos/roleDefs), adapted only to
+// 2.0 real events and a single Muse session (no muse2 station).
+const gridPaths:string[]=Array.from({length:24},(_,i)=>`M${i*50-800} 0l940 540 M${i*50+200} 0l-940 540`);
+const ringRadii=[110,152,194,252,303] as const;
+const stationLayers=[3,2,1,0] as const;
+const baseLayers=[4,3,2,1,0] as const;
+const roleDefs=[
+ {id:'murphy',name:'Murphy',duty:'需求与业务决策',x:137,y:151,color:'#f7bd73'},
+ {id:'gpt',name:'GPT',duty:'架构设计和技术裁决',x:583,y:151,color:'#70caff'},
+ {id:'muse',name:'Muse',duty:'主会话 · 开发、验收与协调',x:137,y:418,color:'#4cf8ca'},
+] as const;
 function Scene({open}:{open:()=>void}){
  const inspect=useContext(OpenDetail);
  const activate=(id:SceneId)=>()=>inspect({kind:'scene',id});
  const keyboard=(id:SceneId)=>(e:KeyboardEvent<SVGElement>)=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();activate(id)();}};
  const events=useFactoryStore(s=>s.pulses),epoch=useFactoryStore(s=>s.snapshot?.epoch),hb=useFactoryStore(s=>s.snapshot?.heartbeat),agent=useFactoryStore(s=>s.snapshot?.agents);
  useEffect(()=>{if(!events.length)return;const t=setTimeout(()=>useFactoryStore.getState().clearPulses(),500);return()=>clearTimeout(t);},[events]);
- return <section className="card scene"><h2>中央协作 <button className="quiet" onClick={open}>通信详情</button></h2><svg viewBox="0 0 620 220" role="group" aria-label="GPT、Channel、Muse 实际通信线路">
- <defs><radialGradient id="core"><stop stopColor="#245ca0"/><stop offset="1" stopColor="#071e3c"/></radialGradient></defs>
- <path d="M100 100 H520 M310 112 V176" stroke="#264a70" strokeWidth="3" fill="none"/>
- <circle cx="100" cy="100" r="58" fill="none" stroke="#4baaff33" strokeWidth="10"/><circle cx="520" cy="100" r="58" fill="none" stroke="#46dcb033" strokeWidth="10"/><g fill="url(#core)" stroke="#4baaff" strokeWidth="2"><circle cx="100" cy="100" r="52"/><circle cx="310" cy="100" r="43"/></g><circle cx="520" cy="100" r="52" fill="url(#core)" stroke="#46dcb0" strokeWidth="2"/><g fill="#bfe3ff"><circle cx="86" cy="88" r="5"/><circle cx="114" cy="88" r="5"/></g><path d="M86 112 Q100 122 114 112" stroke="#bfe3ff" fill="none" strokeWidth="3" strokeLinecap="round"/><g fill="#c8ffe9"><circle cx="506" cy="88" r="5"/><circle cx="534" cy="88" r="5"/></g><path d="M506 112 Q520 122 534 112" stroke="#c8ffe9" fill="none" strokeWidth="3" strokeLinecap="round"/><circle cx="310" cy="100" r="30" fill="none" stroke="#53b5ff" strokeDasharray="6 8"/>
- <g fill="#e8f6ff" textAnchor="middle" fontWeight="700" fontSize="19"><text x="100" y="142" fontSize="15">GPT</text><text x="310" y="106" fontSize="15">Channel</text><text x="520" y="142" fontSize="15">Muse</text><text x="310" y="199" fill="#ffd36a" fontSize="13">Heartbeat</text></g>
- {events.map(e=>{const p=pulse(e);return p&&<path key={epoch+':'+e.kind+':'+e.seq+':'+e.target} className="electric" d={p.d} stroke={p.color} strokeWidth="5" fill="none" strokeLinecap="round" pathLength="100"/>})}
- {([{id:'gpt-line',name:'GPT 侧通信线路',x:160,y:84,w:106,h:52},{id:'muse-line',name:'Muse 侧通信线路',x:354,y:84,w:106,h:52},{id:'gpt',name:'GPT 角色',x:43,y:43,w:114,h:114},{id:'muse',name:'Muse 角色',x:463,y:43,w:114,h:114},{id:'channel',name:'Message Channel',x:267,y:57,w:86,h:86},{id:'heartbeat',name:'Heartbeat',x:267,y:156,w:86,h:49}] as const).map(({id,name,x,y,w,h})=><rect key={id} className="scene-hit" x={x} y={y} width={w} height={h} rx="8" fill="transparent" stroke="transparent" tabIndex={0} role="button" aria-label={name+'详情'} onClick={activate(id)} onKeyDown={keyboard(id)}><title>{name}详情</title></rect>)}
- </svg><div className="toolbar"><span>Agent 观测：{state(agent?.state)}</span><span>心跳：{state(hb?.state)} <Num value={hb?.value?.sequence}/></span></div></section>
+ const phase={packetT:0.5};
+ const active=(id:string)=>events.some(e=>e.target===id||e.source===id);
+ return <section className="card scene"><h2>中央协作 <button className="quiet" onClick={open}>通信详情</button></h2>
+ <svg className="bl-map" viewBox="0 0 720 540" role="group" aria-label="GPT、Rust PM、Muse 实际通信线路">
+  <defs>
+   <filter id="light" x="-150%" y="-150%" width="400%" height="400%"><feGaussianBlur stdDeviation="5"/></filter>
+   <linearGradient id="holo" x2="0" y2="1"><stop stopColor="#1cafff" stopOpacity="0"/><stop offset="1" stopColor="#28d6ff" stopOpacity=".32"/></linearGradient>
+   <radialGradient id="base"><stop stopColor="#123b60"/><stop offset="1" stopColor="#061427"/></radialGradient>
+  </defs>
+  {gridPaths.map((d,i)=><path key={i} d={d} stroke="#468fca" opacity=".09"/>)}
+  <g transform="translate(360 290) scale(1 .63)">
+   {ringRadii.map(r=><circle key={r} r={r} fill="none" stroke="#308ac5" opacity=".4" strokeDasharray={r===303?'2 9':'none'}/>)}
+   <g className="bl-rot">
+    <circle r="240" fill="none" stroke="#61dfff" strokeWidth="3" strokeDasharray="80 297" opacity=".65"/>
+    <circle r="165" stroke="#38acf8" fill="none" strokeWidth="6" strokeDasharray="3 14"/>
+   </g>
+   {events.some(e=>e.kind==='heartbeat'||e.kind.startsWith('patrol_'))&&<g className="bl-sweep">
+    <path d="M0 0L297 0A297 297 0 0 0 210 -210Z" fill="#1cceff" opacity=".09"/>
+    <path d="M0 0H297" stroke="#49d8ff" opacity=".7" strokeWidth="2"/>
+   </g>}
+   {events.some(e=>e.kind==='heartbeat'||e.kind.startsWith('patrol_'))&&<circle className="bl-pulse" r="210" fill="none" stroke="#51fafa" strokeWidth="3" opacity=".5"/>}
+  </g>
+  {roleDefs.map(role=>{
+   const on=active(role.id);
+   const packet={cx:360+(role.x-360)*phase.packetT,cy:290+(role.y-290)*phase.packetT};
+   return <g key={role.id}>
+    <path d={`M360 290L${role.x} ${role.y}`} stroke={role.color} opacity=".3" strokeWidth="2"/>
+    <g transform={`translate(${role.x} ${role.y})`}>
+     {stationLayers.map(j=><path key={j} transform={`translate(0 ${j*5})`} d="M-73 0L0 -33L73 0L0 33Z" stroke={role.color} strokeOpacity={on?1:.45} fill="#0f2641"/>)}
+     <g stroke={role.color} strokeWidth="3" fill="#113c59"><circle cy="-23" r="11"/><path d="M-20 3Q-20 -11 0 -9Q20 -11 20 3Z"/></g>
+    </g>
+    <text x={role.x} y={role.y+62} textAnchor="middle" fill="#e8f6ff" fontSize="15" fontWeight="700">{role.name}</text>
+    <text x={role.x} y={role.y+80} textAnchor="middle" fill="#a3b7ca" fontSize="11">{role.duty}</text>
+   </g>;})}
+  <g transform="translate(360 292)">
+   {baseLayers.map(j=><ellipse key={j} cy={j*8} rx={108-j*4} ry="47" fill="url(#base)" stroke="#2ea6e9" strokeWidth="2" opacity=".92"/>)}
+   <ellipse rx="95" ry="38" stroke="#53edff" strokeWidth="10" filter="url(#light)" fill="none"/>
+   <ellipse rx="94" ry="38" stroke="#6efaff" strokeWidth="2" fill="none"/>
+   <path d="M-79 -148V0Q0 60 79 0V-148Z" fill="url(#holo)"/>
+   <ellipse cy="-104" rx="79" ry="28" fill="none" stroke="#2da2db" strokeDasharray="4 5"/>
+   <ellipse rx="64" ry="23" fill="#1494d3" opacity=".55"/>
+   <text y="-70" textAnchor="middle" fill="#e8f6ff" fontSize="19" fontWeight="700">Rust PM</text>
+  </g>
+  {events.map(e=>{
+   const src=roleDefs.find(r=>r.id===e.source),tgt=roleDefs.find(r=>r.id===e.target);
+   let d:string|null=null,color='#76ddff';
+   if(e.kind==='published'&&src){d=`M${src.x} ${src.y}L360 290`;color='#53b5ff';}
+   else if((e.kind==='attempt'||e.kind==='nudge_attempt')&&tgt){d=`M360 290L${tgt.x} ${tgt.y}`;color=e.kind==='nudge_attempt'?'#ffa65b':'#76ddff';}
+   else if(e.kind==='ack'&&tgt){d=`M${tgt.x} ${tgt.y}L360 290`;color='#c9a7ff';}
+   else if(['delivered','nudge_delivered'].includes(e.kind)&&tgt){d=`M${tgt.x} ${tgt.y}L360 290`;color=e.kind==='nudge_delivered'?'#ffa65b':'#52f2ae';}
+   else if(['unknown','parked','failed','nudge_unknown','nudge_parked','nudge_failed'].includes(e.kind)&&tgt){d=`M360 290L${tgt.x} ${tgt.y}`;color='#ff6c79';}
+   else if(e.kind==='heartbeat'){d='M360 380L360 470';color='#ffd36a';}
+   if(!d)return null;
+   return <path key={epoch+':'+e.kind+':'+e.seq+':'+e.target} className="electric" d={d} stroke={color} strokeWidth="5" fill="none" strokeLinecap="round" pathLength="100"/>;})}
+  {([{id:'gpt-line',name:'GPT 侧通信线路',x:400,y:170,w:120,h:90},{id:'muse-line',name:'Muse 侧通信线路',x:200,y:300,w:120,h:90},{id:'gpt',name:'GPT 角色',x:500,y:90,w:166,h:160},{id:'muse',name:'Muse 角色',x:54,y:357,w:166,h:160},{id:'channel',name:'Message Channel',x:275,y:145,w:170,h:230},{id:'heartbeat',name:'Heartbeat',x:290,y:440,w:140,h:80}] as const).map(({id,name,x,y,w,h})=><rect key={id} className="scene-hit" x={x} y={y} width={w} height={h} rx="8" fill="transparent" stroke="transparent" tabIndex={0} role="button" aria-label={name+'详情'} onClick={activate(id)} onKeyDown={keyboard(id)}><title>{name}详情</title></rect>)}
+ </svg>
+ <p className="muted">真实事件驱动 / 角色连线表示本轮协作 / 无证据不连线</p>
+ <div className="toolbar"><span>Agent 观测：{state(agent?.state)}</span><span>心跳：{state(hb?.state)} <Num value={hb?.value?.sequence}/></span></div></section>
 }
 function Current({onOpen}:{onOpen:(id:string)=>void}){
  const d=useFactoryStore(s=>s.snapshot?.currentTask),rec=useFactoryStore(s=>s.snapshot?.recommendedTaskId);
@@ -284,10 +340,10 @@ export default function Factory(){
  const onTask=(id:string)=>{setTask(id);setDrawer('task');};
  const close=()=>{setDrawer(null);setTask('');};
  return <OpenDetail.Provider value={openMetric}><main className="factory"><style>{`
- .factory{min-height:100vh;background:radial-gradient(ellipse at 50% 0%,#15385c,#071522 65%);color:#e5eff9;font:14px system-ui;padding:20px;box-sizing:border-box}
- .factory *{box-sizing:border-box}.factory button,.factory select{font:inherit;color:inherit;background:#132c45;border:1px solid #385778;border-radius:6px;padding:7px 10px;cursor:pointer}.factory button:disabled{opacity:.45;cursor:default}
- .header,.toolbar{display:flex;align-items:center;gap:12px;flex-wrap:wrap}.header{margin-bottom:18px}.header h1{font-size:23px;margin:0 auto 0 0;letter-spacing:.03em}
- .grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}.card{min-width:0;background:linear-gradient(140deg,#102840,#0a1c30);border:1px solid #254762;border-radius:12px;padding:17px;min-height:220px}.card h2,.drawer h2{font-size:16px;margin:0 0 14px;display:flex;align-items:center;justify-content:space-between;gap:8px}.card h2 .num{font-size:19px}.muted,.legend,small{color:#a3b7ca;font-size:12px}.metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}.metrics.two{grid-template-columns:repeat(2,minmax(0,1fr))}.metric{display:flex;flex-direction:column;gap:3px;min-width:0}.factory .metric{background:transparent;border:1px solid transparent;text-align:left;padding:3px;align-items:flex-start}.factory .metric:hover,.factory .metric:focus-visible{border-color:#4baaff}.metric>span:first-child{font-size:12px;color:#a3b7ca}.scene-hit{cursor:pointer}.scene-hit:hover,.scene-hit:focus{stroke:#4baaff;stroke-width:2;outline:none}.num{display:inline-block;font-variant-numeric:tabular-nums;font-size:26px;font-weight:700;line-height:1.2}.num>span{display:inline-block}.toolbar .num{font-size:15px}.blocks{display:grid;align-content:end;gap:5px;min-height:135px;max-height:230px;overflow:auto}.factory .block{font-size:10px;font-weight:700;color:#092237;aspect-ratio:1;min-width:0;max-height:42px;padding:0;border:0;border-radius:4px}.block.Completed{background:#59dba0}.block.InProgress{background:#55a6f9}.block.Pending{background:#a3b1bf}.block.Cancelled{background:#607285}.block.Recommended{background:#bcabff}.legend{margin-top:12px}.scene svg{width:100%;display:block}.quiet{font-size:12px!important}.checks{max-height:120px;overflow:auto;font-size:12px;color:#a3b7ca}.tasklink{text-align:left}.drawer{position:fixed;inset:0 0 0 auto;width:min(440px,95vw);padding:22px;background:#0d2238;border-left:1px solid #375675;box-shadow:-10px 0 40px #0008;z-index:5;overflow:auto}.drawer article{border-top:1px solid #29465e;padding:12px 0;overflow-wrap:anywhere}.drawer .toolbar{justify-content:space-between}.drawer .toolbar h2{margin:0}.drawer p{overflow-wrap:anywhere}.electric{pointer-events:none;stroke-dasharray:22 78;animation:flow .45s linear both;filter:drop-shadow(0 0 5px currentColor)}@keyframes flow{from{stroke-dashoffset:100;opacity:0}20%{opacity:1}to{stroke-dashoffset:0;opacity:0}}@keyframes bu{0%{transform:scaleY(.92)}40%{transform:translateY(-8px)}70%{transform:translateY(2px)}100%{transform:none}}@keyframes bd{0%{transform:none}40%{transform:translateY(5px)}100%{transform:none}}.bounce-up{animation:bu .42s ease}.bounce-down{animation:bd .42s ease}@media(max-width:980px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))}}@media(max-width:650px){.grid{grid-template-columns:1fr}.factory{padding:12px}}.card{box-shadow:0 10px 30px #0006,inset 0 1px 0 #ffffff14}.card:hover{border-color:#35648f}.block{transition:transform .15s}.block:hover{transform:translateY(-2px) scale(1.06)}.scene{background:radial-gradient(ellipse at 50% 45%,#173f68,#0a1c30 72%)}.drawer button{margin:4px 6px 4px 0}@media(prefers-reduced-motion:reduce){.bounce-up,.bounce-down{animation:none}.electric{display:none}}
+ .factory{min-height:100vh;background:#F5F6F8;color:#1F2937;font:14px "PingFang SC","Microsoft YaHei","Noto Sans CJK SC",-apple-system,system-ui;padding:10px 16px;box-sizing:border-box}
+ .factory *{box-sizing:border-box}.factory button,.factory select{font:inherit;color:#1F2937;background:#fff;border:1px solid #cbd3de;border-radius:6px;padding:5px 10px;cursor:pointer}.factory button:hover{background:#f2f5f9}.factory button:disabled{opacity:.45;cursor:default}
+ .header,.toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.header{margin-bottom:8px}.header h1{font-size:20px;font-weight:700;margin:0 auto 0 0}
+ .grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}.card{min-width:0;background:#fff;border:1px solid #E2E8F0;border-radius:6px;padding:8px 12px;min-height:200px}.card h2,.drawer h2{font-size:15px;font-weight:600;margin:0 0 8px;display:flex;align-items:center;justify-content:space-between;gap:8px}.card h2 .num{font-size:17px}.muted,.legend,small{color:#64748B;font-size:12px}.metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}.metrics.two{grid-template-columns:repeat(2,minmax(0,1fr))}.metric{display:flex;flex-direction:column;gap:2px;min-width:0}.factory .metric{background:transparent;border:1px solid transparent;text-align:left;padding:3px;align-items:flex-start}.factory .metric:hover,.factory .metric:focus-visible{border-color:#0369A1;background:#E0F2FE}.metric>span:first-child{font-size:12px;color:#64748B}.scene-hit{cursor:pointer}.scene-hit:hover,.scene-hit:focus{stroke:#53b5ff;stroke-width:2;outline:none}.num{display:inline-block;font-variant-numeric:tabular-nums;font-size:22px;font-weight:700;line-height:1.2;color:#1F2937}.num>span{display:inline-block}.toolbar .num{font-size:14px}.blocks{display:grid;align-content:end;gap:5px;min-height:120px;max-height:220px;overflow:auto}.factory .block{font-size:10px;font-weight:700;color:#fff;aspect-ratio:1;min-width:0;max-height:42px;padding:0;border:0;border-radius:4px}.block.Completed{background:#15803D}.block.InProgress{background:#2563EB}.block.Pending{background:#94a3b8}.block.Cancelled{background:#64748B}.block.Recommended{background:#7c3aed}.legend{margin-top:8px}.scene{background:radial-gradient(ellipse at 50% 45%,#173f68,#0a1c30 75%);color:#e5eff9;border-color:#254762}.scene h2{color:#e5eff9}.scene .muted{color:#a3b7ca}.scene .num{color:#ffd36a}.bl-rot{transform-origin:0 0;animation:blrot 40s linear infinite}.bl-sweep{transform-origin:0 0;animation:blrot 5s linear infinite}.bl-pulse{animation:blpulse 5s linear infinite}@keyframes blrot{to{transform:rotate(360deg)}}@keyframes blpulse{0%{opacity:.9}100%{opacity:0}}.scene svg{width:100%;display:block}.quiet{font-size:12px!important}.checks{max-height:120px;overflow:auto;font-size:12px;color:#64748B}.tasklink{text-align:left}.drawer{position:fixed;inset:0 0 0 auto;width:min(440px,95vw);padding:16px;background:#fff;border-left:1px solid #E2E8F0;box-shadow:-10px 0 40px #0003;z-index:5;overflow:auto}.drawer article{border-top:1px solid #E2E8F0;padding:10px 0;overflow-wrap:anywhere}.drawer .toolbar{justify-content:space-between}.drawer .toolbar h2{margin:0}.drawer p{overflow-wrap:anywhere}.electric{pointer-events:none;stroke-dasharray:22 78;animation:flow .45s linear both;filter:drop-shadow(0 0 5px currentColor)}@keyframes flow{from{stroke-dashoffset:100;opacity:0}20%{opacity:1}to{stroke-dashoffset:0;opacity:0}}@keyframes bu{0%{transform:scaleY(.92)}40%{transform:translateY(-8px)}70%{transform:translateY(2px)}100%{transform:none}}@keyframes bd{0%{transform:none}40%{transform:translateY(5px)}100%{transform:none}}.bounce-up{animation:bu .42s ease}.bounce-down{animation:bd .42s ease}@media(max-width:980px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))}}@media(max-width:650px){.grid{grid-template-columns:1fr}.factory{padding:8px}}.block{transition:transform .15s}.block:hover{transform:translateY(-2px) scale(1.06)}.drawer button{margin:4px 6px 4px 0}@media(prefers-reduced-motion:reduce){.bounce-up,.bounce-down{animation:none}.electric{display:none}}
  `}</style><header className="header"><h1>Bridge 数字工厂</h1><select aria-label="项目" value={project} onChange={e=>select(e.target.value)}><option value="">选择项目</option>{projects?.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select><span className="muted">{stale?'数据过期':projects?'快照已连接':'加载中'}</span><button onClick={()=>setDrawer('alerts')}>告警 {alertCount??'—'}</button><button onClick={()=>openMetric({kind:'overview'})}>指标详情</button><button onClick={()=>setDrawer('settings')}>设置</button></header><div className="grid"><Tasks onTask={onTask} offset={offset} setOffset={setOffset}/><Scene open={()=>setDrawer('communication')}/><Research/><Current onOpen={onTask}/><Communication open={()=>setDrawer('communication')}/><Runtime/></div><Detail selection={selection} type={drawer} project={project} task={task} close={close}/></main></OpenDetail.Provider>
 }
 

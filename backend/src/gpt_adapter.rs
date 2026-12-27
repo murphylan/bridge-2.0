@@ -189,11 +189,103 @@ fn run_worker(
     }
     Ok(text)
 }
+/// D07 own-write proof: persisted by Runtime, re-verified on recovery.
+/// Body text equality alone is never ownership.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecoverProof {
+    pub session: String,
+    pub message_id: String,
+    pub fingerprint: String,
+    pub reason: String,
+}
+pub fn body_fingerprint(body: &str) -> String {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    body.len().hash(&mut h);
+    body.hash(&mut h);
+    format!("{:016x}", h.finish())
+}
+/// Exit 35 is trusted only with a structured proof bound to this
+/// exact message id + body fingerprint + session. Anything else
+/// returns None (caller maps to Unknown, never Wait).
+pub fn parse_35(out: &str, body: &str, message_id: &str) -> Option<SendOutcome> {
+    let v: serde_json::Value = serde_json::from_str(out).ok()?;
+    let session = v["session"].as_str().filter(|s| !s.is_empty())?;
+    if v["message_id"].as_str() != Some(message_id)
+        || v["fingerprint"].as_str() != Some(body_fingerprint(body).as_str()) {
+        return None;
+    }
+    match v["kind"].as_str()? {
+        "prepress_zero_press" => {
+            let reason = v["reason"].as_str()?;
+            if v["submission_not_invoked"].as_bool() == Some(true)
+                && v["presses"].as_u64() == Some(0)
+                && v["wrote"].as_bool() == Some(true)
+                && matches!(reason, "prepress_timeout" | "window_changed") {
+                Some(SendOutcome::Recoverable(RecoverProof {
+                    session: session.into(),
+                    message_id: message_id.into(),
+                    fingerprint: body_fingerprint(body),
+                    reason: reason.into(),
+                }))
+            } else { None }
+        }
+        "submit_not_taken" => {
+            if v["draft_intact"].as_bool() == Some(true)
+                && v["fresh"].as_bool() == Some(true)
+                && v["presses"].as_u64().is_some_and(|p| p <= 3) {
+                // Trusted 35 + own-write evidence retains recovery
+                // state; without it plain Wait (never press a
+                // same-text draft lacking recover_proof).
+                if v["wrote"].as_bool() == Some(true) {
+                    Some(SendOutcome::Recoverable(RecoverProof {
+                        session: session.into(),
+                        message_id: message_id.into(),
+                        fingerprint: body_fingerprint(body),
+                        reason: "submit_not_taken".into(),
+                    }))
+                } else {
+                    Some(SendOutcome::Failed("submit_not_taken".into()))
+                }
+            } else { None }
+        }
+        _ => None,
+    }
+}
 #[derive(Debug, PartialEq)]
 pub enum SendOutcome {
     Delivered(String),
     Unknown(String),
     Failed(String),
+    Recoverable(RecoverProof),
+}
+/// Parse one AX scan into (session, turns) atomically.
+/// Fail-closed: absent session -> None, never confirms.
+pub fn parse_snapshot(raw: &str) -> Option<(Option<String>, Vec<Turn>)> {
+    let v: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let pick = |x: &serde_json::Value| x["session"].as_str()
+        .filter(|s| !s.is_empty()).map(str::to_owned);
+    let rows = v.as_array().cloned()
+        .or_else(|| v["rows"].as_array().cloned())?;
+    if rows.is_empty() { return None; }
+    // Mixed/conflicting sessions in one scan (top-level vs row-level,
+    // or row vs row): identity ambiguous, fail closed.
+    let mut seen = std::collections::HashSet::new();
+    if let Some(x) = pick(&v) { seen.insert(x); }
+    for r in &rows { if let Some(x) = pick(r) { seen.insert(x); } }
+    let session = if seen.len() == 1 { seen.into_iter().next() } else { None };
+    Some((session, rows.iter().map(|r| Turn {
+        role: r["role"].as_str().unwrap_or_default().into(),
+        text: r["text"].as_str().unwrap_or_default().into(),
+    }).collect()))
+}
+/// Recoverable fresh_echo: session and turns MUST come from the
+/// same scan (parse_snapshot pair). Cross-session echo never ACKs.
+pub fn reconcile_confirm(proof_session: &str, scan: &(Option<String>, Vec<Turn>),
+                         before: &[Turn], body: &str) -> bool {
+    scan.0.as_deref() == Some(proof_session)
+        && confirm_delivery(before, &scan.1, body)
 }
 pub fn classify(echo: bool, strong: bool, reread: bool, proof: String) -> SendOutcome {
     if echo && (strong || reread) {
@@ -214,29 +306,46 @@ impl GptAdapter {
                 .unwrap_or_else(|_| "com.openai.codex".into()),
         }
     }
-    pub fn read_session(&self) -> Result<Vec<Turn>, AdapterError> {
+    /// Exception reread: with a recover proof, session+history
+    /// must come from ONE scan matching proof.session (cross-session
+    /// echo never Delivered/ACK); without proof, legacy reread.
+    fn reread_confirmed(&self, before: &[Turn], body: &str,
+                        proof: Option<&RecoverProof>) -> bool {
+        match proof {
+            Some(p) => self.read_snapshot()
+                .map(|sc| reconcile_confirm(&p.session, &sc, before, body))
+                .unwrap_or(false),
+            None => self.read_session()
+                .map(|a| confirm_delivery(before, &a, body))
+                .unwrap_or(false),
+        }
+    }
+    /// Single AX scan: session identity AND history from the
+    /// same snapshot. fresh_echo confirmation must use this pair,
+    /// never session from one read + turns from another (a session
+    /// switch between reads could false-confirm and ACK).
+    pub fn read_snapshot(&self) -> Result<(Option<String>, Vec<Turn>), AdapterError> {
         if self.bundle_id.split('.').count() < 2 {
             return Err(AdapterError::Unknown);
         }
         let raw = run_worker(&self.ax_bin, &self.bundle_id, "{}", 5)?;
-        let rows: Vec<serde_json::Value> =
-            serde_json::from_str(&raw).map_err(|_| AdapterError::Unknown)?;
-        if rows.is_empty() {
-            return Err(AdapterError::Unknown);
-        }
-        Ok(rows
-            .iter()
-            .map(|r| Turn {
-                role: r["role"].as_str().unwrap_or_default().into(),
-                text: r["text"].as_str().unwrap_or_default().into(),
-            })
-            .collect())
+        parse_snapshot(&raw).ok_or(AdapterError::Unknown)
+    }
+    pub fn read_session(&self) -> Result<Vec<Turn>, AdapterError> {
+        Ok(self.read_snapshot()?.1)
     }
     /// before is the persisted intent snapshot from Runtime; a
     /// historical same body neither blocks a legal new send nor
     /// proves delivery (confirm_delivery counts the increase).
     pub fn send(&self, body: &str, before: &[Turn]) -> SendOutcome {
-        let req = serde_json::json!({"send": body, "before": before.iter().map(|t| serde_json::json!({"role": t.role, "text": t.text})).collect::<Vec<_>>()});
+        self.send_recover(body, before, "", None)
+    }
+    pub fn send_recover(&self, body: &str, before: &[Turn], message_id: &str,
+                        recover_proof: Option<&RecoverProof>) -> SendOutcome {
+        let req = serde_json::json!({"send": body, "message_id": message_id,
+            "recover_proof": recover_proof.map(|p| serde_json::json!({
+                "session": p.session, "message_id": p.message_id,
+                "fingerprint": p.fingerprint})), "before": before.iter().map(|t| serde_json::json!({"role": t.role, "text": t.text})).collect::<Vec<_>>()});
         match run_worker(&self.sender_bin, &self.bundle_id, &req.to_string(), 22) {
             Ok(raw) => {
                 let receipt: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
@@ -246,10 +355,7 @@ impl GptAdapter {
                     .to_string();
                 let strong = receipt["ledger_fresh_echo"].as_bool() == Some(true)
                     && matches!(proof.as_str(), "full_history" | "unique_user_tail");
-                let reread = self
-                    .read_session()
-                    .map(|a| confirm_delivery(before, &a, body))
-                    .unwrap_or(false);
+                let reread = self.reread_confirmed(before, body, recover_proof);
                 classify(
                     receipt["sent"].as_bool() == Some(true)
                         && receipt["echo_confirmed"].as_bool() == Some(true),
@@ -258,17 +364,23 @@ impl GptAdapter {
                     proof,
                 )
             }
+            Err(AdapterError::WorkerFailed(35, out)) => {
+                // No trusted proof -> Unknown (reconcile only), never Wait.
+                parse_35(&out, body, message_id).unwrap_or_else(|| {
+                    if self.reread_confirmed(before, body, recover_proof) {
+                        SendOutcome::Delivered("reread".into())
+                    } else {
+                        SendOutcome::Unknown("unproven_35".into())
+                    }
+                })
+            }
             Err(AdapterError::WorkerFailed(code, _))
-                if matches!(code, 12 | 17 | 30 | 31 | 32 | 33 | 34 | 35) =>
+                if matches!(code, 12 | 17 | 30 | 31 | 32 | 33 | 34) =>
             {
                 SendOutcome::Failed(format!("prewrite_code={code}"))
             }
             Err(e) => {
-                if self
-                    .read_session()
-                    .map(|a| confirm_delivery(before, &a, body))
-                    .unwrap_or(false)
-                {
+                if self.reread_confirmed(before, body, recover_proof) {
                     SendOutcome::Delivered("reread".into())
                 } else {
                     if let AdapterError::WorkerFailed(16, out) = e {
@@ -319,6 +431,52 @@ mod tests {
             classify(true, false, true, "weak_native".into()),
             SendOutcome::Delivered("weak_native".into())
         );
+    }
+    #[test]
+    fn parse_35_requires_trusted_proof() {
+        let fp = body_fingerprint("msg");
+        let ok = format!(r#"{{"kind":"prepress_zero_press","submission_not_invoked":true,"presses":0,"wrote":true,"reason":"prepress_timeout","session":"s","message_id":"gpt:7","fingerprint":"{fp}"}}"#);
+        assert!(matches!(parse_35(&ok, "msg", "gpt:7"),
+            Some(SendOutcome::Recoverable(_))));
+        // Same text, wrong message id / fingerprint / no proof: untrusted.
+        assert!(parse_35(&ok, "msg", "gpt:8").is_none());
+        assert!(parse_35(&ok, "other", "gpt:7").is_none());
+        assert!(parse_35(r#"{"postwrite_check":"submit_not_taken","presses":0}"#,
+            "msg", "gpt:7").is_none());
+        let taken = format!(r#"{{"kind":"submit_not_taken","draft_intact":true,"fresh":true,"presses":1,"wrote":true,"session":"s","message_id":"gpt:7","fingerprint":"{fp}"}}"#);
+        assert!(matches!(parse_35(&taken, "msg", "gpt:7"),
+            Some(SendOutcome::Recoverable(_))));
+        let taken_unproven = format!(r#"{{"kind":"submit_not_taken","draft_intact":true,"fresh":true,"presses":1,"session":"s","message_id":"gpt:7","fingerprint":"{fp}"}}"#);
+        assert_eq!(parse_35(&taken_unproven, "msg", "gpt:7"),
+            Some(SendOutcome::Failed("submit_not_taken".into())));
+    }
+    #[test]
+    fn same_scan_session_and_history_no_cross_session_ack() {
+        let before = vec![Turn{role:"user".into(),text:"hi".into()}];
+        // Echo present but in a DIFFERENT session: no confirm/ACK.
+        let other = parse_snapshot(r#"[{"session":"other","role":"user","text":"hi"},{"session":"other","role":"user","text":"msg"}]"#).unwrap();
+        assert!(!reconcile_confirm("s", &other, &before, "msg"));
+        // Same session, same scan: confirms.
+        let same = parse_snapshot(r#"[{"session":"s","role":"user","text":"hi"},{"session":"s","role":"user","text":"msg"}]"#).unwrap();
+        assert!(reconcile_confirm("s", &same, &before, "msg"));
+        // Object form, session+rows together.
+        let obj = parse_snapshot(r#"{"session":"s","rows":[{"role":"user","text":"hi"},{"role":"user","text":"msg"}]}"#).unwrap();
+        assert!(reconcile_confirm("s", &obj, &before, "msg"));
+        // No session / mixed sessions / garbage: fail closed.
+        let none = parse_snapshot(r#"[{"role":"user","text":"hi"},{"role":"user","text":"msg"}]"#).unwrap();
+        assert!(!reconcile_confirm("s", &none, &before, "msg"));
+        let mixed = parse_snapshot(r#"[{"session":"s","role":"user","text":"hi"},{"session":"x","role":"user","text":"msg"}]"#).unwrap();
+        assert!(!reconcile_confirm("s", &mixed, &before, "msg"));
+        // Top-level vs row-level session conflict: fail closed either way.
+        let conflict = parse_snapshot(r#"{"session":"s","rows":[{"session":"x","role":"user","text":"hi"},{"session":"x","role":"user","text":"msg"}]}"#).unwrap();
+        assert_eq!(conflict.0, None);
+        assert!(!reconcile_confirm("s", &conflict, &before, "msg"));
+        assert!(!reconcile_confirm("x", &conflict, &before, "msg"));
+        // Top-level agreeing with row-level still confirms.
+        let agree = parse_snapshot(r#"{"session":"s","rows":[{"session":"s","role":"user","text":"hi"},{"session":"s","role":"user","text":"msg"}]}"#).unwrap();
+        assert!(reconcile_confirm("s", &agree, &before, "msg"));
+        assert!(parse_snapshot("not json").is_none());
+        assert!(parse_snapshot("[]").is_none());
     }
     #[test]
     fn historical_same_body_not_delivered() {

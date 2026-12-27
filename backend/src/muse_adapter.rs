@@ -1,4 +1,4 @@
-use crate::gpt_adapter::{confirm_delivery, SendOutcome, Turn};
+use crate::gpt_adapter::{confirm_delivery, AdapterState, SendOutcome, Turn};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 /// Muse Adapter (0206): proven muse-cli protocol
@@ -143,6 +143,19 @@ impl MuseAdapter {
         list.iter()
             .any(|t| t["session_id"].as_str() == Some(self.session_id.as_str()))
     }
+    /// Finite watch snapshot (PM-NUDGE-WATCH-DECISION): bounded
+    /// sampling, no resident subscription. Any failure or
+    /// conflict maps to Unknown; never affects history/send.
+    pub fn watch_state(&self, budget_secs: u64) -> AdapterState {
+        match self.run_bounded(
+            "watch",
+            &["--all", "--timeout", "3", "--n", "4"],
+            budget_secs.max(1),
+        ) {
+            Ok(raw) => parse_watch_state(&raw),
+            Err(_) => AdapterState::Unknown,
+        }
+    }
     pub fn history(&self) -> Result<Vec<Turn>, String> {
         self.history_bounded(5)
     }
@@ -172,6 +185,47 @@ impl MuseAdapter {
             },
             Err(e) => SendOutcome::Unknown(e),
         }
+    }
+}
+/// running -> Busy; completed + agent online -> Idle;
+/// anything else, missing or conflicting -> Unknown.
+pub fn parse_watch_state(raw: &str) -> AdapterState {
+    let mut task: Option<String> = None;
+    let mut agent_online = false;
+    let mut agent_other = false;
+    let mut conflict = false;
+    for line in raw.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+            return AdapterState::Unknown;
+        };
+        match v["event"].as_str() {
+            Some("task.status") => {
+                let s = v["status"].as_str().unwrap_or_default().to_string();
+                if task.as_deref().is_some_and(|t| t != s) {
+                    conflict = true;
+                }
+                task = Some(s);
+            }
+            Some("agent.status") => {
+                if v["activity_text"].as_str() == Some("online") {
+                    agent_online = true;
+                } else {
+                    agent_other = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    if conflict || (agent_online && agent_other) {
+        return AdapterState::Unknown;
+    }
+    match task.as_deref() {
+        Some("running") => AdapterState::Busy,
+        Some("completed") if agent_online => AdapterState::Idle,
+        _ => AdapterState::Unknown,
     }
 }
 pub fn parse_history(raw: &str) -> Result<Vec<Turn>, String> {
@@ -205,6 +259,25 @@ mod tests {
         let h = parse_history(r#"[{"role":"user","text":"hi"}]"#).unwrap();
         assert_eq!(h.len(), 1);
         assert!(parse_history("not json").is_err());
+    }
+    #[test]
+    fn watch_state_mapping() {
+        let busy = "{\"event\":\"task.status\",\"status\":\"running\"}";
+        assert_eq!(parse_watch_state(busy), AdapterState::Busy);
+        let idle = "{\"event\":\"agent.status\",\"activity_text\":\"online\"}\n{\"event\":\"task.status\",\"status\":\"completed\"}";
+        assert_eq!(parse_watch_state(idle), AdapterState::Idle);
+        assert_eq!(parse_watch_state(""), AdapterState::Unknown);
+        assert_eq!(
+            parse_watch_state("{\"event\":\"task.status\",\"status\":\"failed\"}"),
+            AdapterState::Unknown
+        );
+        let conflict = "{\"event\":\"task.status\",\"status\":\"running\"}\n{\"event\":\"task.status\",\"status\":\"completed\"}";
+        assert_eq!(parse_watch_state(conflict), AdapterState::Unknown);
+        let no_agent = "{\"event\":\"task.status\",\"status\":\"completed\"}";
+        assert_eq!(parse_watch_state(no_agent), AdapterState::Unknown);
+        assert_eq!(parse_watch_state("not json"), AdapterState::Unknown);
+        let agent_conflict = "{\"event\":\"agent.status\",\"activity_text\":\"online\"}\n{\"event\":\"agent.status\",\"activity_text\":\"Waiting\"}\n{\"event\":\"task.status\",\"status\":\"completed\"}";
+        assert_eq!(parse_watch_state(agent_conflict), AdapterState::Unknown);
     }
     #[test]
     fn identity_failed() {

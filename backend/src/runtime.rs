@@ -419,8 +419,13 @@ impl Runtime {
             Arc::new(Mutex::new(Snapshot::default())),
         ];
         let mut handles = vec![];
+        // Watch-landed notification: patrol never sends; the muse
+        // deliver task wakes, drains normal messages first, then
+        // runs the original maybe_nudge. Strict send mutex by
+        // single-task execution; patrol is never blocked.
+        let watch_notify = Arc::new(tokio::sync::Notify::new());
         for (idx, agent) in [Agent::Gpt, Agent::Muse].into_iter().enumerate() {
-            let (rt, hb, gpt, muse, ch, snap, token) = (
+            let (rt, hb, gpt, muse, ch, snap, token, watch_notify) = (
                 self.clone(),
                 hb.clone(),
                 gpt.clone(),
@@ -428,11 +433,15 @@ impl Runtime {
                 ch.clone(),
                 snapshots[idx].clone(),
                 token.clone(),
+                watch_notify.clone(),
             );
             handles.push(tokio::spawn(async move {
                 let mut patrol = Patrol::new();
                 let mut pending_read: Option<tokio::task::JoinHandle<Result<Vec<Turn>, String>>> =
                     None;
+                let mut pending_watch: Option<
+                    tokio::task::JoinHandle<crate::gpt_adapter::AdapterState>,
+                > = None;
                 let mut rx = hb.subscribe().expect("heartbeat");
                 let mut done = 0usize;
                 loop {
@@ -444,6 +453,12 @@ impl Runtime {
                         ok = next_tick(&mut rx) => if !ok { break; }
                     }
                     done += 1;
+                    let cycle_start = std::time::Instant::now();
+                    if agent == Agent::Muse {
+                        // Old state unusable from before this cycle's
+                        // history read until the new watch sample.
+                        snap.lock().unwrap().mark_state_pending();
+                    }
                     if pending_read.as_ref().is_some_and(|h| h.is_finished()) {
                         pending_read = None;
                     }
@@ -479,6 +494,46 @@ impl Runtime {
                     }
                     let read_ok = read.is_ok();
                     let published_now = patrol.tick_source(agent, read, &ch, &snap).await;
+                    if agent == Agent::Muse && read_ok {
+                        // Finite watch sample after history publish,
+                        // sharing this cycle's 5s budget with history:
+                        // no cross-cycle overlap, forwarding first.
+                        // Until it lands the old state is unusable.
+                        let remaining = Duration::from_secs(5)
+                            .saturating_sub(cycle_start.elapsed());
+                        if pending_watch.as_ref().is_some_and(|h| h.is_finished()) {
+                            pending_watch = None;
+                        }
+                        let state = if remaining < Duration::from_secs(1)
+                            || pending_watch.is_some()
+                        {
+                            // Insufficient budget or previous watch
+                            // still running: Unknown, no overlap.
+                            crate::gpt_adapter::AdapterState::Unknown
+                        } else {
+                            let m = muse.clone();
+                            let budget = remaining.as_secs();
+                            let mut watch_handle =
+                                tokio::task::spawn_blocking(move || {
+                                    m.watch_state(budget)
+                                });
+                            match tokio::time::timeout(remaining, &mut watch_handle)
+                                .await
+                            {
+                                Ok(Ok(s)) => s,
+                                _ => {
+                                    if !watch_handle.is_finished() {
+                                        pending_watch = Some(watch_handle);
+                                    }
+                                    crate::gpt_adapter::AdapterState::Unknown
+                                }
+                            }
+                        };
+                        snap.lock().unwrap().observe_state(state, now_ms());
+                        // Wake the muse deliver task; it drains
+                        // normal messages before maybe_nudge.
+                        watch_notify.notify_one();
+                    }
                     if let Some(t) = crate::telemetry::global() {
                         let (valid, observed, changed) = {
                             let s = snap.lock().unwrap();
@@ -494,7 +549,7 @@ impl Runtime {
             }));
         }
         for (idx, target) in ["gpt", "muse"].into_iter().enumerate() {
-            let (rt, hb, gpt, muse, ch, snap, token) = (
+            let (rt, hb, gpt, muse, ch, snap, token, watch_notify) = (
                 self.clone(),
                 hb.clone(),
                 gpt.clone(),
@@ -502,6 +557,7 @@ impl Runtime {
                 ch.clone(),
                 snapshots[idx].clone(),
                 token.clone(),
+                watch_notify.clone(),
             );
             handles.push(tokio::spawn(async move {
                 let mut rx = hb.subscribe().expect("heartbeat");
@@ -510,12 +566,19 @@ impl Runtime {
                     if ticks > 0 && done >= ticks {
                         break;
                     }
+                    let mut watch_wake = false;
                     tokio::select! {
                         _ = token.cancelled() => break,
-                        ok = next_tick(&mut rx) => if !ok { break; }
+                        ok = next_tick(&mut rx) => if !ok { break; },
+                        _ = watch_notify.notified(), if target == "muse" => {
+                            watch_wake = true;
+                        }
                     }
-                    done += 1;
+                    if !watch_wake {
+                        done += 1;
+                    }
                     // Drain what is ready this tick; each step bounded.
+                    // Normal messages always before any nudge.
                     let mut idle = false;
                     for _ in 0..16 {
                         match rt
@@ -530,7 +593,9 @@ impl Runtime {
                             _ => break,
                         }
                     }
-                    if idle {
+                    if idle && (target != "muse" || watch_wake) {
+                        // Muse nudge only on watch-landed wake,
+                        // after normal drain: single entry.
                         rt.maybe_nudge(target, &ch, &gpt, &muse, &snap, heartbeat_ms)
                             .await;
                     }
@@ -657,6 +722,9 @@ impl Runtime {
                 snap.last_changed_at_ms,
                 pending,
                 unknown,
+                target != "muse"
+                    || (snap.agent_state == crate::gpt_adapter::AdapterState::Idle
+                        && now.saturating_sub(snap.state_observed_at_ms) <= heartbeat_ms),
             )
         {
             return;
@@ -1197,6 +1265,14 @@ mod tests {
         assert_eq!(classify_failed("identity"), FailedKind::Unavailable);
     }
     #[tokio::test]
+    async fn watch_notify_permit_wakes_deliver() {
+        let n = Arc::new(tokio::sync::Notify::new());
+        n.notify_one();
+        tokio::time::timeout(Duration::from_secs(1), n.notified())
+            .await
+            .expect("permit wake");
+    }
+    #[tokio::test]
     async fn lagged_subscriber_continues() {
         // Group 1: slow subscriber skips stale ticks, never exits.
         let (tx, mut rx) = tokio::sync::broadcast::channel::<Tick>(1);
@@ -1266,7 +1342,7 @@ mod tests {
             observed_at_ms: now,
             last_changed_at_ms: now,
             valid: true,
-        };
+        ..Default::default() };
         assert!(rt.nudge_intent_blocking("gpt", &snap, 5_000));
         assert!(!rt.nudge_intent_blocking("muse", &snap, 5_000));
         let old = now - 31_000;

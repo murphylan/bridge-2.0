@@ -259,7 +259,7 @@ impl GptAdapter {
                 )
             }
             Err(AdapterError::WorkerFailed(code, _))
-                if matches!(code, 12 | 17 | 30 | 31 | 32 | 33 | 34) =>
+                if matches!(code, 12 | 17 | 30 | 31 | 32 | 33 | 34 | 35) =>
             {
                 SendOutcome::Failed(format!("prewrite_code={code}"))
             }

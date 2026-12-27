@@ -725,10 +725,23 @@ async fn clear_pending(State(st): State<ApiState>, ApiJson(body): ApiJson<ClearR
             None,
         );
     }
+    let (r1, r2, r3, r4) = (
+        runtime.clone(),
+        runtime.clone(),
+        runtime.clone(),
+        runtime.clone(),
+    );
     let report = channel
-        .clear_pending(std::sync::Arc::new(move |target: &str| {
-            runtime.max_local_seq(target)
-        }))
+        .clear_pending(crate::channel::ClearHooks {
+            local_max: std::sync::Arc::new(move |t: &str| r1.max_local_seq(t)),
+            record_intent: std::sync::Arc::new(move |t, seq, stream, created| {
+                r2.record_clear_intent(t, seq, stream, created)
+            }),
+            resolve_intent: std::sync::Arc::new(move |t, seq, stream, created| {
+                r3.resolve_clear_intent(t, seq, stream, created)
+            }),
+            pending_intents: std::sync::Arc::new(move || r4.pending_clear_intents()),
+        })
         .await;
     let status = match report.status.as_str() {
         "busy" | "refused" => StatusCode::CONFLICT,

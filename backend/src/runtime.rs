@@ -36,6 +36,14 @@ enum State {
         reason: String,
     },
     Delivered,
+    /// Issue42 G1 frozen marker: a native delete for this exact
+    /// target:seq was authorized and may be unresolved. Independent
+    /// of delivery meaning; never Delivered/Parked, never ACKed as
+    /// delivered. Stream identity prevents reuse on a rebuilt stream.
+    ClearIntent {
+        stream: String,
+        created: String,
+    },
 }
 #[derive(Debug, PartialEq)]
 pub enum DeliverResult {
@@ -116,6 +124,8 @@ fn encode(state: &State) -> String {
             "ack_confirmed":ack_confirmed}),
         State::Failed { attempts, reason } => serde_json::json!({
             "v":2,"state":"failed","attempts":attempts,"reason":reason}),
+        State::ClearIntent { stream, created } => serde_json::json!({
+            "v":2,"state":"clear_intent","stream":stream,"created":created}),
     };
     v.to_string()
 }
@@ -160,6 +170,10 @@ fn decode(value: &str, now: u64) -> Option<State> {
             attempts: v["attempts"].as_u64().unwrap_or(0) as u32,
             reason: v["reason"].as_str().unwrap_or_default().into(),
         }),
+        "clear_intent" => Some(State::ClearIntent {
+            stream: v["stream"].as_str()?.into(),
+            created: v["created"].as_str()?.into(),
+        }),
         _ => None,
     }
 }
@@ -170,6 +184,7 @@ fn observation_state(state: &State) -> &'static str {
         State::Parked { .. } => "parked",
         State::Failed { .. } => "failed",
         State::Delivered => "delivered",
+        State::ClearIntent { .. } => "clear_intent",
     }
 }
 fn observe_delivery(id: &str, state: &str, reason: Option<&str>) {
@@ -709,11 +724,86 @@ impl Runtime {
             self.states
                 .lock()
                 .unwrap()
-                .keys()
-                .filter_map(|id| id.strip_prefix(&prefix))
+                .iter()
+                .filter(|(_, s)| !matches!(s, State::ClearIntent { .. }))
+                .filter_map(|(id, _)| id.strip_prefix(&prefix))
                 .filter_map(|seq| seq.parse::<u64>().ok())
                 .max(),
         )
+    }
+    /// Persist clear-intent before native delete. Refuses to
+    /// overwrite any existing delivery state for the same id.
+    pub fn record_clear_intent(
+        &self,
+        target: &str,
+        seq: u64,
+        stream: &str,
+        created: &str,
+    ) -> bool {
+        if self.load_failed {
+            return false;
+        }
+        let id = format!("{target}:{seq}");
+        match self.state_of(&id) {
+            Some(State::ClearIntent { stream: s, created: c })
+                if s == stream && c == created =>
+            {
+                true
+            }
+            Some(_) => false,
+            None => self.commit(
+                &id,
+                Some(State::ClearIntent {
+                    stream: stream.into(),
+                    created: created.into(),
+                }),
+            ),
+        }
+    }
+    /// Remove marker only on exact identity match after typed
+    /// absent/confirmed delete. Other state is never touched.
+    pub fn resolve_clear_intent(
+        &self,
+        target: &str,
+        seq: u64,
+        stream: &str,
+        created: &str,
+    ) -> bool {
+        if self.load_failed {
+            return false;
+        }
+        let id = format!("{target}:{seq}");
+        match self.state_of(&id) {
+            Some(State::ClearIntent { stream: s, created: c })
+                if s == stream && c == created =>
+            {
+                self.commit(&id, None)
+            }
+            None => true,
+            Some(_) => false,
+        }
+    }
+    /// All pending markers; outer None = state unknown.
+    pub fn pending_clear_intents(
+        &self,
+    ) -> Option<Vec<(String, u64, String, String)>> {
+        if self.load_failed {
+            return None;
+        }
+        let mut out = Vec::new();
+        for (id, state) in self.states.lock().unwrap().iter() {
+            if let State::ClearIntent { stream, created } = state {
+                let (target, seq) = id.split_once(':')?;
+                out.push((
+                    target.to_string(),
+                    seq.parse().ok()?,
+                    stream.clone(),
+                    created.clone(),
+                ));
+            }
+        }
+        out.sort();
+        Some(out)
     }
     pub fn from_state_file(state_file: std::path::PathBuf) -> Self {
         Self::load(state_file)
@@ -858,6 +948,27 @@ impl Runtime {
                         DeliverResult::Waiting
                     }
                 } else {
+                    DeliverResult::Waiting
+                }
+            }
+            Some(State::ClearIntent { stream, created }) => {
+                // G1: never Adapter-send or mark Delivered. One
+                // bounded readback per heartbeat fetch; absent with
+                // matching stream identity resolves the marker and
+                // releases the head, present/unknown keeps waiting.
+                // The other direction, patrol and publish continue.
+                if ch.message_absent(seq, &stream, &created).await {
+                    if !self.resolve_clear_intent(target, seq, &stream, &created) {
+                        return DeliverResult::Error("persist_clear_intent_resolve".into());
+                    }
+                    eprintln!("deliver {target} seq={seq} clear-intent absent, marker resolved");
+                    if Self::ack(&msg, target, &id).await {
+                        DeliverResult::Done
+                    } else {
+                        DeliverResult::Waiting
+                    }
+                } else {
+                    eprintln!("deliver {target} seq={seq} clear-intent pending, send blocked");
                     DeliverResult::Waiting
                 }
             }

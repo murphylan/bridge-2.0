@@ -21,12 +21,20 @@ pub const NET_LIMIT: Duration = Duration::from_secs(5);
 pub const FETCH_BUSY: &str = "fetch_busy";
 const CLEAR_BUDGET: Duration = Duration::from_secs(25);
 const GATE_WAIT: Duration = Duration::from_secs(3);
-/// G1: after a delete request whose response was lost/timed out, the
-/// fetch gates stay held until lookup proves the sequence absent.
-/// The report is returned after this window; gate holding continues
-/// in the spawned clear task until absence is proven.
-const RECONCILE_WINDOW: Duration = Duration::from_secs(10);
-const RECONCILE_POLL: Duration = Duration::from_millis(500);
+/// G1 frozen marker hooks (Murphy-approved minimal adjustment):
+/// Runtime authoritative state file records one clear-intent before
+/// native delete; unresolved deletes keep the marker, not a long
+/// gate lock. Short fetch exclusion ends with the bounded request.
+#[derive(Clone)]
+pub struct ClearHooks {
+    pub local_max: Arc<dyn Fn(&str) -> Option<Option<u64>> + Send + Sync>,
+    pub record_intent:
+        Arc<dyn Fn(&str, u64, &str, &str) -> bool + Send + Sync>,
+    pub resolve_intent:
+        Arc<dyn Fn(&str, u64, &str, &str) -> bool + Send + Sync>,
+    pub pending_intents:
+        Arc<dyn Fn() -> Option<Vec<(String, u64, String, String)>> + Send + Sync>,
+}
 const TARGETS: [&str; 2] = ["gpt", "muse"];
 
 #[derive(Clone, Debug, Default, serde::Serialize, utoipa::ToSchema)]
@@ -192,6 +200,29 @@ impl Channel {
         info.map(|i| (i.num_pending, i.num_ack_pending as u64))
     }
 
+    /// Single bounded readback for clear-intent recovery: true only
+    /// on typed absent with exact stream identity match.
+    pub async fn message_absent(&self, seq: u64, stream: &str, created: &str) -> bool {
+        if stream != self.stream_name {
+            return false;
+        }
+        let Ok(s) = tokio::time::timeout(NET_LIMIT, self.js.get_stream(stream)).await
+        else {
+            return false;
+        };
+        let Ok(mut s) = s else { return false };
+        let Ok(Ok(info)) = tokio::time::timeout(NET_LIMIT, s.info()).await else {
+            return false;
+        };
+        if info.config.name != stream || info.created.unix_timestamp_nanos().to_string() != created {
+            return false;
+        }
+        matches!(
+            tokio::time::timeout(NET_LIMIT, s.get_raw_message(seq)).await,
+            Ok(Err(e)) if matches!(e.kind(), RawMessageErrorKind::NoMessageFound)
+        )
+    }
+
     /// Issue42 global pending clear (C01/C02 POC-proven mechanism):
     /// per-sequence native delete of provably untaken candidates only
     /// (H_t < seq <= cutoff, exact subject). Taken/in-flight, history
@@ -204,39 +235,28 @@ impl Channel {
     /// missing or state load failed) and refuses fail-closed; inner
     /// None means no local sequence; a value beyond the broker
     /// delivered watermark is a conflict and refuses.
-    /// G1: the work runs in a spawned task owning the clear mutex and
-    /// fetch gates, so HTTP caller cancellation/timeout cannot release
-    /// the gates while a delete request may still be processed by the
-    /// broker. An unresolved delete (response lost/timed out) keeps
-    /// the gates held until lookup proves the sequence absent.
-    pub async fn clear_pending(
-        self: &Arc<Self>,
-        local_max: Arc<dyn Fn(&str) -> Option<Option<u64>> + Send + Sync>,
-    ) -> ClearReport {
-        self.clear_pending_with(local_max, CLEAR_BUDGET, RECONCILE_WINDOW)
-            .await
+    /// G1: spawned task owns clear mutex + fetch gates only for the
+    /// short bounded request; HTTP cancellation cannot interrupt the
+    /// marker/delete sequence. Unresolved delete keeps the persisted
+    /// marker (deliver blocks that seq), gates release on return.
+    pub async fn clear_pending(self: &Arc<Self>, hooks: ClearHooks) -> ClearReport {
+        self.clear_pending_with(hooks, CLEAR_BUDGET).await
     }
-    /// Same operation with explicit finite budget/reconcile window
-    /// (isolated acceptance uses short values against a fault proxy).
     pub async fn clear_pending_with(
         self: &Arc<Self>,
-        local_max: Arc<dyn Fn(&str) -> Option<Option<u64>> + Send + Sync>,
+        hooks: ClearHooks,
         budget: Duration,
-        reconcile_window: Duration,
     ) -> ClearReport {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let me = self.clone();
-        tokio::spawn(async move {
-            me.clear_task(local_max, budget, reconcile_window, tx).await
-        });
+        tokio::spawn(async move { me.clear_task(hooks, budget, tx).await });
         rx.await
             .unwrap_or_else(|_| ClearReport::early("unknown", "clear_task_lost"))
     }
     async fn clear_task(
         self: Arc<Self>,
-        local_max: Arc<dyn Fn(&str) -> Option<Option<u64>> + Send + Sync>,
+        hooks: ClearHooks,
         budget: Duration,
-        reconcile_window: Duration,
         tx: tokio::sync::oneshot::Sender<ClearReport>,
     ) {
         let Ok(_clear_guard) = self.clear_mutex.clone().try_lock_owned() else {
@@ -256,41 +276,19 @@ impl Channel {
             return;
         };
         let deadline = Instant::now() + budget;
-        let (mut rep, unresolved) = match self
-            .clear_inner(&*local_max, deadline, reconcile_window)
-            .await
-        {
-            Ok(pair) => pair,
-            Err(rep) => (rep, None),
+        let mut rep = match self.clear_inner(&hooks, deadline).await {
+            Ok(rep) => rep,
+            Err(rep) => rep,
         };
         rep.finish();
-        if let Some((stream, seq)) = unresolved {
-            if reconcile_absent(&stream, seq, reconcile_window).await {
-                if rep.status == "unknown" {
-                    rep.status = "partial".into();
-                    rep.reason = Some("delete_timeout_reconciled".into());
-                }
-                let _ = tx.send(rep);
-                return;
-            }
-            rep.status = "unknown".into();
-            rep.reason = Some("delete_unresolved_gate_held".into());
-            let _ = tx.send(rep);
-            // Fail closed: deliver stays Waiting (fetch_busy) and a
-            // second clear stays busy until the broker state proves
-            // the unresolved sequence absent. No blind retry/delete.
-            reconcile_absent(&stream, seq, Duration::from_secs(86_400)).await;
-            return;
-        }
         let _ = tx.send(rep);
     }
 
     async fn clear_inner(
         &self,
-        local_max: &(dyn Fn(&str) -> Option<Option<u64>> + Send + Sync),
+        hooks: &ClearHooks,
         deadline: Instant,
-        reconcile_window: Duration,
-    ) -> Result<(ClearReport, Option<(jetstream::stream::Stream, u64)>), ClearReport> {
+    ) -> Result<ClearReport, ClearReport> {
         let unknown = |reason: &str| ClearReport::early("unknown", reason);
         let refused = |reason: &str| ClearReport::early("refused", reason);
         let mut stream = bounded(deadline, self.js.get_stream(&self.stream_name))
@@ -355,7 +353,7 @@ impl Channel {
                 return Err(refused("pull_waiting"));
             }
             let h = ci.delivered.stream_sequence;
-            match local_max(t) {
+            match (hooks.local_max)(t) {
                 // G2 fail closed: runtime missing or local state load
                 // failed means taken/in-flight cannot be verified.
                 None => return Err(refused("local_state_unknown")),
@@ -365,6 +363,63 @@ impl Channel {
                 _ => {}
             }
             snap.push((t, h, ci.num_pending, ci.num_ack_pending as u64));
+        }
+        let created = info.created.unix_timestamp_nanos().to_string();
+        // Existing unresolved marker first: at most one, exact
+        // identity, single bounded readback, no automatic re-delete.
+        let mut marker_cleared: Option<&str> = None;
+        match (hooks.pending_intents)() {
+            None => return Err(refused("local_state_unknown")),
+            Some(list) if list.len() > 1 => {
+                return Err(refused("clear_intent_conflict"))
+            }
+            Some(list) if list.len() == 1 => {
+                let (target, seq, stream_name, marker_created) = &list[0];
+                let idx = if target == "gpt" { 0 } else if target == "muse" { 1 } else { 2 };
+                if idx == 2
+                    || stream_name != &self.stream_name
+                    || marker_created != &created
+                {
+                    return Err(refused("clear_intent_identity_conflict"));
+                }
+                let early = |status: &str, reason: &str| {
+                    let mut rep = ClearReport {
+                        status: status.into(),
+                        reason: Some(reason.into()),
+                        cutoff,
+                        directions: snap
+                            .iter()
+                            .map(|(t, _, _, ack)| ClearDirection {
+                                target: t.to_string(),
+                                retained_taken: *ack,
+                                ..Default::default()
+                            })
+                            .collect(),
+                        ..Default::default()
+                    };
+                    rep.directions[idx].remaining = 1;
+                    rep.finish();
+                    rep
+                };
+                match bounded(deadline, stream.get_raw_message(*seq)).await {
+                    Some(Err(e))
+                        if matches!(e.kind(), RawMessageErrorKind::NoMessageFound) =>
+                    {
+                        if !(hooks.resolve_intent)(target, *seq, stream_name, marker_created)
+                        {
+                            return Err(early("unknown", "clear_intent_resolve_failed"));
+                        }
+                        marker_cleared = Some(if idx == 0 { "gpt" } else { "muse" });
+                    }
+                    Some(Ok(_)) => {
+                        return Err(early("unknown", "clear_intent_pending"));
+                    }
+                    _ => {
+                        return Err(early("unknown", "clear_intent_unproven"));
+                    }
+                }
+            }
+            _ => {}
         }
         // Enumerate subject-verified untaken candidates (H_t, cutoff].
         let mut candidates: Vec<Vec<u64>> = Vec::new();
@@ -399,22 +454,53 @@ impl Channel {
                     failure = Some("budget_exceeded");
                     break 'delete;
                 }
+                // Persist marker before the request is sent; write
+                // failure means zero delete for this item.
+                if !(hooks.record_intent)(TARGETS[idx], *seq, &self.stream_name, &created) {
+                    failure = Some("clear_intent_write_failed");
+                    break 'delete;
+                }
                 match bounded(deadline, stream.delete_message(*seq)).await {
-                    Some(Ok(true)) => rep.directions[idx].cleared += 1,
+                    Some(Ok(true)) => {
+                        if (hooks.resolve_intent)(
+                            TARGETS[idx],
+                            *seq,
+                            &self.stream_name,
+                            &created,
+                        ) {
+                            rep.directions[idx].cleared += 1;
+                        } else {
+                            failure = Some("clear_intent_resolve_failed");
+                            unresolved = Some(*seq);
+                            break 'delete;
+                        }
+                    }
                     Some(Ok(false)) => {
+                        // Broker answered: no late execution; resolve.
+                        let _ = (hooks.resolve_intent)(
+                            TARGETS[idx],
+                            *seq,
+                            &self.stream_name,
+                            &created,
+                        );
                         failure = Some("delete_not_confirmed");
                         break 'delete;
                     }
                     Some(Err(e))
                         if matches!(e.kind(), DeleteMessageErrorKind::JetStream(_)) =>
                     {
-                        // Broker answered: operation ended, not unresolved.
+                        // Broker answered: operation ended, resolve.
+                        let _ = (hooks.resolve_intent)(
+                            TARGETS[idx],
+                            *seq,
+                            &self.stream_name,
+                            &created,
+                        );
                         failure = Some("delete_failed");
                         break 'delete;
                     }
                     Some(Err(_)) => {
-                        // Request/timeout error: broker may still
-                        // process the delete; gates stay held (G1).
+                        // Marker remains; deliver blocks this seq.
                         failure = Some("delete_unresolved");
                         unresolved = Some(*seq);
                         break 'delete;
@@ -429,10 +515,10 @@ impl Channel {
         }
         // Authoritative readback: a candidate counts cleared only when
         // lookup proves it absent; present or unproven counts remaining.
-        // With an unresolved delete, readback gets the reconcile
-        // window beyond the delete budget before reporting.
+        // Short bounded readback only; unresolved marker persists
+        // beyond this request without holding either fetch gate.
         let deadline = if unresolved.is_some() {
-            deadline + reconcile_window
+            Instant::now() + Duration::from_secs(2)
         } else {
             deadline
         };
@@ -481,7 +567,43 @@ impl Channel {
             readback_failed = true;
         }
         rep.finish();
-        rep.status = if readback_failed {
+        if let Some(t) = marker_cleared {
+            rep.directions[if t == "gpt" { 0 } else { 1 }].cleared += 1;
+        }
+        // Absent proof for unresolved seq resolves its marker.
+        if let Some(seq) = unresolved {
+            let idx = candidates
+                .iter()
+                .position(|seqs| seqs.contains(&seq))
+                .unwrap_or(0);
+            if rep.directions[idx].remaining == 0
+                || matches!(
+                    bounded(
+                        Instant::now() + Duration::from_secs(2),
+                        stream.get_raw_message(seq),
+                    )
+                    .await,
+                    Some(Err(e))
+                        if matches!(e.kind(), RawMessageErrorKind::NoMessageFound)
+                )
+            {
+                if (hooks.resolve_intent)(TARGETS[idx], seq, &self.stream_name, &created)
+                    && matches!(failure, Some("delete_unresolved") | Some("delete_timeout"))
+                {
+                    failure = Some("delete_timeout_reconciled");
+                }
+            }
+        }
+        rep.status = if matches!(
+            failure,
+            Some("delete_unresolved")
+                | Some("delete_timeout")
+                | Some("clear_intent_write_failed")
+                | Some("clear_intent_resolve_failed")
+        ) {
+            rep.reason = failure.map(|r| r.into());
+            "unknown".into()
+        } else if readback_failed {
             rep.reason = Some("readback_unproven".into());
             "unknown".into()
         } else if let Some(reason) = failure {
@@ -499,30 +621,7 @@ impl Channel {
         } else {
             "complete".into()
         };
-        Ok((rep, unresolved.map(|seq| (stream, seq))))
-    }
-}
-
-/// Poll lookup until the sequence is proven absent (typed
-/// NoMessageFound) or the window expires. Present/error/timeout
-/// never prove absence.
-async fn reconcile_absent(
-    stream: &jetstream::stream::Stream,
-    seq: u64,
-    window: Duration,
-) -> bool {
-    let end = Instant::now() + window;
-    loop {
-        match tokio::time::timeout(NET_LIMIT, stream.get_raw_message(seq)).await {
-            Ok(Err(e)) if matches!(e.kind(), RawMessageErrorKind::NoMessageFound) => {
-                return true
-            }
-            _ => {}
-        }
-        if Instant::now() >= end {
-            return false;
-        }
-        tokio::time::sleep(RECONCILE_POLL.min(end - Instant::now())).await;
+        Ok(rep)
     }
 }
 

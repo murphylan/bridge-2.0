@@ -161,14 +161,16 @@ fn state(c: &Config, s: &Svc) -> St {
 fn atomic_record(c: &Config, s: &Svc, r: &Record) -> R<()> {
     let path = c.data_dir.join(s.file);
     let tmp = c.data_dir.join(format!(".{}.{}.tmp", s.file, std::process::id()));
+    let created = std::cell::Cell::new(false);
     let result = (|| -> R<()> {
         let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).map_err(|e| e.to_string())?;
+        created.set(true);
         serde_json::to_writer(&mut f, r).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
         fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
         Ok(())
     })();
-    if result.is_err() { let _ = fs::remove_file(&tmp); }
+    if result.is_err() && created.get() { let _ = fs::remove_file(&tmp); }
     result
 }
 fn read_token(c: &Config) -> R<String> {
@@ -211,6 +213,7 @@ fn nats_ready(c: &Config) -> bool {
         tokio::time::timeout(Duration::from_secs(4), async {
             let tok = c.nats_token().ok()?;
             let client = async_nats::ConnectOptions::with_token(tok).connect(c.nats_url.as_str()).await.ok()?;
+            if !client.server_info().auth_required { return None; }
             let msg = client.request("$JS.API.INFO", Vec::<u8>::new().into()).await.ok()?;
             let v: serde_json::Value = serde_json::from_slice(&msg.payload).ok()?;
             (v.get("error").is_none() && v.get("memory").is_some() && v.get("storage").is_some()).then_some(())
@@ -299,9 +302,11 @@ fn preflight(c: &Config, config_path: Option<&Path>) -> R<StartConfig> {
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         let tmp = c.data_dir.join(format!(".nats-auth.conf.{}.{}.tmp", std::process::id(), nonce));
+        let created = std::cell::Cell::new(false);
         let write_result = (|| -> R<()> {
             let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600)
                 .open(&tmp).map_err(|_| "nats auth config write failed".to_string())?;
+            created.set(true);
             let m = f.metadata().map_err(|_| "nats auth config write failed".to_string())?;
             if !m.is_file() || m.permissions().mode() & 0o077 != 0 {
                 return Err("nats auth config write failed".into());
@@ -312,7 +317,7 @@ fn preflight(c: &Config, config_path: Option<&Path>) -> R<StartConfig> {
             fs::rename(&tmp, &nats_conf).map_err(|_| "nats auth config write failed".to_string())?;
             Ok(())
         })();
-        if write_result.is_err() { let _ = fs::remove_file(&tmp); }
+        if write_result.is_err() && created.get() { let _ = fs::remove_file(&tmp); }
         write_result?;
     }
     let _ = svcs(c)?;

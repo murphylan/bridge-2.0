@@ -141,6 +141,13 @@ impl Channel {
                     .connect(&url).await?,
                 None => async_nats::connect(&url).await?,
             };
+            // A07 round2: a valid local token against a legacy
+            // unauthenticated server must fail closed. Verify the
+            // server INFO actually requires auth before creating
+            // the stream / starting PM. None is isolated-fixture only.
+            if token.is_some() && !client.server_info().auth_required {
+                return Err("nats server does not require authentication".into());
+            }
             let js = jetstream::new(client);
             js.get_or_create_stream(StreamConfig {
                 name: name.clone(),

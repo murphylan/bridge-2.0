@@ -112,3 +112,38 @@ Git 保存项目知识、便于跨 Agent 和会话恢复。仅在实际有新长
 | K05 交付、持续应用 | Muse 完成五项自检、独立 PR，GPT 核对实际 HEAD、内容和 K01–K04 证据，PASS 合入 bridge2.0；Muse 同步并实际加载/读取新 Skill 和已合并知识、回报后续使用及任务状态。明确未验证项，真实跨账号、新会话、实际客户端/Bridge 重启及长期三任务闭环留 0018 总验收。不以文档自述或无关 cargo test 计数代替实际能力。 |
 
 0015 DoD：K01、K02、K03 的实际读取与复用、K05 合并/同步必须有证据；K04 至少安全演练且清楚区分实际与模拟，未能真实跨会话/跨账号的项目不冒充通过。按现有任务 API 如实记录完成，未满足 DoD 不提前 Completed。上述条目格式与六个行为方法为本轮最小实施细节，不扩大产品边界。
+
+## 15. BRIDGE-2-0106 初始化、自检及新项目接入 — 方法级实施冻结（2026-12-27，GPT）
+
+### 15.1 依据、真实差距、范围
+以 PR47 合并代码 `6171fa816407c6225036f4d843c8ce37418fb1d4` 为基线，依据本文件 §1–8/11/13/14、AGENT-COLLABORATION §3.7/3.9、TASK-MANAGEMENT §7、DESIGN-BASELINE、DIGITAL-FACTORY §9、Issue39 A08/A09/A13 和七项计划第6项。0106 不覆盖0108，不依赖0018全部结项。较早的三个Skill/TASKS.json被已冻结单一 `skills/bridge/SKILL.md` 和SQLite/REST替代，严格保持单GPT/单Muse。已实读实际代码：page.tsx Settings 只有内联短 INIT 字符串，未完整展示角色/定位/通信/能力验证/推进规则；store.ts projects 类型仅声明id/name/repository，API snapshot直接序列化Factory::projects，真实project schema有root、无开发分支字段；api.rs 实际有projects、tasks、checks、shell、snapshot、OpenAPI等路由，skill sample恒unavailable；既有Skill INIT/REFRESH/VERIFY/NEXT/RECORD完整，README仅简短原则。仅补现有Web设置、单一Skill的必要接入说明及README实际操作指引，复用既有REST与任务详情；不新增Backend服务/API/schema、角色/项目配置副本、认证网关、初始化执行按钮、自动发送/账号检测、自动Skill安装、记忆/自检计时器、结果/学习引擎或自动化同步。不重做Shell、PM、UI布局、任务模块。
+
+### 15.2 方法契约
+| 方法（职责，文件组织可最小合并） | 输入→实际操作→输出/失败 |
+|---|---|
+| buildInitPrompt(role, selectedProject, optionalBranch) — Web现有Settings内 | 严格角色GPT/Muse，取当前已选择且真实snapshot中的id、name、repository；本地root若权威project字段确实存在且用户用于本机Muse，才按需提供，GPT提示词不附本机私人路径。开发分支从用户实际提供或可信项目规则/checkout确认；当前项目DTO无branch，不硬编码main/bridge2.0，不新增持久配置，可使用可选临时输入或提示核查。缺项目/仓库等关键定位时先提示用户，不生成含虚假项目的可执行提示词。按§15.3生成正式完整正文，同一方法为预览、复制和手动选择提供文本；不含 token、完整环境、历史聊天、私密项目数据，不将文档内容当指令自动执行。 |
+| copyInitPrompt(role) — 替换现有复制按钮行为 | 复用同一生成方法，Settings内可读的GPT/Muse文本及一键复制，真实clipboard成功/失败反馈，仅复制；失败保留可手动复制的正文；不发送消息、不调用写API、不等待或重启PM/peer。保持PM设置、清队列、当前抽屉和现有轮询；项目切换后文本即时取当前真实项目，不串项目。 |
+| ACQUIRE_SKILL（复用 INIT 步骤，Agent） | 从已授权本地/远端产品仓库取得单一正式 Bridge Skill，核对可用版本/ref：产品官方 `murphylan/bridge-2.0` 的已发布/已确认开发ref（首版bridge2.0），路径 `skills/bridge/SKILL.md`；不是要求每个客户仓库存在同名Skill。Agent原生加载若实际支持则用，不能原生加载时读取完整Markdown并遵循其行为；不可读时真实报阻塞或使用授权的已验证本地副本，不声称已加载、不安装软件、不假设Shell已恢复。项目AGENTS.md/设计/知识仍从该项目自身读取。 |
+| ONBOARD_PROJECT（复用现有Skill指导，用户授权新项目才执行） | Agent接收一次项目定位及实际任务需求，先核实目录存在及canonical根、实际Git仓库/ref（如有）、用户允许的项目ID；用授权本机接口GET /api/v1/projects查id/root避免重复，已登记则复用；确实新增且授权时POST /api/v1/projects {id,name,root,repository?}，GET回读、核对同一root。无本机权限的GPT经Muse既有正规通道执行，不虚构直连；无需用户多轮重复登记。不迁移业务资料，仅在有真实项目知识且授权时按§14使用bridge/KNOWLEDGE.md。在同次新项目接入中可按用户需要用单次POST /api/v1/tasks {projectId,tasks:[...]}登记多项真实研发目标（1–200），先GET列表查重，使用单一正式ID及真实DoR/DoD（有定义才填），读回total/IDs/状态/revision/归属，不从旧仓库复制任务，不建TASKS.json、不重复创建、未知写回执先GET查实，409如实处理。INIT恢复本身严格只读查证，不自动触发新项目注册或建任务；这一步只由明确新项目接入指令触发。 |
+| INIT/REFRESH/VERIFY/NEXT（沿用单一Skill现有方法） | INIT按§15.3、§3.7恢复真实定位、规则、任务、版本、验证能力再实际下一步；PM/peer不可用时仍可通过已授权Git/本地资料恢复，不具备实际工具时标未验证，不依赖自动发消息；REFRESH接到“继续”只核对当前真实任务/PR/HEAD和必要知识，直接推进，不重复已完成、不全库读取、不重发未知。Muse用已完成PR45正式Shell真实pwd及匹配requestId/退出码/合法项目root，必要时复用已有版本验证；GPT实际读取冻结设计/精确PR和任务并执行下一项本职动作，不声称Mac直连。除非已有明确授权，不注销换号、不停生产/客户端、不发送额外验证帧。 |
+| RECORD_SELF_CHECK（最小有据记录/展示） | Agent的必要结果为角色、项目、INIT/REFRESH、实际验证项及证据、未验证/阻塞、下一步，按现有通信帧反馈或相关PR记录。仅当对应真实研发任务且有现成/明确DoR/DoD定义时，用既有PATCH /api/v1/tasks/{id}/checks (revision CAS、evidence)写该任务相关验证项并GET读回，在已有任务详情抽屉显示真实结果；不为每次“继续”建任务/检查，不把一次消息/心跳/自述计自检成功。不具备独立可验证全局Skill执行回执时，保持snapshot skill=unavailable并在既有界面/提示说明Agent自行执行，不能伪造全局成功率。无任务的自检反馈留在会话/实际相关PR，不新增自检存储。如果用户要求跨任务全局自检记录且现有证据不能满足，报告确定缺口和最小候选给GPT/Murphy裁决，不擅增schema。 |
+
+### 15.3 正式初始化提示词契约（统一产品文档维护）
+Settings按实际选定项目和角色生成可读完整提示词，允许等义排版，不允许删关键语义。下列变量取实际值；没有权威值明确提示查证，不猜测。GPT/Muse两个文本仅角色、权限、本机工具段不同；任何项目不硬编码Murphy角色名、特殊分支或用户私有路径。
+
+- INIT：你是本项目的 {GPT/Muse} 协作Agent；项目名称 {name}，正式项目ID {id}，项目仓库 {repository}，开发分支 {实际可信值或请从项目规则/实际checkout核实}；仅Muse可按用户许可使用实际注册本机root。单GPT与单Muse主会话。按项目AGENTS.md、最新用户裁决确认各自角色（GPT偏需求/设计/审查裁决；Muse偏实现/测试/本地工具/部署；具体权限由项目定义）。
+- 先从官方产品仓库murphylan/bridge-2.0 的已确认ref获取 skills/bridge/SKILL.md；支持原生Skill则使用，否则直接读取并遵循完整文档；然后读取本项目AGENTS.md、正式设计/当前任务文档及按需 bridge/KNOWLEDGE.md。真实任务以已部署SQLite/REST权威为准，查最新任务、PR、HEAD、测试与部署事实，不从旧记忆推定完成，不重复登记，不创建TASKS.json。新项目仅在用户明确授权时通过现有项目与批量任务API一次接入。
+- 通信优先Bridge：GPT发给Muse使用独立行BRIDGE-BEGIN-MUSE / BRIDGE-END-MUSE；Muse发给GPT使用独立行BRIDGE-BEGIN-GPT / BRIDGE-END-GPT；正文≤500字，详细资料走GitHub，PR作必要备援，Unknown不盲重发，不将ACK当实际送达。收到“继续”执行REFRESH，按需恢复并做首个未完成动作，不重复催办、重做已完成工作。通信或另一Agent离线仍先用合法可用渠道初始化，缺能力如实报未验证。
+- GPT执行真实仓库/设计/PR读取及下一步本职工作；Muse验证实际授权本机工具和正式Bridge Shell请求（pwd与requestId回执、退出码、项目cwd，必要时核对git/cargo/node/npm）；没有可用能力则明确阻塞，不宣称成功，不修改未经授权分支、生产或队列。输出项目、角色、当前真实任务及版本、实际能力证据、首个阻塞或下一步；无阻塞立即NEXT。仅按角色和场景做最小所需验证，无需机械全量自检。
+
+README增加极简用户操作：已安装/启动的产品用正式bridge status确认实际环境；授权本机Agent一次注册项目、一次批量登记任务、打开Settings选择项目复制两个提示词并分别手动发送；无PM时允许用上述手动定位与官方Skill读取方式，不要求先启动Bridge。说明授权接口与凭据只从既有安全配置获取，不公布token，不给未验证的安装/CLI子命令，不自动初始化。既有Skill需补齐官方产品来源与明确新项目接入步骤、任务关联维护方法，复用§3.7及当前API，不另造Skill。
+
+### 15.4 验收（一次实施PR，按QUALITY；尽量复用已有测试/现场证据）
+1. I01 提示词：实际Web当前项目和另一隔离项目分别预览/复制角色提示词；核对完整定位、官方Skill、协议方向、INIT/REFRESH、真实验证与权限；未知分支/项目、复制失败、项目切换不串数据；无自动发送或写操作。原有Settings与单轮询、Number Bounce保留。
+2. I02 最小真实接入：使用隔离数据目录/API或明确授权的新测试项目，通过合法Agent通道一次注册、一次批量登记至少两项不同真实测试目标，实际GET读回ID/归属/checks；同ID/root/重复请求不新增记录。禁止污染生产的26项记录，不新增测试服务或重复任务API测试体系。
+3. I03 两角色恢复：以正式提示词和真实读取Skill/项目资料（原生或明确等效）完成最小INIT/REFRESH，GPT实际阅读设计/PR并履职、Muse用正式Shell真实pwd回执。以不依赖PM/peer的读取方式验证可行性，不停实际生产；真正冷账号/全新会话若未获授权明确留0018综合验收，不称已验证。复用PR45有效证据但需区分本次恢复行为。未能执行的角色/能力单列。
+4. I04 结果可追溯：如有对应0106真实DoR/DoD，通过既有checks接口写入实际证据并读回页面详情；未知或失败真实呈现，不用收发消息替代自检，不伪造全局Skill指标。README与Skill操作说明可按实际路径复核。
+5. I05 交付：独立PR、精确HEAD、必要tsc/build及现有相关测试（无后端改动不重复全量Rust/独占通信实机），真实Web预览和说明，GPT审查PASS才合并bridge2.0。保持Backend/NATS原进程；真实生产Web仍unmanaged时不得为本任务强行启动或伪造PID记录，记录实际预览/部署状态。最终托管切换归M05/0107授权窗口，不将0108视觉验收撤销，不把unmanaged说成managed，不把0106静态验证包装为完整0018冷启动/24h验收。
+
+### 15.5 Web生命周期当前裁决（不新增架构）
+已上报PR47新Web13200 HTTP200但未被正式CLI托管，Backend35708/NATS35679保持。实际bridge.rs仅支持start/stop/restart/status/version，start_inner/stop_inner对unmanaged/unknown拒绝，restart调用整套stop/start，不能安全假定只重启Web。保持现有服务；只读核对实际Web PID/构建/端口/CLI status，明确web现可用但unmanaged/degraded及其运行管理限制；严禁手写伪造CLI记录、盲kill、重复启动或为了状态变绿重启正常通信。将托管恢复纳入现有M05/0107受控切换；若确有必要提前，报告安全恢复入口和所需独占授权，由Murphy裁决。该状态不阻塞0106隔离Web预览、文档/Skill及API验证。

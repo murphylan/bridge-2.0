@@ -129,7 +129,9 @@ impl Telemetry {
             if kind == "draft_blocked" { g.alerts.insert(format!("draft_blocked:{}", target.unwrap_or("")), "draft_blocked".into()); } if kind == "delivered" { g.alerts.remove(&format!("draft_blocked:{}", target.unwrap_or(""))); } if kind == "delivered" || kind == "parked" { g.alerts.remove(&format!("unknown:{}", target.unwrap_or(""))); }
             if kind == "nudge_delivered" || kind == "nudge_parked" { g.alerts.remove(&format!("nudge_unknown:{}", target.unwrap_or(""))); }
             if kind == "published" { g.alerts.remove(&format!("publish_fail:{}", target.unwrap_or(""))); }
-            if matches!(kind, "unknown" | "parked" | "nudge_unknown" | "nudge_parked" | "patrol_fail" | "publish_fail") {
+            if kind == "capture_recovered" { g.alerts.remove(&format!("capture_unknown:{}", target.unwrap_or(""))); }
+            if kind == "capture_aligned" { g.alerts.remove(&format!("capture_gap:{}", target.unwrap_or(""))); }
+            if matches!(kind, "unknown" | "parked" | "nudge_unknown" | "nudge_parked" | "patrol_fail" | "publish_fail" | "capture_unknown" | "capture_gap") {
                 g.alerts.insert(
                     format!("{}:{}", kind, target.unwrap_or("")),
                     reason.unwrap_or(kind).to_string(),

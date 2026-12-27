@@ -1,4 +1,10 @@
-use crate::channel::Channel;
+use crate::channel::{Channel, PublishStream, NET_LIMIT};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 use crate::gpt_adapter::{parse_frames, AdapterState, GptAdapter, SendOutcome, Turn};
 use crate::heartbeat::Heartbeat;
 use crate::muse_adapter::MuseAdapter;
@@ -90,131 +96,569 @@ impl Agent {
         }
     }
 }
-/// Baseline belongs to the source direction: each source
-/// initializes, collects and advances independently (D02).
+// Sources: Bridge 1.0 rust-pm/src/lib.rs, blob
+// d775bd54459ae9a93e92b5c863f77c10174ae08a: keys, align,
+// capture_multi, gap_frame/context/neighbor/historical_id and seed_gap_ids.
+// Only capture identity/continuity is ported; no 1.0 queue or send state.
+fn digest(s: &str) -> String {
+    format!("{:x}", Sha256::digest(s.as_bytes()))
+}
+fn keys(rows: &[Turn]) -> Vec<String> {
+    rows.iter().map(|r| digest(&format!("{}\0{}", r.role, r.text))).collect()
+}
+
+// Only hashes of observed rows/frames and aliases are retained, not chat
+// text. At capacity we keep the existing evidence and fail closed on
+// disjoint snapshots; aligned live capture still works. No eviction of
+// pending recovery evidence. A checkpoint is independent per source.
+const ALIAS_LIMIT: usize = 16_384;
+const CHECKPOINT_VERSION: u8 = 1;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+struct Tail {
+    row: String,
+    handled: Vec<String>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct Cursor {
+    session: Option<String>,
+    epoch: u64,
+    sequence: u64,
+    anchor: Vec<String>,
+    tail: Option<Tail>,
+    aliases: BTreeSet<String>,
+    saturated: bool,
+    // If a crash interrupts gap recovery, remaining rows must still use
+    // gap evidence; alignment to a partially committed row is not proof.
+    gap_in_progress: bool,
+    gap_ambiguous: bool,
+    gap_emitted: bool,
+}
+impl Cursor {
+    fn empty(session: Option<&str>, epoch: u64) -> Self {
+        Self {
+            session: session.map(str::to_owned), epoch, sequence: 0,
+            anchor: vec![], tail: None, aliases: BTreeSet::new(),
+            saturated: false, gap_in_progress: false, gap_ambiguous: false, gap_emitted: false,
+        }
+    }
+    fn remember(&mut self, id: String) {
+        if self.aliases.contains(&id) { return; }
+        if self.aliases.len() >= ALIAS_LIMIT {
+            self.saturated = true;
+        } else {
+            self.aliases.insert(id);
+        }
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Pending {
+    id: String,
+    body: String,
+    target: String,
+    stream: PublishStream,
+    at_ms: u64,
+    after: Cursor,
+    unknown: bool,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Checkpoint {
+    version: u8,
+    source: String,
+    cursor: Cursor,
+    pending: Option<Pending>,
+}
+
+#[derive(Clone, Debug)]
+struct Frame {
+    body: String,
+    body_key: String,
+    primary: String,
+    context: String,
+    historical: String,
+    prev: Option<String>,
+    next: Option<String>,
+    start_next: Option<String>,
+    end_prev: Option<String>,
+    has_prev: bool,
+    has_next: bool,
+}
+impl Frame {
+    fn seed(&self, cursor: &mut Cursor, historical: bool) {
+        for id in [&self.body_key, &self.primary, &self.context] {
+            cursor.remember(id.clone());
+        }
+        for id in [&self.prev, &self.next, &self.start_next, &self.end_prev].into_iter().flatten() {
+            cursor.remember(id.clone());
+        }
+        if historical {
+            cursor.remember(self.historical.clone());
+        }
+    }
+    fn known_gap(&self, cursor: &Cursor, ambiguous: bool) -> bool {
+        let seen = &cursor.aliases;
+        cursor.saturated
+            || seen.contains(&self.primary)
+            || seen.contains(&self.context)
+            || seen.contains(&self.historical)
+            // Boundary aliases (1.0): fuller context can match a
+            // formerly truncated first/last row, and vice versa.
+            || self.start_next.as_ref().is_some_and(|id| seen.contains(id))
+            || self.end_prev.as_ref().is_some_and(|id| seen.contains(id))
+            || (!self.has_next && self.prev.as_ref().is_some_and(|id| seen.contains(id)))
+            || ((!self.has_prev || ambiguous) && seen.contains(&self.body_key))
+    }
+}
+
+fn frame_rows(agent: Agent, turns: &[Turn], row_keys: &[String]) -> Vec<Vec<Frame>> {
+    let mut ordinals: BTreeMap<String, usize> = BTreeMap::new();
+    let mut contexts: BTreeMap<String, usize> = BTreeMap::new();
+    turns.iter().enumerate().map(|(row, turn)| {
+        if turn.role != "assistant" { return vec![]; }
+        let prev = row.checked_sub(1).map(|i| row_keys[i].as_str());
+        let next = row_keys.get(row + 1).map(String::as_str);
+        parse_frames(&turn.text, agent.marker()).into_iter().enumerate().map(|(index, body)| {
+            // Direction, frame index, context and occurrence are all
+            // fingerprinted. JSON tuples avoid delimiter ambiguity.
+            let identity = |kind: &str, a: Option<&str>, b: Option<&str>, ordinal: usize| {
+                digest(&serde_json::json!([kind, agent.subject(), agent.other().subject(),
+                    &body, index, a, b, ordinal]).to_string())
+            };
+            let base = identity("gap/v2", prev, None, 0);
+            let ordinal = ordinals.entry(base).or_default();
+            let primary = identity("gap/v2", prev, None, *ordinal);
+            *ordinal += 1;
+            let base = identity("gap/v3", prev, next, 0);
+            let ordinal = contexts.entry(base).or_default();
+            let context = identity("gap/v3", prev, next, *ordinal);
+            *ordinal += 1;
+            let body_key = digest(&serde_json::json!(["gap/v1", agent.subject(), &body]).to_string());
+            let historical = identity("historical", prev, next, 0);
+            // Boundary aliases are seeded when an occurrence actually
+            // lies at that boundary; on lookup we can compare either.
+            let prev_id = prev.map(|key| identity("prev", Some(key), None, 0));
+            let next_id = next.map(|key| identity("next", Some(key), None, 0));
+            let start_next = next.map(|key| identity("start-next", Some(key), None, 0));
+            let end_prev = prev.map(|key| identity("end-prev", Some(key), None, 0));
+            Frame { body, body_key, primary, context, historical, prev: prev_id, next: next_id,
+                start_next, end_prev, has_prev: prev.is_some(), has_next: next.is_some() }
+        }).collect()
+    }).collect()
+}
+
+fn remember_frame(cursor: &mut Cursor, f: &Frame, historical: bool) {
+    // Do not seed start/end aliases for an interior row. This is the
+    // boundary rule in 1.0 seed_gap_ids.
+    let mut f = f.clone();
+    if f.has_prev { f.start_next = None; }
+    if f.has_next { f.end_prev = None; }
+    f.seed(cursor, historical);
+}
+
+fn mark_row(cursor: &mut Cursor, row_keys: &[String], frames: &[Frame], row: usize, handled: usize) {
+    cursor.anchor = row_keys[..=row].to_vec();
+    cursor.tail = Some(Tail {
+        row: row_keys[row].clone(),
+        handled: frames[..handled].iter().map(|f| f.body_key.clone()).collect(),
+    });
+}
+
+fn baseline(agent: Agent, turns: &[Turn], session: Option<&str>, epoch: u64) -> Cursor {
+    let mut c = Cursor::empty(session, epoch);
+    let k = keys(turns);
+    let frames = frame_rows(agent, turns, &k);
+    for (row, fs) in frames.iter().enumerate() {
+        for f in fs { remember_frame(&mut c, f, true); }
+        mark_row(&mut c, &k, fs, row, fs.len());
+    }
+    c
+}
+
+struct Candidate {
+    id: String,
+    body: String,
+    after: Cursor,
+}
+struct Plan {
+    candidate: Option<Candidate>,
+    after: Cursor,
+    gap: Option<&'static str>,
+}
+
+// Plan exactly one publish from an already committed cursor. Non-frame
+// rows and historical aliases advance in the same candidate checkpoint.
+// No unconfirmed frame is ever skipped by a subsequent candidate.
+fn plan(agent: Agent, cursor: &Cursor, turns: &[Turn], unverified_restart: bool) -> Plan {
+    let k = keys(turns);
+    let frames = frame_rows(agent, turns, &k);
+    // A smaller presentation of our already-accounted window is not
+    // a new boundary. Keeping the longer anchor prevents A,B,C ->
+    // A,B -> A,B,C from publishing C twice.
+    if !k.is_empty() && k.len() < cursor.anchor.len() &&
+        cursor.anchor.windows(k.len()).any(|w| w == k.as_slice()) {
+        return Plan { candidate: None, after: cursor.clone(), gap: Some("history_window_shrunk") };
+    }
+    let mut c = cursor.clone();
+    let mut skip = 0;
+    let mut gap = None;
+    let mut mutated = None;
+    let mut start = match align(&cursor.anchor, &k) {
+        Ok(n) => n,
+        Err(reason) => {
+            // 1.0 tail recovery: an assistant row can grow in-place.
+            // Only a unique prior row boundary + preserved frame prefix
+            // can prove continuation; never replay an edited prefix.
+            let tail = cursor.tail.as_ref();
+            let prefix = cursor.anchor.len().checked_sub(1)
+                .filter(|n| *n > 0).and_then(|n| align(&cursor.anchor[..n], &k).ok());
+            if let (Some(t), Some(n)) = (tail, prefix) {
+                if n < frames.len() && !t.handled.is_empty() && turns[n].role == "assistant" {
+                    let observed: Vec<_> = frames[n].iter().map(|f| f.body_key.clone()).collect();
+                    if observed.starts_with(&t.handled) {
+                        skip = t.handled.len();
+                        n
+                    } else {
+                        // Same boundary, edited/incomplete old row:
+                        // do not emit its rewritten old frames.
+                        mutated = Some(n);
+                        gap = Some(reason);
+                        0
+                    }
+                } else {
+                    gap = Some(reason);
+                    0
+                }
+            } else {
+                gap = Some(reason);
+                0
+            }
+        }
+    };
+    // Resume the remaining frames in a partially committed row even
+    // when the row fingerprint itself has not changed.
+    if start > 0 && skip == 0 {
+        if let Some(t) = &cursor.tail {
+            let row = start - 1;
+            if k.get(row) == Some(&t.row) && t.handled.len() < frames[row].len() {
+                let observed: Vec<_> = frames[row].iter().map(|f| f.body_key.clone()).collect();
+                if observed.starts_with(&t.handled) {
+                    start = row;
+                    skip = t.handled.len();
+                }
+            }
+        }
+    }
+    let gap_mode = gap.is_some() || cursor.gap_in_progress;
+    c.gap_in_progress = gap_mode;
+    c.gap_ambiguous = cursor.gap_ambiguous || gap == Some("ambiguous_history_overlap");
+    // Aligned historical rows can seed aliases for newly visible
+    // neighbours, but never are considered new publishes.
+    for fs in frames.iter().take(start) {
+        for f in fs { remember_frame(&mut c, f, true); }
+    }
+    let historical_rows: Vec<usize> = if gap_mode {
+        frames.iter().enumerate().filter(|(_, fs)| fs.iter().any(|f| cursor.aliases.contains(&f.historical)))
+            .map(|(row, _)| row).collect()
+    } else { vec![] };
+    for row in start..frames.len() {
+        let fs = &frames[row];
+        let skip_row = if row == start { skip } else { 0 };
+        for (idx, f) in fs.iter().enumerate() {
+            if idx < skip_row { remember_frame(&mut c, f, false); continue; }
+            let before_historical = historical_rows.iter().any(|&n| n > row &&
+                frames[n].iter().any(|old| old.body_key == f.body_key));
+            let suppress = mutated == Some(row) || (gap_mode &&
+                (unverified_restart || before_historical ||
+                 f.known_gap(&c, c.gap_ambiguous)));
+            remember_frame(&mut c, f, suppress);
+            mark_row(&mut c, &k, fs, row, idx + 1);
+            if suppress { continue; }
+            let Some(sequence) = c.sequence.checked_add(1) else {
+                return Plan { candidate: None, after: cursor.clone(), gap: Some("sequence_overflow") };
+            };
+            c.sequence = sequence;
+            if gap_mode { c.gap_emitted = true; }
+            let id = digest(&serde_json::json!(["capture/v1", agent.subject(), c.epoch,
+                &c.session, sequence, &f.primary, &f.context]).to_string());
+            return Plan { candidate: Some(Candidate { id, body: f.body.clone(), after: c.clone() }),
+                after: c, gap };
+        }
+        mark_row(&mut c, &k, fs, row, fs.len());
+    }
+    // A fully observed nonempty snapshot is the new bounded row anchor.
+    // On disjoint history, this avoids indefinitely sticking to a
+    // vanished old window. Ambiguities are explicitly reported.
+    if let Some(row) = frames.len().checked_sub(1) {
+        mark_row(&mut c, &k, &frames[row], row, frames[row].len());
+    }
+    // A gap rebase which only saw historical/ambiguous rows must
+    // retain the gap guard until a distinct occurrence is committed.
+    if !gap_mode || c.gap_emitted {
+        c.gap_in_progress = false;
+        c.gap_ambiguous = false;
+        c.gap_emitted = false;
+    }
+    Plan { candidate: None, after: c, gap }
+}
+
+fn file_path(dir: &Path, agent: Agent) -> PathBuf {
+    dir.join(format!("patrol-{}-capture.json", agent.subject()))
+}
+fn load_checkpoint(path: &Path, agent: Agent) -> io::Result<Option<Checkpoint>> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let dir = std::fs::metadata(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+    if !meta.is_file() || meta.mode() & 0o077 != 0 || meta.uid() != dir.uid() {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "checkpoint permissions"));
+    }
+    let cp: Checkpoint = serde_json::from_slice(&std::fs::read(path)?)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "checkpoint decode"))?;
+    if cp.version != CHECKPOINT_VERSION || cp.source != agent.subject() ||
+        cp.cursor.aliases.len() > ALIAS_LIMIT || cp.pending.as_ref().is_some_and(|p|
+            p.target != agent.other().subject() || p.after.aliases.len() > ALIAS_LIMIT ||
+            p.after.session != cp.cursor.session || p.after.epoch != cp.cursor.epoch ||
+            cp.cursor.sequence.checked_add(1) != Some(p.after.sequence)) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "checkpoint identity"));
+    }
+    Ok(Some(cp))
+}
+
+fn persist_checkpoint(path: &Path, cp: &Checkpoint) -> io::Result<()> {
+    // Same atomic replace / fsync order as Runtime::persist_map.
+    let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let temp = path.with_extension(format!("{}.{}.tmp", std::process::id(), now_ms()));
+    let bytes = serde_json::to_vec(cp).map_err(|_| io::ErrorKind::InvalidData)?;
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp)?;
+    let result = (|| {
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&temp, path)?;
+        std::fs::File::open(dir)?.sync_all()
+    })();
+    if result.is_err() { let _ = std::fs::remove_file(&temp); }
+    result
+}
+
+fn retry_protected(p: &Pending, current: &PublishStream, now: u64, same_session: bool) -> bool {
+    same_session && !p.unknown && p.stream.same_generation(current)
+        && p.stream.duplicate_window_ms == current.duplicate_window_ms
+        && now.checked_sub(p.at_ms).and_then(|age|
+            age.checked_add(NET_LIMIT.as_millis() as u64))
+            .is_some_and(|age| age < current.duplicate_window_ms)
+}
+
+#[derive(Default)]
+pub struct CaptureOutcome {
+    pub published: usize,
+    pub confirmed: bool,
+}
+
+/// Two independent source state machines, each with one pending intent.
 pub struct Patrol {
     pub interval: Duration,
-    pub data_dir: std::path::PathBuf,
-    seen: [Vec<String>; 2],
-    initialized: [bool; 2],
+    data_dir: PathBuf,
+    states: [Option<Checkpoint>; 2],
+    loaded: [bool; 2],
+    blocked: [bool; 2],
+    local_pending: [bool; 2],
+    remote_unverified: [bool; 2],
+    gap_alert: [bool; 2],
 }
 impl Patrol {
-    pub fn new() -> Self {
-        Self {
-            interval: Duration::from_secs(5),
-            data_dir: std::path::PathBuf::from(
-                std::env::var("BRIDGE_DATA_DIR").unwrap_or_else(|_| {
-                    format!("{}/.bridge-2.0", std::env::var("HOME").unwrap_or_default())
-                }),
-            ),
-            seen: [vec![], vec![]],
-            initialized: [false, false],
+    pub fn new(data_dir: PathBuf) -> Self {
+        Self { interval: Duration::from_secs(5), data_dir, states: [None, None],
+            loaded: [false; 2], blocked: [false; 2], local_pending: [false; 2],
+            remote_unverified: [false; 2], gap_alert: [false; 2] }
+    }
+    fn idx(a: Agent) -> usize { match a { Agent::Gpt => 0, Agent::Muse => 1 } }
+
+    fn diagnostic(agent: Agent, kind: &str, reason: &str) {
+        crate::telemetry::record(kind, agent.subject(), Some(agent.other().subject()), None, Some(reason));
+        eprintln!("patrol capture source={} reason={reason}", agent.subject());
+    }
+    fn save(&mut self, agent: Agent, cp: Checkpoint) -> bool {
+        let idx = Self::idx(agent);
+        if persist_checkpoint(&file_path(&self.data_dir, agent), &cp).is_err() {
+            // Rename may already have landed. Never overwrite from stale
+            // memory after any persistence failure; restart reloads disk.
+            self.blocked[idx] = true;
+            Self::diagnostic(agent, "capture_unknown", "checkpoint_write");
+            return false;
         }
+        self.states[idx] = Some(cp);
+        true
     }
-    fn idx(a: Agent) -> usize {
-        match a {
-            Agent::Gpt => 0,
-            Agent::Muse => 1,
+    fn commit_pending(&mut self, agent: Agent) -> bool {
+        let idx = Self::idx(agent);
+        let mut cp = self.states[idx].as_ref().expect("loaded").clone();
+        let Some(pending) = cp.pending.take() else { return false; };
+        cp.cursor = pending.after;
+        if !self.save(agent, cp) { return false; }
+        self.local_pending[idx] = false;
+        crate::telemetry::record("capture_recovered", agent.subject(), Some(agent.other().subject()), None, None);
+        true
+    }
+    async fn publish_intent(
+        agent: Agent, p: &Pending, ch: &Channel,
+    ) -> Option<crate::channel::PublishReceipt> {
+        let ack = ch.publish_with_id(&p.target, &p.body, agent.subject(), &p.id).await.ok()?;
+        if ack.stream != p.stream.name || ack.sequence <= p.stream.last_sequence {
+            return None;
         }
-    }
-    fn frames(from: Agent, turns: &[Turn]) -> Vec<String> {
-        turns
-            .iter()
-            .flat_map(|t| parse_frames(&t.text, from.marker()))
-            .collect()
-    }
-    pub fn init_baseline(&mut self, gpt: &[Turn], muse: &[Turn]) {
-        self.seen[0] = Self::frames(Agent::Gpt, gpt);
-        self.seen[1] = Self::frames(Agent::Muse, muse);
-        self.initialized = [true, true];
-    }
-    pub fn new_frames(&self, from: Agent, turns: &[Turn]) -> Vec<String> {
-        if !self.initialized[Self::idx(from)] {
-            return vec![];
+        let observed = ch.publish_stream().await?;
+        if !p.stream.same_generation(&observed) || observed.last_sequence < ack.sequence {
+            return None;
         }
-        let cur = Self::frames(from, turns);
-        let prev = &self.seen[Self::idx(from)];
-        // 1.0 align (rust-pm lib.rs:1429) adapted: unique overlap only
-        match align(prev, &cur) {
-            Ok(n) => cur[n..].to_vec(),
-            Err(_) => vec![],
-        }
+        Some(ack)
     }
-    pub fn advance(&mut self, from: Agent, body: &str) {
-        self.seen[Self::idx(from)].push(body.to_string());
+    fn mark_unknown(&mut self, agent: Agent, reason: &str) {
+        let idx = Self::idx(agent);
+        let mut cp = self.states[idx].as_ref().expect("loaded").clone();
+        if let Some(p) = &mut cp.pending { p.unknown = true; }
+        let _ = self.save(agent, cp);
+        Self::diagnostic(agent, "capture_unknown", reason);
     }
     pub fn should_ack(outcome: &SendOutcome) -> bool {
         matches!(outcome, SendOutcome::Delivered(_))
     }
-    /// One source direction. Read failure neither initializes nor
-    /// advances this source and never blocks the other source.
+    /// Read failure doesn't initialize/advance this source. An accepted
+    /// broker duplicate commits the capture cursor but not the counter.
     pub async fn tick_source(
-        &mut self,
-        agent: Agent,
-        read: Result<Vec<Turn>, String>,
-        ch: &Channel,
+        &mut self, agent: Agent, session: Option<&str>,
+        read: Result<Vec<Turn>, String>, ch: &Channel,
         snapshot: &std::sync::Mutex<Snapshot>,
-    ) -> usize {
+    ) -> CaptureOutcome {
+        let mut outcome = CaptureOutcome::default();
         let turns = match read {
-            Ok(t) => t,
-            Err(e) => {
+            Ok(t) if !t.is_empty() => t,
+            _ => {
                 snapshot.lock().unwrap().invalidate();
-                eprintln!("patrol read failed source={} reason={e}", agent.subject());
-                return 0;
+                eprintln!("patrol read failed source={}", agent.subject());
+                return outcome;
             }
         };
         snapshot.lock().unwrap().observe(turns.clone(), now_ms());
         let idx = Self::idx(agent);
-        if !self.initialized[idx] {
-            // F02 restart recovery: pending checkpoint means a publish
-            // intent was persisted but not confirmed; keep it for
-            // same-ID recovery, do not blind-replay history.
-            let ckpt = self.data_dir
-                .join(format!("patrol-{}-pending.json", agent.subject()));
-            if let Ok(raw) = std::fs::read_to_string(&ckpt) {
-                eprintln!("patrol pending recovery source={} bytes={}", agent.subject(), raw.len());
-            }
-            self.seen[idx] = Self::frames(agent, &turns);
-            self.initialized[idx] = true;
-            return 0;
-        }
-        let mut published = 0;
-        for body in self.new_frames(agent, &turns) {
-            // A06 stable occurrence ID: source + preceding context +
-            // occurrence count, never body hash alone or random.
-            let seen = &self.seen[idx];
-            let occ = seen.iter().filter(|b| *b == &body).count();
-            let ctx = seen.last().cloned().unwrap_or_default();
-            let mut h: u64 = 0xcbf29ce484222325;
-            for b in format!("{}|{}|{}|{}", agent.subject(), ctx, body, occ).bytes() {
-                h ^= b as u64;
-                h = h.wrapping_mul(0x100000001b3);
-            }
-            let msg_id = format!("{}-{:016x}", agent.subject(), h);
-            // F02: atomic pending-intent checkpoint in data_dir
-            let ckpt = self.data_dir
-                .join(format!("patrol-{}-pending.json", agent.subject()));
-            let tmp = ckpt.with_extension("tmp");
-            if std::fs::write(&tmp, format!("{{\"msgId\":\"{}\",\"body\":{:?}}}", msg_id, body)).is_err()
-                || std::fs::rename(&tmp, &ckpt).is_err() {
-                eprintln!("patrol checkpoint failed source={}", agent.subject());
-                break;
-            }
-            let frame = body.clone();
-            match ch.publish_with_id(agent.other().subject(), &frame, agent.subject(), &msg_id).await {
-                Ok(duplicate) => {
-                    if !duplicate { published += 1; }
-                self.advance(agent, &body);
-                    let _ = std::fs::remove_file(&ckpt);
+        let session = session.filter(|s| !s.is_empty());
+        if self.blocked[idx] { return outcome; }
+        if !self.loaded[idx] {
+            self.loaded[idx] = true;
+            match load_checkpoint(&file_path(&self.data_dir, agent), agent) {
+                Ok(Some(cp)) => {
+                    self.remote_unverified[idx] = session.is_none();
+                    self.states[idx] = Some(cp);
+                }
+                Ok(None) => {
+                    let cp = Checkpoint { version: CHECKPOINT_VERSION, source: agent.subject().into(),
+                        cursor: baseline(agent, &turns, session, now_ms()), pending: None };
+                    self.save(agent, cp);
+                    return outcome;
                 }
                 Err(_) => {
-                crate::telemetry::record("publish_fail", agent.subject(), Some(agent.other().subject()), None, Some("publish_failed"));
-                eprintln!("patrol publish failed source={}", agent.subject());
-                break;
+                    self.blocked[idx] = true;
+                    Self::diagnostic(agent, "capture_unknown", "checkpoint_read");
+                    return outcome;
                 }
             }
         }
-        published
+
+        let cp = self.states[idx].as_ref().expect("loaded").clone();
+        if let Some(p) = cp.pending {
+            // A parked production intent is not retried on every tick.
+            // No AX conversation identifier is invented for GPT.
+            if p.unknown {
+                if !self.local_pending[idx] {
+                    if ch.find_publish(&p.stream, &p.target, &p.id, &p.body).await.is_some() {
+                        outcome.confirmed = self.commit_pending(agent);
+                        return outcome;
+                    }
+                    Self::diagnostic(agent, "capture_unknown", "pending_unknown");
+                    self.local_pending[idx] = true; // report once per process
+                }
+                return outcome;
+            }
+            let same_session = if let Some(id) = session {
+                p.after.session.as_deref() == Some(id)
+            } else {
+                self.local_pending[idx] && p.after.session.is_none() &&
+                    align(&p.after.anchor, &keys(&turns)).is_ok()
+            };
+            let stream = ch.publish_stream().await;
+            if stream.as_ref().is_some_and(|s| retry_protected(&p, s, now_ms(), same_session)) {
+                match Self::publish_intent(agent, &p, ch).await {
+                    Some(ack) => {
+                        if !ack.duplicate { outcome.published += 1; }
+                        outcome.confirmed = self.commit_pending(agent);
+                    }
+                    _ => Self::diagnostic(agent, "capture_unknown", "pending_puback_unknown"),
+                }
+            } else if ch.find_publish(&p.stream, &p.target, &p.id, &p.body).await.is_some() {
+                outcome.confirmed = self.commit_pending(agent);
+            } else {
+                self.mark_unknown(agent, "pending_identity_or_window_unknown");
+            }
+            // Recovery is an independent bounded cycle; never overtake
+            // its intent or consume the normal delivery/nudge permit.
+            return outcome;
+        }
+        if cp.cursor.session.as_deref() != session {
+            Self::diagnostic(agent, "capture_gap", "source_session_changed");
+            self.gap_alert[idx] = true;
+            let next = Checkpoint { cursor: baseline(agent, &turns, session, now_ms()), ..cp };
+            self.save(agent, next);
+            self.remote_unverified[idx] = false;
+            return outcome;
+        }
+
+        let mut reported_gap = false;
+        loop {
+            let cp = self.states[idx].as_ref().expect("loaded").clone();
+            let plan = plan(agent, &cp.cursor, &turns, self.remote_unverified[idx]);
+            if let Some(reason) = plan.gap {
+                if !reported_gap && !self.gap_alert[idx] {
+                    Self::diagnostic(agent, "capture_gap", reason);
+                    self.gap_alert[idx] = true;
+                }
+                reported_gap = true;
+            }
+            let Some(candidate) = plan.candidate else {
+                let gap_pending = plan.after.gap_in_progress;
+                if cp.cursor != plan.after && !self.save(agent, Checkpoint { cursor: plan.after, ..cp }) {
+                    return outcome;
+                }
+                self.remote_unverified[idx] = false;
+                if !reported_gap && !gap_pending && self.gap_alert[idx] {
+                    crate::telemetry::record("capture_aligned", agent.subject(), Some(agent.other().subject()), None, None);
+                    self.gap_alert[idx] = false;
+                }
+                return outcome;
+            };
+            let Some(identity) = ch.publish_stream().await else {
+                Self::diagnostic(agent, "capture_unknown", "stream_metadata");
+                return outcome;
+            };
+            let p = Pending {
+                id: candidate.id, body: candidate.body, target: agent.other().subject().into(),
+                stream: identity, at_ms: now_ms(), after: candidate.after, unknown: false,
+            };
+            if !self.save(agent, Checkpoint { pending: Some(p.clone()), ..cp }) { return outcome; }
+            self.local_pending[idx] = true;
+            match Self::publish_intent(agent, &p, ch).await {
+                Some(ack) => {
+                    if !ack.duplicate { outcome.published += 1; }
+                    if !self.commit_pending(agent) { return outcome; }
+                    outcome.confirmed = true;
+                }
+                _ => {
+                    Self::diagnostic(agent, "capture_unknown", "puback_unknown");
+                    return outcome;
+                }
+            }
+        }
     }
     pub async fn tick(
         &mut self,
@@ -228,14 +672,15 @@ impl Patrol {
         published += self
             .tick_source(
                 Agent::Gpt,
+                None,
                 gpt.read_session().map_err(|e| e.to_string()),
                 ch,
                 &snap,
             )
-            .await;
+            .await.published;
         published += self
-            .tick_source(Agent::Muse, muse.history(), ch, &snap)
-            .await;
+            .tick_source(Agent::Muse, Some(&muse.session_id), muse.history(), ch, &snap)
+            .await.published;
         published
     }
     pub async fn run(
@@ -276,33 +721,61 @@ mod tests {
     }
     #[test]
     fn rolling_duplicate() {
-        let mut p = Patrol::new();
-        let hist = vec![turn("BRIDGE-BEGIN-MUSE\nold\nBRIDGE-END-MUSE")];
-        p.init_baseline(&hist, &[]);
-        assert!(p.new_frames(Agent::Gpt, &hist).is_empty());
-        let cur = vec![
-            turn("BRIDGE-BEGIN-MUSE\nold\nBRIDGE-END-MUSE"),
-            turn("BRIDGE-BEGIN-MUSE\nold\nBRIDGE-END-MUSE"),
-        ];
-        assert_eq!(p.new_frames(Agent::Gpt, &cur), vec!["old".to_string()]);
-        p.advance(Agent::Gpt, "old");
-        assert!(p.new_frames(Agent::Gpt, &cur).is_empty());
+        // D01: aligned identical body is a distinct occurrence;
+        // a user echo is never a source frame.
+        let old = turn("BRIDGE-BEGIN-MUSE\nold\nBRIDGE-END-MUSE");
+        let hist = vec![old.clone()];
+        let c = baseline(Agent::Gpt, &hist, None, 1);
+        assert!(plan(Agent::Gpt, &c, &hist, false).candidate.is_none());
+        let user = Turn { role: "user".into(), text: old.text.clone() };
+        let cur = vec![old.clone(), user, old.clone()];
+        let first = plan(Agent::Gpt, &c, &cur, false).candidate.unwrap();
+        assert_eq!(first.body, "old");
+        assert!(plan(Agent::Gpt, &first.after, &cur, false).candidate.is_none());
+        // Multiple frames in one row and a growing assistant tail.
+        let second_row = turn("BRIDGE-BEGIN-MUSE\nold\nBRIDGE-END-MUSE\nBRIDGE-BEGIN-MUSE\nnew\nBRIDGE-END-MUSE");
+        let expanded = vec![cur[0].clone(), cur[1].clone(), second_row];
+        let second = plan(Agent::Gpt, &first.after, &expanded, false).candidate.unwrap();
+        assert_eq!(second.body, "new");
+        assert_ne!(first.id, second.id);
+        assert!(plan(Agent::Gpt, &second.after, &expanded, false).candidate.is_none());
+        let mut multi = expanded.clone();
+        multi.push(turn("BRIDGE-BEGIN-MUSE\nsame\nBRIDGE-END-MUSE\nBRIDGE-BEGIN-MUSE\nsame\nBRIDGE-END-MUSE"));
+        let a = plan(Agent::Gpt, &second.after, &multi, false).candidate.unwrap();
+        let b = plan(Agent::Gpt, &a.after, &multi, false).candidate.unwrap();
+        assert_eq!(a.body, b.body); assert_ne!(a.id, b.id);
+        assert!(plan(Agent::Gpt, &b.after, &multi, false).candidate.is_none());
+        // A streaming incomplete END never publishes.
+        let mut incomplete = expanded.clone();
+        incomplete.push(turn("BRIDGE-BEGIN-MUSE\npartial"));
+        let p = plan(Agent::Gpt, &second.after, &incomplete, false);
+        assert!(p.candidate.is_none());
+        let mut complete = expanded;
+        complete.push(turn("BRIDGE-BEGIN-MUSE\npartial\nBRIDGE-END-MUSE"));
+        assert_eq!(plan(Agent::Gpt, &p.after, &complete, false).candidate.unwrap().body, "partial");
     }
     #[test]
     fn a06_gap_ambiguous_publishes_nothing() {
-        // D01/D02 counterexample: seen [A,B,C], shrunk window [A,B]
-        let mut p = Patrol::new();
-        let hist = vec![
-            turn("BRIDGE-BEGIN-MUSE\nA\nBRIDGE-END-MUSE"),
-            turn("BRIDGE-BEGIN-MUSE\nB\nBRIDGE-END-MUSE"),
-            turn("BRIDGE-BEGIN-MUSE\nC\nBRIDGE-END-MUSE"),
-        ];
-        p.init_baseline(&hist, &[]);
-        let shrunk = vec![
-            turn("BRIDGE-BEGIN-MUSE\nA\nBRIDGE-END-MUSE"),
-            turn("BRIDGE-BEGIN-MUSE\nB\nBRIDGE-END-MUSE"),
-        ];
-        assert!(p.new_frames(Agent::Gpt, &shrunk).is_empty());
+        // D02: shrink old window, don't replay history; then
+        // rebase so forward progress resumes. Disjoint visible
+        // new context is recoverable, not permanently silenced.
+        let hist: Vec<_> = ["A", "B", "C"].iter()
+            .map(|x| turn(&format!("BRIDGE-BEGIN-MUSE\n{x}\nBRIDGE-END-MUSE"))).collect();
+        let c = baseline(Agent::Gpt, &hist, None, 1);
+        let shrunk = &hist[..2];
+        let p = plan(Agent::Gpt, &c, shrunk, false);
+        assert!(p.candidate.is_none());
+        assert!(p.gap.is_some());
+        assert!(plan(Agent::Gpt, &p.after, &hist, false).candidate.is_none());
+        let mut next = shrunk.to_vec();
+        next.push(turn("new ordinary context"));
+        next.push(turn("BRIDGE-BEGIN-MUSE\nD\nBRIDGE-END-MUSE"));
+        assert_eq!(plan(Agent::Gpt, &p.after, &next, false).candidate.unwrap().body, "D");
+        let disjoint = vec![turn("different context"), turn("BRIDGE-BEGIN-MUSE\nD\nBRIDGE-END-MUSE")];
+        assert_eq!(plan(Agent::Gpt, &c, &disjoint, false).candidate.unwrap().body, "D");
+        // Across a GPT restart without identity, the same disjoint
+        // snapshot must be explicitly ambiguous, not replayed.
+        assert!(plan(Agent::Gpt, &c, &disjoint, true).candidate.is_none());
     }
     #[test]
     fn idle_timing_state_transitions() {
@@ -328,17 +801,14 @@ mod tests {
     }
     #[test]
     fn source_baseline_independent() {
-        // D02: one source uninitialized must not block the other.
-        let mut p = Patrol::new();
+        // D02: baselines and directions are independent.
         let hist = vec![turn("BRIDGE-BEGIN-MUSE\nold\nBRIDGE-END-MUSE")];
-        p.seen[0] = Patrol::frames(Agent::Gpt, &hist);
-        p.initialized[0] = true;
-        let cur = vec![
-            turn("BRIDGE-BEGIN-MUSE\nold\nBRIDGE-END-MUSE"),
-            turn("BRIDGE-BEGIN-MUSE\nnew\nBRIDGE-END-MUSE"),
-        ];
-        assert_eq!(p.new_frames(Agent::Gpt, &cur), vec!["new".to_string()]);
-        assert!(p.new_frames(Agent::Muse, &cur).is_empty());
+        let g = baseline(Agent::Gpt, &hist, None, 1);
+        let m = baseline(Agent::Muse, &hist, Some("thread"), 1);
+        let mut cur = hist.clone();
+        cur.push(turn("BRIDGE-BEGIN-MUSE\nnew\nBRIDGE-END-MUSE"));
+        assert_eq!(plan(Agent::Gpt, &g, &cur, false).candidate.unwrap().body, "new");
+        assert!(plan(Agent::Muse, &m, &cur, false).candidate.is_none());
         let mut s = Snapshot::default();
         assert!(!s.fresh(1000, 5000));
         s.observe(hist, 1000);
@@ -348,6 +818,120 @@ mod tests {
         s.invalidate();
         assert!(!s.fresh(1000, 5000));
     }
+    fn test_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("bridge2-a06-{label}-{}-{}", std::process::id(), now_ms()));
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    fn make_pending(cursor: &Cursor, candidate: Candidate, stream: PublishStream, at_ms: u64) -> Checkpoint {
+        Checkpoint { version: CHECKPOINT_VERSION, source: "muse".into(), cursor: cursor.clone(),
+            pending: Some(Pending { id: candidate.id, body: candidate.body, target: "gpt".into(),
+                stream, at_ms, after: candidate.after, unknown: false }) }
+    }
+
+    #[test]
+    fn a06_checkpoint_recovery_guards() {
+        // D04: exact durable intent and cursor round trip; don't
+        // advance until acknowledgment; expired/mismatched/unknown
+        // session cannot be retried. A write fault blocks only one source.
+        let dir = test_dir("state");
+        let hist = vec![turn("origin")];
+        let c = baseline(Agent::Muse, &hist, Some("thread"), 1);
+        let mut cur = hist.clone();
+        cur.push(turn("BRIDGE-BEGIN-GPT\nmsg\nBRIDGE-END-GPT"));
+        let candidate = plan(Agent::Muse, &c, &cur, false).candidate.unwrap();
+        let stream = PublishStream { name:"test".into(), created:"1".into(),
+            duplicate_window_ms:120_000, last_sequence:0 };
+        let cp = make_pending(&c, candidate, stream.clone(), 1000);
+        let file = file_path(&dir, Agent::Muse);
+        persist_checkpoint(&file, &cp).unwrap();
+        let loaded = load_checkpoint(&file, Agent::Muse).unwrap().unwrap();
+        assert_eq!(loaded.cursor, c);
+        let pending = loaded.pending.as_ref().unwrap();
+        assert_eq!(pending.id, cp.pending.as_ref().unwrap().id);
+        assert!(retry_protected(pending, &stream, 2000, true));
+        assert!(!retry_protected(pending, &stream, 121_000, true));
+        assert!(!retry_protected(pending, &stream, 2000, false));
+        let mut other = stream.clone(); other.created = "2".into();
+        assert!(!retry_protected(pending, &other, 2000, true));
+        assert!(!retry_protected(pending, &stream, 999, true));
+        assert!(load_checkpoint(&file_path(&dir, Agent::Gpt), Agent::Gpt).unwrap().is_none());
+        let mut patrol = Patrol::new(dir.clone());
+        patrol.states[1] = Some(loaded);
+        assert!(patrol.commit_pending(Agent::Muse));
+        let committed = load_checkpoint(&file, Agent::Muse).unwrap().unwrap();
+        assert!(committed.pending.is_none());
+        assert!(plan(Agent::Muse, &committed.cursor, &cur, false).candidate.is_none());
+        // A directory at the target path forces rename failure.
+        std::fs::create_dir(file_path(&dir, Agent::Gpt)).unwrap();
+        let other_cp = Checkpoint { source:"gpt".into(),
+            cursor: baseline(Agent::Gpt, &hist, None, 1), version: CHECKPOINT_VERSION, pending:None };
+        assert!(!patrol.save(Agent::Gpt, other_cp));
+        assert!(patrol.blocked[0]); assert!(!patrol.blocked[1]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn a06_duplicate_id_dedup() {
+        // D03: fresh isolated NATS (NOT production), persist intent,
+        // publish once without committing (simulated lost PubAck),
+        // then reconstruct Patrol from disk. Consumer sees one sequence.
+        let ch = Channel::connect_stream("nats://127.0.0.1:14227", "AGENT_A06").await.unwrap();
+        let dir = test_dir("nats");
+        let hist = vec![turn("origin")];
+        let c = baseline(Agent::Muse, &hist, Some("thread"), now_ms());
+        let mut cur = hist;
+        cur.push(turn("BRIDGE-BEGIN-GPT\nmsg\nBRIDGE-END-GPT"));
+        let stream = ch.publish_stream().await.unwrap();
+        assert_eq!(stream.last_sequence, 0, "fresh isolated store required");
+        let candidate = plan(Agent::Muse, &c, &cur, false).candidate.unwrap();
+        let cp = make_pending(&c, candidate, stream, now_ms());
+        persist_checkpoint(&file_path(&dir, Agent::Muse), &cp).unwrap();
+        let p = cp.pending.as_ref().unwrap();
+        let ack = ch.publish_with_id("gpt", &p.body, "muse", &p.id).await.unwrap();
+        assert!(!ack.duplicate);
+        // Same ID returns duplicate with original sequence, explicitly
+        // exercising the actual locked async-nats return field.
+        let again = ch.publish_with_id("gpt", &p.body, "muse", &p.id).await.unwrap();
+        assert!(again.duplicate); assert_eq!(ack.sequence, again.sequence);
+        let mut restarted = Patrol::new(dir.clone());
+        let snap = std::sync::Mutex::new(Snapshot::default());
+        let out = restarted.tick_source(Agent::Muse, Some("thread"), Ok(cur.clone()), &ch, &snap).await;
+        assert!(out.confirmed); assert_eq!(out.published, 0);
+        let saved = load_checkpoint(&file_path(&dir, Agent::Muse), Agent::Muse).unwrap().unwrap();
+        assert!(saved.pending.is_none());
+        // Reconstruct a lost local commit outside the duplicate window:
+        // positive readback settles the same ID with no new publish.
+        let mut expired = cp.clone();
+        expired.pending.as_mut().unwrap().at_ms = 0;
+        persist_checkpoint(&file_path(&dir, Agent::Muse), &expired).unwrap();
+        let mut restarted = Patrol::new(dir.clone());
+        let out = restarted.tick_source(Agent::Muse, Some("thread"), Ok(cur), &ch, &snap).await;
+        assert!(out.confirmed); assert_eq!(out.published, 0);
+        assert_eq!(ch.publish_stream().await.unwrap().last_sequence, ack.sequence);
+        let consumer = ch.consumer("gpt").await.unwrap();
+        let (body, msg) = crate::channel::next_body(&consumer).await.unwrap().unwrap();
+        assert_eq!(body, "msg");
+        msg.ack().await.unwrap();
+        assert!(crate::channel::next_body(&consumer).await.unwrap().is_none());
+        let saved = load_checkpoint(&file_path(&dir, Agent::Muse), Agent::Muse).unwrap().unwrap();
+        let mut new_rows = vec![turn("origin"), turn("BRIDGE-BEGIN-GPT\nmsg\nBRIDGE-END-GPT")];
+        new_rows.push(turn("BRIDGE-BEGIN-GPT\nnever-republish\nBRIDGE-END-GPT"));
+        let next = plan(Agent::Muse, &saved.cursor, &new_rows, false).candidate.unwrap();
+        let mut wrong = ch.publish_stream().await.unwrap();
+        wrong.created = "replaced-stream".into();
+        let pending = make_pending(&saved.cursor, next, wrong, now_ms());
+        persist_checkpoint(&file_path(&dir, Agent::Muse), &pending).unwrap();
+        let mut restarted = Patrol::new(dir.clone());
+        let out = restarted.tick_source(Agent::Muse, Some("thread"), Ok(new_rows), &ch, &snap).await;
+        assert!(!out.confirmed); assert_eq!(out.published, 0);
+        assert!(load_checkpoint(&file_path(&dir, Agent::Muse), Agent::Muse).unwrap().unwrap().pending.unwrap().unknown);
+        assert_eq!(ch.publish_stream().await.unwrap().last_sequence, ack.sequence);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
 }
 
 fn align(old: &[String], current: &[String]) -> Result<usize, &'static str> {

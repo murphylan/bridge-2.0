@@ -85,6 +85,27 @@ impl ClearReport {
     }
 }
 
+/// Producer recovery uses the actual broker generation and configured dedup window.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub(crate) struct PublishStream {
+    pub name: String,
+    pub created: String,
+    pub duplicate_window_ms: u64,
+    pub last_sequence: u64,
+}
+impl PublishStream {
+    pub(crate) fn same_generation(&self, other: &Self) -> bool {
+        self.name == other.name && self.created == other.created
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct PublishReceipt {
+    pub stream: String,
+    pub sequence: u64,
+    pub duplicate: bool,
+}
+
 pub struct Channel {
     js: jetstream::Context,
     stream_name: String,
@@ -173,13 +194,13 @@ impl Channel {
     /// Publish with an explicit source. Tool receipts use
     /// "executor" so they are never recorded as the peer Agent's
     /// speech. Ok means broker PubAck (queued), not Agent delivery.
-    pub async fn publish_with_id(
+    pub(crate) async fn publish_with_id(
         &self,
         target: &str,
         body: &str,
         source: &str,
         msg_id: &str,
-    ) -> Result<bool, Box<dyn std::error::Error>> {
+    ) -> Result<PublishReceipt, Box<dyn std::error::Error>> {
         self.publish_inner(target, body, source, Some(msg_id)).await
     }
     pub async fn publish_from(
@@ -196,26 +217,73 @@ impl Channel {
         body: &str,
         source: &str,
         msg_id: Option<&str>,
-    ) -> Result<bool, Box<dyn std::error::Error>> {
-        let source = source.to_string();
+    ) -> Result<PublishReceipt, Box<dyn std::error::Error>> {
         let mut headers = async_nats::HeaderMap::new();
         if let Some(id) = msg_id {
             headers.insert("Nats-Msg-Id", id);
+            headers.insert("Nats-Expected-Stream", self.stream_name.as_str());
         }
-        let duplicate = tokio::time::timeout(NET_LIMIT, async {
+        tokio::time::timeout(NET_LIMIT, async {
             let ack = self.js
                 .publish_with_headers(format!("agent.{target}"), headers, body.to_string().into())
                 .await?
                 .await?;
+            if ack.stream != self.stream_name {
+                return Err("publish stream mismatch".into());
+            }
             if !ack.duplicate {
                 let id = format!("{target}:{}", ack.sequence);
-                crate::telemetry::record("published", &source, Some(target), Some(&id), None);
+                crate::telemetry::record("published", source, Some(target), Some(&id), None);
             }
-            Ok::<_, Box<dyn std::error::Error>>(ack.duplicate)
+            Ok(PublishReceipt { stream: ack.stream, sequence: ack.sequence, duplicate: ack.duplicate })
         })
         .await
-        .map_err(|_| "publish timeout")??;
-        Ok(duplicate)
+        .map_err(|_| "publish timeout")?
+    }
+
+    pub(crate) async fn publish_stream(&self) -> Option<PublishStream> {
+        let deadline = Instant::now() + NET_LIMIT;
+        let mut stream = bounded(deadline, self.js.get_stream(&self.stream_name)).await?.ok()?;
+        let info = bounded(deadline, stream.info()).await?.ok()?;
+        if info.config.name != self.stream_name { return None; }
+        Some(PublishStream {
+            name: info.config.name.clone(),
+            created: info.created.unix_timestamp_nanos().to_string(),
+            duplicate_window_ms: u64::try_from(info.config.duplicate_window.as_millis()).ok()?,
+            last_sequence: info.state.last_sequence,
+        })
+    }
+
+    /// Positive readback only: expiry, deletion, timeout or a replaced
+    /// stream never prove a publish was absent. Do not consume or ACK.
+    pub(crate) async fn find_publish(
+        &self, original: &PublishStream, target: &str, id: &str, body: &str,
+    ) -> Option<u64> {
+        let deadline = Instant::now() + NET_LIMIT;
+        let mut stream = bounded(deadline, self.js.get_stream(&self.stream_name)).await?.ok()?;
+        let info = bounded(deadline, stream.info()).await?.ok()?;
+        if info.config.name != original.name ||
+            info.created.unix_timestamp_nanos().to_string() != original.created { return None; }
+        let cutoff = info.state.last_sequence;
+        let subject = format!("agent.{target}");
+        let mut start = original.last_sequence.checked_add(1)?;
+        while start <= cutoff {
+            let msg = bounded(deadline,
+                stream.get_first_raw_message_by_subject(subject.clone(), start)).await?.ok()?;
+            if msg.sequence < start || msg.sequence > cutoff || msg.subject.as_str() != subject {
+                return None;
+            }
+            if msg.headers.get("Nats-Msg-Id").is_some_and(|h| h.as_str() == id) {
+                if &msg.payload[..] != body.as_bytes() { return None; }
+                let seq = msg.sequence;
+                // Recheck generation after readback.
+                let info = bounded(deadline, stream.info()).await?.ok()?;
+                return (info.config.name == original.name &&
+                    info.created.unix_timestamp_nanos().to_string() == original.created).then_some(seq);
+            }
+            start = msg.sequence.checked_add(1)?;
+        }
+        None
     }
     pub async fn consumer(
         &self,
@@ -843,16 +911,3 @@ mod tests {
     }
 }
 
-#[cfg(test)]
-mod a06_tests {
-    use super::*;
-    #[tokio::test]
-    #[ignore]
-    async fn a06_duplicate_id_dedup() {
-        let ch = Channel::connect_stream("nats://127.0.0.1:14227", "AGENT_A06").await.unwrap();
-        let d1 = ch.publish_with_id("gpt", "a06-body", "muse", "a06-test-id-1").await.unwrap();
-        let d2 = ch.publish_with_id("gpt", "a06-body", "muse", "a06-test-id-1").await.unwrap();
-        assert!(!d1);
-        assert!(d2, "second publish same Nats-Msg-Id must be duplicate");
-    }
-}

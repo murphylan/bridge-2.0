@@ -166,6 +166,7 @@ dependencies = [
  "futures",
  "serde",
  "serde_json",
+ "sha2",
  "sqlx",
  "sysinfo",
  "thiserror 2.0.24",

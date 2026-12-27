@@ -1265,6 +1265,14 @@ mod tests {
         assert_eq!(classify_failed("identity"), FailedKind::Unavailable);
     }
     #[tokio::test]
+    async fn watch_notify_permit_wakes_deliver() {
+        let n = Arc::new(tokio::sync::Notify::new());
+        n.notify_one();
+        tokio::time::timeout(Duration::from_secs(1), n.notified())
+            .await
+            .expect("permit wake");
+    }
+    #[tokio::test]
     async fn lagged_subscriber_continues() {
         // Group 1: slow subscriber skips stale ticks, never exits.
         let (tx, mut rx) = tokio::sync::broadcast::channel::<Tick>(1);

@@ -243,7 +243,7 @@ function MetricDetail({selection}:{selection:Selection}){
  }
  return <>{facts}<h3>本批相关增量事件</h3>{events.length?events.map(e=><article key={e.seq}><strong>{e.seq} · {e.kind}</strong><p>{e.source} → {e.target??'—'}</p><small>{timeText(e.atMs)} · {e.correlationId??'—'} · {e.reasonCode??'—'}</small></article>):<p>本批无相关增量事件</p>}{snap.cursorGap&&<p>事件游标断档，此处不是完整历史。</p>}</>;
 }
-function buildInitPrompt(role:string,p:{name:string;repository:string}|undefined,project:string){
+function buildInitPrompt(role:string,p:{name:string;repository?:string}|undefined,project:string){
  if(!project||!p)return '请先在设置中选择已登记项目，再生成初始化提示词。';
  return ['INIT：你是本项目的 '+role+' 协作Agent；项目名称 '+p.name+'，正式项目ID '+project+'，项目仓库 '+(p.repository||'请查证')+'，开发分支请从项目规则/实际checkout核实。单GPT与单Muse主会话。按项目AGENTS.md、最新用户裁决确认各自角色（GPT偏需求/设计/审查裁决；Muse偏实现/测试/本地工具/部署；具体权限由项目定义）。',
  '先从官方产品仓库 murphylan/bridge-2.0 的已确认ref获取 skills/bridge/SKILL.md；支持原生Skill则使用，否则直接读取并遵循完整文档；然后读取本项目AGENTS.md、正式设计/当前任务文档及按需 bridge/KNOWLEDGE.md。真实任务以已部署SQLite/REST权威为准，查最新任务、PR、HEAD、测试与部署事实，不从旧记忆推定完成，不重复登记，不创建TASKS.json。新项目仅在用户明确授权时通过现有项目与批量任务API一次接入。',

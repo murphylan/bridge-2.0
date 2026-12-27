@@ -168,7 +168,18 @@ impl Patrol {
         }
         let mut published = 0;
         for body in self.new_frames(agent, &turns) {
-            if ch.publish(agent.other().subject(), &body).await.is_ok() {
+            // A06 stable occurrence ID: source + preceding context +
+            // occurrence count, never body hash alone or random.
+            let seen = &self.seen[idx];
+            let occ = seen.iter().filter(|b| *b == &body).count();
+            let ctx = seen.last().cloned().unwrap_or_default();
+            let mut h: u64 = 0xcbf29ce484222325;
+            for b in format!("{}|{}|{}|{}", agent.subject(), ctx, body, occ).bytes() {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            let msg_id = format!("{}-{:016x}", agent.subject(), h);
+            if ch.publish_with_id(agent.other().subject(), &body, agent.subject(), &msg_id).await.is_ok() {
                 self.advance(agent, &body);
                 published += 1;
             } else {

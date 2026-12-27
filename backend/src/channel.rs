@@ -173,6 +173,29 @@ impl Channel {
     /// Publish with an explicit source. Tool receipts use
     /// "executor" so they are never recorded as the peer Agent's
     /// speech. Ok means broker PubAck (queued), not Agent delivery.
+    pub async fn publish_with_id(
+        &self,
+        target: &str,
+        body: &str,
+        source: &str,
+        msg_id: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let source = source.to_string();
+        let mut headers = async_nats::HeaderMap::new();
+        headers.insert("Nats-Msg-Id", msg_id);
+        tokio::time::timeout(NET_LIMIT, async {
+            let ack = self.js
+                .publish_with_headers(format!("agent.{target}"), headers, body.to_string().into())
+                .await?
+                .await?;
+            let id = format!("{target}:{}", ack.sequence);
+            crate::telemetry::record("published", &source, Some(target), Some(&id), None);
+            Ok::<_, Box<dyn std::error::Error>>(())
+        })
+        .await
+        .map_err(|_| "publish timeout")??;
+        Ok(())
+    }
     pub async fn publish_from(
         &self,
         target: &str,

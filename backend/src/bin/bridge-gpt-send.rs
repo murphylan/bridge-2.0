@@ -104,13 +104,22 @@ impl<B: AxBackend> Sender<B> {
         let mut presses = 0usize;
         let mut pressed = false;
         let mut last_press: Option<Instant> = None;
-        let mut own_draft_intact = false;
+        let mut last_attempt: Option<Instant> = None;
+        // Err35 requires a valid observation AFTER the last press, still
+        // fresh at decision time; any error/invalid/discarded scan voids it.
+        let mut fresh_intact_at: Option<Instant> = None;
         loop {
             if presses == 0 {
-                self.backend.focus(&next.handle);
+                // AXFocused must succeed before any AXPress; no click on failure.
+                // Prepress scan just proved draft intact, so provably unsubmitted.
+                if !self.backend.focus(&next.handle) {
+                    println!("{}", json!({"postwrite_check":"submit_not_taken","presses":0,"focus_failed":true}));
+                    return Err(35);
+                }
                 pressed = self.backend.press(&next.handle);
                 presses += 1;
                 last_press = Some(self.backend.now());
+                last_attempt = last_press;
             }
             if !self.pause.is_file() { return Err(postwrite("pause_lost")); }
             let remaining = echo_deadline.saturating_duration_since(self.backend.now());
@@ -119,18 +128,22 @@ impl<B: AxBackend> Sender<B> {
             if self.backend.now() >= echo_deadline { break; }
             if !self.pause.is_file() { return Err(postwrite("pause_lost")); }
             let result = self.backend.scan();
-            if self.backend.now() >= echo_deadline { break; }
+            if self.backend.now() >= echo_deadline { fresh_intact_at = None; break; }
             if !self.pause.is_file() { return Err(postwrite("pause_lost")); }
-            let Ok(obs) = result else { continue; };
+            let Ok(obs) = result else { fresh_intact_at = None; continue; };
             if !self.backend.same_window(&initial.handle, &obs.handle)
                 || obs.data.session != s.session || !self.backend.current_window(&obs.handle) {
-                continue;
+                fresh_intact_at = None; continue;
             }
-            if self.backend.now() >= echo_deadline { break; }
+            if self.backend.now() >= echo_deadline { fresh_intact_at = None; break; }
             let rows = &obs.data.rows;
-            own_draft_intact = obs.data.draft.as_deref() == Some(message)
+            let own_draft_intact = obs.data.draft.as_deref() == Some(message)
                 && echo_count(rows, message) == base_echo
                 && user_texts(rows) == user_texts(&n.rows);
+            fresh_intact_at = if own_draft_intact
+                && last_press.is_some_and(|t| self.backend.now() >= t) {
+                Some(self.backend.now())
+            } else { None };
             if echo_count(rows, message) == base_echo + 1 {
                 let full = confirm_delivery(&s.rows, rows, message) && confirm_delivery(&n.rows, rows, message);
                 let proof = if full { Some("full_history") }
@@ -145,14 +158,21 @@ impl<B: AxBackend> Sender<B> {
             // Bounded re-press only while provably unsubmitted.
             if own_draft_intact && !obs.data.busy && obs.data.editors == 1 && obs.data.sends == 1
                 && presses < 3
-                && last_press.is_some_and(|t| self.backend.now() >= t + Duration::from_secs(1)) {
-                self.backend.focus(&obs.handle);
-                pressed = self.backend.press(&obs.handle) || pressed;
-                presses += 1;
-                last_press = Some(self.backend.now());
+                && last_attempt.is_some_and(|t| self.backend.now() >= t + Duration::from_secs(1)) {
+                last_attempt = Some(self.backend.now());
+                // Focus failure: never click; keep observing for Err35/echo.
+                if self.backend.focus(&obs.handle) {
+                    pressed = self.backend.press(&obs.handle) || pressed;
+                    presses += 1;
+                    last_press = Some(self.backend.now());
+                    fresh_intact_at = None; // void pre-press observation
+                }
             }
         }
-        if own_draft_intact {
+        // Only a fresh (<=1s) valid observation after the last press proves
+        // unsubmitted; anything else stays on the Unknown path.
+        if fresh_intact_at.is_some_and(|t| last_press.is_some_and(|lp| t >= lp)
+            && self.backend.now() <= t + Duration::from_secs(1)) {
             println!("{}", json!({"postwrite_check":"submit_not_taken","presses":presses}));
             return Err(35);
         }
@@ -217,12 +237,12 @@ mod tests {
     impl Drop for Pause { fn drop(&mut self) { let _ = fs::remove_file(&self.0); } }
     struct Fake {
         scans: VecDeque<(Duration, Result<Snapshot<u32>, i32>)>,
-        clock: Instant, sets: usize, presses: usize, press_ok: bool, focuses: usize,
+        clock: Instant, sets: usize, presses: usize, press_ok: bool, focuses: usize, focus_results: VecDeque<bool>,
     }
     impl Fake {
         fn new(scans: Vec<Result<Snapshot<u32>, i32>>) -> Self {
             Self { scans: scans.into_iter().map(|s| (Duration::ZERO,s)).collect(),
-                clock: Instant::now(), sets: 0, presses: 0, press_ok: true, focuses: 0 }
+                clock: Instant::now(), sets: 0, presses: 0, press_ok: true, focuses: 0, focus_results: VecDeque::new() }
         }
     }
     fn row(t: &str) -> Row { Row { role: "user".into(), text: t.into() } }
@@ -240,7 +260,7 @@ mod tests {
         fn current_window(&self,_:&u32)->bool { true }
         fn set_value(&mut self,_:&u32,_:&str)->bool { self.sets += 1; true }
         fn press(&mut self,_:&u32)->bool { self.presses += 1; self.press_ok }
-        fn focus(&mut self,_:&u32)->bool { self.focuses += 1; true }
+        fn focus(&mut self,_:&u32)->bool { self.focuses += 1; self.focus_results.pop_front().unwrap_or(true) }
         fn now(&self)->Instant { self.clock }
         fn wait(&mut self,d:Duration) { self.clock += d; }
     }
@@ -314,5 +334,34 @@ mod tests {
         let mut s=Sender{backend:Fake::new(scans),pause:p.0.clone()};
         assert_eq!(s.send_message("msg",&before),Err(16));
         assert_eq!(s.backend.presses,1);
+    }
+    #[test]
+    fn g04_focus_gate_and_fresh_err35() {
+        let p=Pause::new(); let before=vec![row("hi")];
+        // focus fails before first press: no click, provably unsubmitted -> 35
+        let mut f=Fake::new(vec![Ok(data("msg",before.clone())),Ok(data("msg",before.clone()))]);
+        f.focus_results=VecDeque::from([false]);
+        let mut s=Sender{backend:f,pause:p.0.clone()};
+        assert_eq!(s.send_message("msg",&before),Err(35));
+        assert_eq!((s.backend.presses,s.backend.focuses),(0,1));
+        // focus fails on re-press: never re-clicks, fresh intact obs -> 35
+        let scans=(0..30).map(|_|Ok(data("msg",before.clone()))).collect();
+        let mut f=Fake::new(scans);
+        f.focus_results=std::iter::once(true).chain(std::iter::repeat(false).take(30)).collect();
+        let mut s=Sender{backend:f,pause:p.0.clone()};
+        assert_eq!(s.send_message("msg",&before),Err(35));
+        assert_eq!(s.backend.presses,1);
+        assert!(s.backend.focuses>=2);
+        // stale: intact obs then scan errors until deadline -> Unknown 16, not 35
+        let mut scans=vec![Ok(data("msg",before.clone())),Ok(data("msg",before.clone())),Ok(data("msg",before.clone()))];
+        scans.extend((0..30).map(|_|Err(12)));
+        let mut s=Sender{backend:Fake::new(scans),pause:p.0.clone()};
+        assert_eq!(s.send_message("msg",&before),Err(16));
+        // invalid window obs after intact voids freshness -> 16
+        let mut switched=data("msg",before.clone()); switched.handle=2;
+        let mut scans=vec![Ok(data("msg",before.clone())),Ok(data("msg",before.clone())),Ok(data("msg",before.clone()))];
+        scans.extend((0..30).map(|_|Ok(switched.clone())));
+        let mut s=Sender{backend:Fake::new(scans),pause:p.0.clone()};
+        assert_eq!(s.send_message("msg",&before),Err(16));
     }
 }

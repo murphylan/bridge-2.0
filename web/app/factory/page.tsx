@@ -136,18 +136,17 @@ function Scene({open}:{open:()=>void}){
     <circle r="240" fill="none" stroke="#61dfff" strokeWidth="3" strokeDasharray="80 297" opacity=".65"/>
     <circle r="165" stroke="#38acf8" fill="none" strokeWidth="6" strokeDasharray="3 14"/>
    </g>
-   {events.length>0&&<g className="bl-sweep">
+   {events.some(e=>e.kind==='heartbeat'||e.kind.startsWith('patrol_'))&&<g className="bl-sweep">
     <path d="M0 0L297 0A297 297 0 0 0 210 -210Z" fill="#1cceff" opacity=".09"/>
     <path d="M0 0H297" stroke="#49d8ff" opacity=".7" strokeWidth="2"/>
    </g>}
-   {events.length>0&&<circle className="bl-pulse" r="210" fill="none" stroke="#51fafa" strokeWidth="3" opacity=".5"/>}
+   {events.some(e=>e.kind==='heartbeat'||e.kind.startsWith('patrol_'))&&<circle className="bl-pulse" r="210" fill="none" stroke="#51fafa" strokeWidth="3" opacity=".5"/>}
   </g>
   {roleDefs.map(role=>{
    const on=active(role.id);
    const packet={cx:360+(role.x-360)*phase.packetT,cy:290+(role.y-290)*phase.packetT};
    return <g key={role.id}>
     <path d={`M360 290L${role.x} ${role.y}`} stroke={role.color} opacity=".3" strokeWidth="2"/>
-    {on&&<><path className="flow" d={`M360 290L${role.x} ${role.y}`} stroke={role.color} strokeWidth="4" strokeDasharray="22 53"/><circle fill="white" r="5" cx={packet.cx} cy={packet.cy}/></>}
     <g transform={`translate(${role.x} ${role.y})`}>
      {stationLayers.map(j=><path key={j} transform={`translate(0 ${j*5})`} d="M-73 0L0 -33L73 0L0 33Z" stroke={role.color} strokeOpacity={on?1:.45} fill="#0f2641"/>)}
      <g stroke={role.color} strokeWidth="3" fill="#113c59"><circle cy="-23" r="11"/><path d="M-20 3Q-20 -11 0 -9Q20 -11 20 3Z"/></g>
@@ -164,6 +163,17 @@ function Scene({open}:{open:()=>void}){
    <ellipse rx="64" ry="23" fill="#1494d3" opacity=".55"/>
    <text y="-70" textAnchor="middle" fill="#e8f6ff" fontSize="19" fontWeight="700">Rust PM</text>
   </g>
+  {events.map(e=>{
+   const src=roleDefs.find(r=>r.id===e.source),tgt=roleDefs.find(r=>r.id===e.target);
+   let d:string|null=null,color='#76ddff';
+   if(e.kind==='published'&&src){d=`M${src.x} ${src.y}L360 290`;color='#53b5ff';}
+   else if((e.kind==='attempt'||e.kind==='nudge_attempt')&&tgt){d=`M360 290L${tgt.x} ${tgt.y}`;color=e.kind==='nudge_attempt'?'#ffa65b':'#76ddff';}
+   else if(e.kind==='ack'&&tgt){d=`M${tgt.x} ${tgt.y}L360 290`;color='#c9a7ff';}
+   else if(['delivered','nudge_delivered'].includes(e.kind)&&tgt){d=`M${tgt.x} ${tgt.y}L360 290`;color=e.kind==='nudge_delivered'?'#ffa65b':'#52f2ae';}
+   else if(['unknown','parked','failed','nudge_unknown','nudge_parked','nudge_failed'].includes(e.kind)&&tgt){d=`M360 290L${tgt.x} ${tgt.y}`;color='#ff6c79';}
+   else if(e.kind==='heartbeat'){d='M360 380L360 470';color='#ffd36a';}
+   if(!d)return null;
+   return <path key={epoch+':'+e.kind+':'+e.seq+':'+e.target} className="electric" d={d} stroke={color} strokeWidth="5" fill="none" strokeLinecap="round" pathLength="100"/>;})}
   {([{id:'gpt-line',name:'GPT 侧通信线路',x:400,y:170,w:120,h:90},{id:'muse-line',name:'Muse 侧通信线路',x:200,y:300,w:120,h:90},{id:'gpt',name:'GPT 角色',x:500,y:90,w:166,h:160},{id:'muse',name:'Muse 角色',x:54,y:357,w:166,h:160},{id:'channel',name:'Message Channel',x:275,y:145,w:170,h:230},{id:'heartbeat',name:'Heartbeat',x:290,y:440,w:140,h:80}] as const).map(({id,name,x,y,w,h})=><rect key={id} className="scene-hit" x={x} y={y} width={w} height={h} rx="8" fill="transparent" stroke="transparent" tabIndex={0} role="button" aria-label={name+'详情'} onClick={activate(id)} onKeyDown={keyboard(id)}><title>{name}详情</title></rect>)}
  </svg>
  <p className="muted">真实事件驱动 / 角色连线表示本轮协作 / 无证据不连线</p>

@@ -104,7 +104,7 @@ fn db_err(e: sqlx::Error) -> FactoryError {
     let s = e.to_string();
     if s.contains("UNIQUE constraint") || s.contains("FOREIGN KEY constraint") {
         FactoryError::Conflict {
-            detail: s,
+            detail: "constraint conflict".into(),
             current_revision: None,
             conflicting_id: None,
         }

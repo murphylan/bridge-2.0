@@ -325,3 +325,8 @@ No auto-evolution or knowledge-scoring module.
 - docs/features/TASK-MANAGEMENT.md — task management
 - docs/development/QUALITY.md — test quantity/time/scope authority
 - AGENTS.md — project rules and roles
+
+
+## 官方来源与新项目接入
+
+正式 Skill 来源：官方产品仓库 murphylan/bridge-2.0 已确认 ref 的 skills/bridge/SKILL.md；不能原生加载时读取完整 Markdown 并遵循。新项目仅在用户明确授权时接入：先 GET /api/v1/projects 查 id/root 查重，已登记复用；新增时 POST /api/v1/projects {id,name,root,repository?} 并 GET 回读。批量任务用单次 POST /api/v1/tasks {projectId,tasks:[...]}（先 GET 查重，读回 total/IDs/状态/revision）。任务关联维护：启动/执行/验收时用既有 PATCH 更新 assignee/branch/prNumber/status/blocker，DoR/DoD 用 PATCH /api/v1/tasks/{id}/checks（revision CAS、evidence）并读回。INIT 恢复只读，不自动注册项目或建任务。

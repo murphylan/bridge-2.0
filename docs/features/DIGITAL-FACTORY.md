@@ -240,3 +240,24 @@ Murphy 在 PR50 后明确要求 Web 采用 1.0 原有样式、风格、字体、
 以用户直接提供的 `Bridge-2.0-UI-Network(1).zip` 为最终中央图视觉及电流源码，替代 §14 手工适配版本；其余 §13/§14 不变。原始 `index.html`、`bridge-flow.mjs`、`bridge-flow.d.mts` 留存于 `docs/references/bridge-2.0-ui-network/`（HTML SHA-256 `dfe462e9e341643fe9180e6a3d1157c978ce8d7e11f1d9d7af55c6461972d94d`）。不公开交接文件中的私有预览链接。
 
 原样移植 SVG 700×350、GPT 左/Muse 右/Rust PM 与 Message Channel 居中/Heartbeat 下，保留几何、图元、色彩、辉光与点击详情。原始模块 `connectBridgeFlow` 连接现有 Zustand pulses 订阅；实际发布/投递/确认/催办/异常及巡检事件按源角色/目标、状态和方向有限播放，Heartbeat 依最终源码中央至下方线路；加入真实巡检类型与 stale 初始状态适配、明确无填充，去除原型回放按钮和旧电流层。无事件不播、过期和 epoch 重置停止播放，支持 reduced motion。保留 Number Bounce 与主屏真实数据/全宽实时通信。沿用 §13.3 实机验收，不授权生产切换。
+
+
+## 16. 标准化组件输入与真实通信电流/指标同步（2026-12-28，Murphy 确认，GPT 冻结契约）
+
+### 16.1 职责与范围
+
+沿用 §14–15 的中央 SVG、现有 REST snapshot、Telemetry、Zustand、独立组件与 Number Bounce，不重新设计架构。用户要求电流、待消费及未 ACK 指标真实对应，且前端组件通过规范化输入独立展示。后端提供事实，接口传递事实，组件仅负责表现。Heartbeat 只表示真实心跳/巡检触发；消息经 Rust PM/Message Channel（NATS JetStream），不将 Heartbeat 当作消息队列。保留现有 5 秒统一快照，不增加服务、轮询、业务账本、计时器、WebSocket 或第二消费者；不为了视觉锁住/延迟正常通信，不改变 ACK、FIFO、Unknown、催办或清队列语义。PR59 字重上限400和任务卡修复先独立完成，不混入本专项。本节不是生产切换授权。
+
+已静态复核实际现有方法：Channel::publish_inner 在非重复 PubAck 后记录 published（target:stream_sequence）；Runtime::deliver_one 通过 fetch_next_held 取得消息及 metadata，目前未记录独立消费事件；Runtime::ack 使用 double_ack 成功后记录 ack。Telemetry::channel 读取 consumer_info 的 num_pending/num_ack_pending，当前采样在巡检 read 后、capture 前，非消息各阶段原子采样。Telemetry::record 的 seq/epoch 与128容量环、store.apply 的 kind+target 合并及 bridge-flow.mjs 的方向映射目前不能证明逐条真实队列变化与动画同步。不能把5秒内已经结束的消息凭视觉推测成当前积压。该结论为代码审查，实机可行性仍需下述验证。
+
+### 16.2 标准化输入契约与最小方法
+
+- 保留现有 Event 的 seq（与 epoch 共同唯一）、kind、source、target、correlationId、atMs、reasonCode。通信 source/target 明确实际逻辑节点及方向，以已有 target:stream_sequence 关联真实消息全程，催办使用现有 nudge ID。复用已有 published/attempt/delivered/ack/failed/unknown/parked、巡检类型与心跳序列；必要时补一个明确的 broker fetched 事件，记录实际成功取到消息后的元数据，区分首次取得、重投/未知（不把重复拉取记成新待消费减量）。禁止因显示要求新增消息标识体系或重复发送。技术字段命名遵从现有 Rust/TS/OpenAPI 契约；统一 snapshot 增量字段如需补充仅兼容扩展，不新建平行接口。组件不读取 NATS、不自行请求或解释业务状态。
+- 后端事件来源：published=非重复 broker PubAck；fetched=真实 fetch 成功；attempt=实际发送调用开始；delivered=现有真实送达验证/持久化；ack=double_ack 成功。失败、Unknown、Parked、补ACK、显式清空、催办按实际事件分类，不能归为正常已送达。Heartbeat 只以真实触发/序列更新点亮 Heartbeat→PM，无人为按秒假播；心跳和巡检事件不增减队列。
+- 消息电流：Agent→Channel 表示已确认发布；Channel→目标方向表示实际消费/转发，区分 fetched 与 attempt，真实 delivered 才显示成功；ack 指向 Channel 的确认效果仅表示 broker 消费确认。重投/重复 PubAck、隔离补 ACK、清空与催办不冒充普通消息发布/送达；未发生实际 Agent 写入不得画成功流量。
+- 队列状态以真实 NATS consumer_info 为权威，同目标 pending=num_pending、ackPending=num_ack_pending。典型单条、无并发且可证明的首次发布 pending+1，首次 fetch pending−1、ackPending+1，double_ack 确认后 ackPending−1；Agent 实际收到与 ACK 分开。上述是可验证的转换预期，不是前端执行的加减规则。双目标各自计数，仅两边有效时相加。事件后的真实状态可通过既有采样/Telemetry 最小增强提供（标记采样时间及适用目标）；禁止把异步 consumer_info 返回值无条件标成某事件前后原子状态。仅当后端能以真实 broker 元数据、连续完整事件及可证明顺序/状态边界给出逐事件队列状态时，才作为同一观测帧的可选队列状态输入并同步展示；否则不提供中间数值，只呈现最近权威快照、真实事件及明确采样边界。并发、重投、清空、外部变化及断线可使简单±1不可证明；不得为获得精确动画而串行化业务、假造队列或用最终总数吻合冒充中间态证明。
+- 前端 store.apply：统一接收快照、有序 event cursor/epoch，保留每个新真实事件的身份，不按 kind+target 丢掉不同消息。传给既有 connectBridgeFlow 的规范化输入是事件/状态帧而非 NATS 客户端；帧中精确状态只在后端有证据时提供，Number Bounce 同步使用同一权威数值，动画组件不加减数字。高频可合并视觉轨迹或标记批量数量，但不得合并成不存在的新消息，最终实际数值不滞留；没有可证明中间值时不回放虚构数字或制造逐条同步的假象。断线、epoch变化、cursor gap、后台恢复、首次加载只同步状态不追播，reduced-motion 保留。保留统一数据接收层和已有组件接口，不为每张卡新增请求。
+
+### 16.3 实际可行性验证与验收出口
+
+先独立隔离验证现有 NATS broker 原生实际序列与计数：清晰基线 (0,0)，非重复发布一条 (1,0)，首次 fetch (0,1)，确认送达但未 ACK (0,1)，double_ack (0,0)，记录真实操作、stream/consumer 序列、采样时刻及关联事件。再检查双方向并发、重复 PubAck/重投、快速发布消费同周期、清空与隔离 ACK、无消息心跳、断线/状态跨 epoch；不得影响生产或使用演示数据冒充实机。首先证明是否能以现有接口取得可信逐事件状态；如不能证明，提交准确限制，GPT/Murphy 裁决可接受的同步展示边界，禁止承诺严格逐条±1或擅增机制。验证通过才实施上述最小范围，独立 PR。验收：真实双向事件方向/阶段与计数对账，已证逐事件帧同源联动，无法证实的中间状态不造；无新事件零假播、高频不漏实际事件语义、断线不回放；tsc/build、相关 Rust 与现有测试、三分辨率实机截图/录屏及事件对账证据。GPT 审查后合并与生产切换按现有授权，不修改 main/1.0。

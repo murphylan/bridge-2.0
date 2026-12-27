@@ -225,12 +225,18 @@ fn map_err(e: FactoryError) -> Response {
             detail,
             Some(json!({"currentRevision": current_revision, "conflictingId": conflicting_id})),
         ),
-        FactoryError::Unavailable(s) => {
-            problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", s, None)
-        }
-        FactoryError::Internal(s) => {
-            problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", s, None)
-        }
+        FactoryError::Unavailable(_) => problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "service unavailable".into(),
+            None,
+        ),
+        FactoryError::Internal(_) => problem(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "internal error".into(),
+            None,
+        ),
     }
 }
 fn factory(st: &ApiState) -> Result<Factory, Response> {

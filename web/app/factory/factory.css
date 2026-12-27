@@ -98,6 +98,9 @@
 .factory .drawer article,.factory .drawer .drawer-item{display:block;border-bottom:1px solid var(--line);padding:.9em 0;width:100%;text-align:left;line-height:1.6;overflow-wrap:anywhere}
 .factory .drawer p{line-height:1.6;color:#aec1d9;white-space:pre-wrap;overflow-wrap:anywhere}
 .factory .drawer .rt-Button{margin:.25em .4em .25em 0}
+.factory .drawer .rt-TabsContent[data-state="inactive"]{display:none!important}
+.factory .drawer .rt-TabsList{flex-wrap:wrap}
+.factory .drawer .rt-TabsTrigger{font-weight:400}
 .factory .drawer fieldset{border:1px solid var(--line);border-radius:10px;padding:8px 12px;margin:10px 0}
 .factory .drawer label{display:flex;align-items:center;gap:8px;cursor:pointer}
 .factory .drawer .rt-TextAreaRoot{width:100%}

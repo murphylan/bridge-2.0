@@ -44,7 +44,7 @@ export async function POST(req:NextRequest){
   if(r.status!==200&&r.status!==409)return bad(r.status===503?503:502,'clear_backend_rejected');
   const data=await r.json();
   const dirs=data?.directions;
-  if(!data||!['complete','partial','unknown','busy','refused'].includes(data.status)||
+  if(!data||!['complete','complete_with_retained','partial','unknown','busy','refused'].includes(data.status)||
    !(data.reason===null||typeof data.reason==='string')||!num(data.cutoff)||
    !Array.isArray(dirs)||dirs.length!==2||
    !dirs.every((d:any,i:number)=>d&&d.target===['gpt','muse'][i]&&num(d.cleared)&&num(d.retainedTaken)&&num(d.remaining)&&num(d.newAfterCutoff))||

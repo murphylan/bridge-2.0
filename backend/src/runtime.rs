@@ -698,15 +698,25 @@ impl Runtime {
     /// (Attempting/Unknown/Failed/Delivered/Parked), for the
     /// Issue42 broker-watermark conflict check. Nudge intents use
     /// non-sequence ids and are excluded.
-    pub fn max_local_seq(&self, target: &str) -> Option<u64> {
+    /// Outer None: state load failed, local state unknown (G2 fail
+    /// closed). Inner None: no local sequence for the target.
+    pub fn max_local_seq(&self, target: &str) -> Option<Option<u64>> {
+        if self.load_failed {
+            return None;
+        }
         let prefix = format!("{target}:");
-        self.states
-            .lock()
-            .unwrap()
-            .keys()
-            .filter_map(|id| id.strip_prefix(&prefix))
-            .filter_map(|seq| seq.parse::<u64>().ok())
-            .max()
+        Some(
+            self.states
+                .lock()
+                .unwrap()
+                .keys()
+                .filter_map(|id| id.strip_prefix(&prefix))
+                .filter_map(|seq| seq.parse::<u64>().ok())
+                .max(),
+        )
+    }
+    pub fn from_state_file(state_file: std::path::PathBuf) -> Self {
+        Self::load(state_file)
     }
     pub async fn deliver_one(
         &self,

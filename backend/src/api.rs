@@ -707,13 +707,28 @@ async fn clear_pending(State(st): State<ApiState>, ApiJson(body): ApiJson<ClearR
             None,
         );
     };
-    let runtime = st.runtime.clone();
+    // G2 fail closed: without the Runtime reference local
+    // taken/in-flight state cannot be verified; zero delete.
+    let Some(runtime) = st.runtime.clone() else {
+        return problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "runtime state unavailable".into(),
+            None,
+        );
+    };
+    if runtime.max_local_seq("gpt").is_none() {
+        return problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "runtime state unavailable".into(),
+            None,
+        );
+    }
     let report = channel
-        .clear_pending(&|target| {
-            runtime
-                .as_ref()
-                .and_then(|rt| rt.max_local_seq(target))
-        })
+        .clear_pending(std::sync::Arc::new(move |target: &str| {
+            runtime.max_local_seq(target)
+        }))
         .await;
     let status = match report.status.as_str() {
         "busy" | "refused" => StatusCode::CONFLICT,

@@ -231,7 +231,7 @@ function PmSettings(){
  </section>;
 }
 type ClearDirection={target:string;cleared:number;retainedTaken:number;remaining:number;newAfterCutoff:number};
-type ClearReport={status:'complete'|'partial'|'unknown'|'busy'|'refused';reason:string|null;cutoff:number;directions:ClearDirection[];clearedTotal:number;retainedTakenTotal:number;remainingTotal:number;newAfterCutoffTotal:number};
+type ClearReport={status:'complete'|'complete_with_retained'|'partial'|'unknown'|'busy'|'refused';reason:string|null;cutoff:number;directions:ClearDirection[];clearedTotal:number;retainedTakenTotal:number;remainingTotal:number;newAfterCutoffTotal:number};
 function ClearPending(){
  const [stage,setStage]=useState<'idle'|'confirm'|'pending'>('idle');
  const [report,setReport]=useState<ClearReport|null>(null);
@@ -249,8 +249,9 @@ function ClearPending(){
   }finally{setStage('idle');}
  }
  const name=(t:string)=>t==='gpt'?'发往 GPT':'发往 Muse';
- const headline=!report?'':report.status==='complete'
-  ?(report.retainedTakenTotal>0?'未取出待处理已清空；已取出/在途消息保留，未宣称全部成功。':'待处理消息已全部清空。')
+ const headline=!report?'':report.status==='complete_with_retained'
+  ?'未取出待处理已清空；已取出/在途消息保留，未宣称全部待处理清空。'
+  :report.status==='complete'?'待处理消息已全部清空。'
   :report.status==='partial'?'部分清空，仍有未清除待处理消息。'
   :report.status==='busy'?'正在处理中，本次未执行清空。'
   :report.status==='refused'?'前置条件不满足，已拒绝且零删除。'

@@ -1,6 +1,9 @@
 use async_nats::jetstream::{
-    self, consumer::pull::Config as PullConfig, stream::Config as StreamConfig,
-    stream::RawMessageErrorKind,
+    self,
+    consumer::pull::Config as PullConfig,
+    consumer::{AckPolicy, DeliverPolicy, ReplayPolicy},
+    stream::Config as StreamConfig,
+    stream::{DeleteMessageErrorKind, RawMessageErrorKind, RetentionPolicy},
 };
 use futures::StreamExt;
 use std::collections::BTreeSet;
@@ -18,6 +21,12 @@ pub const NET_LIMIT: Duration = Duration::from_secs(5);
 pub const FETCH_BUSY: &str = "fetch_busy";
 const CLEAR_BUDGET: Duration = Duration::from_secs(25);
 const GATE_WAIT: Duration = Duration::from_secs(3);
+/// G1: after a delete request whose response was lost/timed out, the
+/// fetch gates stay held until lookup proves the sequence absent.
+/// The report is returned after this window; gate holding continues
+/// in the spawned clear task until absence is proven.
+const RECONCILE_WINDOW: Duration = Duration::from_secs(10);
+const RECONCILE_POLL: Duration = Duration::from_millis(500);
 const TARGETS: [&str; 2] = ["gpt", "muse"];
 
 #[derive(Clone, Debug, Default, serde::Serialize, utoipa::ToSchema)]
@@ -33,7 +42,10 @@ pub struct ClearDirection {
 #[derive(Clone, Debug, Default, serde::Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ClearReport {
-    /// complete | partial | unknown | busy | refused
+    /// complete | complete_with_retained | partial | unknown | busy | refused.
+    /// complete means untaken candidates cleared and nothing retained;
+    /// complete_with_retained means untaken candidates cleared while
+    /// taken/in-flight messages remain (Murphy-approved boundary).
     pub status: String,
     pub reason: Option<String>,
     pub cutoff: u64,
@@ -188,44 +200,97 @@ impl Channel {
     /// with zero deletes; mid-operation failure reports partial or
     /// unknown from authoritative readback, never full success.
     /// `local_max` returns the highest local Runtime state sequence
-    /// per target; a value beyond the broker delivered watermark is
-    /// a conflict and refuses. Finite budget, no background cleanup.
+    /// per target: outer None means local state is unknown (runtime
+    /// missing or state load failed) and refuses fail-closed; inner
+    /// None means no local sequence; a value beyond the broker
+    /// delivered watermark is a conflict and refuses.
+    /// G1: the work runs in a spawned task owning the clear mutex and
+    /// fetch gates, so HTTP caller cancellation/timeout cannot release
+    /// the gates while a delete request may still be processed by the
+    /// broker. An unresolved delete (response lost/timed out) keeps
+    /// the gates held until lookup proves the sequence absent.
     pub async fn clear_pending(
-        &self,
-        local_max: &(dyn Fn(&str) -> Option<u64> + Send + Sync),
+        self: &Arc<Self>,
+        local_max: Arc<dyn Fn(&str) -> Option<Option<u64>> + Send + Sync>,
     ) -> ClearReport {
-        let Ok(_clear_guard) = self.clear_mutex.try_lock() else {
-            return ClearReport::early("busy", "clear_in_progress");
+        self.clear_pending_with(local_max, CLEAR_BUDGET, RECONCILE_WINDOW)
+            .await
+    }
+    /// Same operation with explicit finite budget/reconcile window
+    /// (isolated acceptance uses short values against a fault proxy).
+    pub async fn clear_pending_with(
+        self: &Arc<Self>,
+        local_max: Arc<dyn Fn(&str) -> Option<Option<u64>> + Send + Sync>,
+        budget: Duration,
+        reconcile_window: Duration,
+    ) -> ClearReport {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let me = self.clone();
+        tokio::spawn(async move {
+            me.clear_task(local_max, budget, reconcile_window, tx).await
+        });
+        rx.await
+            .unwrap_or_else(|_| ClearReport::early("unknown", "clear_task_lost"))
+    }
+    async fn clear_task(
+        self: Arc<Self>,
+        local_max: Arc<dyn Fn(&str) -> Option<Option<u64>> + Send + Sync>,
+        budget: Duration,
+        reconcile_window: Duration,
+        tx: tokio::sync::oneshot::Sender<ClearReport>,
+    ) {
+        let Ok(_clear_guard) = self.clear_mutex.clone().try_lock_owned() else {
+            let _ = tx.send(ClearReport::early("busy", "clear_in_progress"));
+            return;
         };
         // Fetch-exclusive boundary: short bounded wait for in-progress
         // fetches (each <=2s); only starting a new pull is blocked.
         let gates = tokio::time::timeout(GATE_WAIT, async {
-            let g = self.fetch_gates[0].lock().await;
-            let m = self.fetch_gates[1].lock().await;
+            let g = self.fetch_gates[0].clone().lock_owned().await;
+            let m = self.fetch_gates[1].clone().lock_owned().await;
             (g, m)
         })
         .await;
         let Ok(_gates) = gates else {
-            return ClearReport::early("busy", "fetch_in_progress");
+            let _ = tx.send(ClearReport::early("busy", "fetch_in_progress"));
+            return;
         };
-        let deadline = Instant::now() + CLEAR_BUDGET;
-        match self.clear_inner(local_max, deadline).await {
-            Ok(mut rep) => {
-                rep.finish();
-                rep
+        let deadline = Instant::now() + budget;
+        let (mut rep, unresolved) = match self
+            .clear_inner(&*local_max, deadline, reconcile_window)
+            .await
+        {
+            Ok(pair) => pair,
+            Err(rep) => (rep, None),
+        };
+        rep.finish();
+        if let Some((stream, seq)) = unresolved {
+            if reconcile_absent(&stream, seq, reconcile_window).await {
+                if rep.status == "unknown" {
+                    rep.status = "partial".into();
+                    rep.reason = Some("delete_timeout_reconciled".into());
+                }
+                let _ = tx.send(rep);
+                return;
             }
-            Err(mut rep) => {
-                rep.finish();
-                rep
-            }
+            rep.status = "unknown".into();
+            rep.reason = Some("delete_unresolved_gate_held".into());
+            let _ = tx.send(rep);
+            // Fail closed: deliver stays Waiting (fetch_busy) and a
+            // second clear stays busy until the broker state proves
+            // the unresolved sequence absent. No blind retry/delete.
+            reconcile_absent(&stream, seq, Duration::from_secs(86_400)).await;
+            return;
         }
+        let _ = tx.send(rep);
     }
 
     async fn clear_inner(
         &self,
-        local_max: &(dyn Fn(&str) -> Option<u64> + Send + Sync),
+        local_max: &(dyn Fn(&str) -> Option<Option<u64>> + Send + Sync),
         deadline: Instant,
-    ) -> Result<ClearReport, ClearReport> {
+        reconcile_window: Duration,
+    ) -> Result<(ClearReport, Option<(jetstream::stream::Stream, u64)>), ClearReport> {
         let unknown = |reason: &str| ClearReport::early("unknown", reason);
         let refused = |reason: &str| ClearReport::early("refused", reason);
         let mut stream = bounded(deadline, self.js.get_stream(&self.stream_name))
@@ -241,6 +306,7 @@ impl Channel {
             info.config.subjects.iter().map(|s| s.as_str()).collect();
         if info.config.name != self.stream_name
             || subjects != BTreeSet::from(["agent.gpt", "agent.muse"])
+            || info.config.retention != RetentionPolicy::Limits
         {
             return Err(refused("stream_config_mismatch"));
         }
@@ -278,6 +344,10 @@ impl Channel {
             if ci.config.max_ack_pending != MAX_ACK_PENDING
                 || ci.config.filter_subject != format!("agent.{t}")
                 || ci.config.durable_name.as_deref() != Some(&format!("{t}-durable"))
+                || ci.config.ack_policy != AckPolicy::Explicit
+                || ci.config.deliver_policy != DeliverPolicy::All
+                || ci.config.replay_policy != ReplayPolicy::Instant
+                || ci.config.ack_wait != Duration::from_secs(2)
             {
                 return Err(refused("consumer_config_mismatch"));
             }
@@ -285,8 +355,14 @@ impl Channel {
                 return Err(refused("pull_waiting"));
             }
             let h = ci.delivered.stream_sequence;
-            if local_max(t).is_some_and(|seq| seq > h) {
-                return Err(refused("local_state_beyond_broker"));
+            match local_max(t) {
+                // G2 fail closed: runtime missing or local state load
+                // failed means taken/in-flight cannot be verified.
+                None => return Err(refused("local_state_unknown")),
+                Some(Some(seq)) if seq > h => {
+                    return Err(refused("local_state_beyond_broker"))
+                }
+                _ => {}
             }
             snap.push((t, h, ci.num_pending, ci.num_ack_pending as u64));
         }
@@ -316,6 +392,7 @@ impl Channel {
             ..Default::default()
         };
         let mut failure: Option<&str> = None;
+        let mut unresolved: Option<u64> = None;
         'delete: for (idx, seqs) in candidates.iter().enumerate() {
             for seq in seqs {
                 if Instant::now() >= deadline {
@@ -328,12 +405,23 @@ impl Channel {
                         failure = Some("delete_not_confirmed");
                         break 'delete;
                     }
-                    Some(Err(_)) => {
+                    Some(Err(e))
+                        if matches!(e.kind(), DeleteMessageErrorKind::JetStream(_)) =>
+                    {
+                        // Broker answered: operation ended, not unresolved.
                         failure = Some("delete_failed");
+                        break 'delete;
+                    }
+                    Some(Err(_)) => {
+                        // Request/timeout error: broker may still
+                        // process the delete; gates stay held (G1).
+                        failure = Some("delete_unresolved");
+                        unresolved = Some(*seq);
                         break 'delete;
                     }
                     None => {
                         failure = Some("delete_timeout");
+                        unresolved = Some(*seq);
                         break 'delete;
                     }
                 }
@@ -341,6 +429,13 @@ impl Channel {
         }
         // Authoritative readback: a candidate counts cleared only when
         // lookup proves it absent; present or unproven counts remaining.
+        // With an unresolved delete, readback gets the reconcile
+        // window beyond the delete budget before reporting.
+        let deadline = if unresolved.is_some() {
+            deadline + reconcile_window
+        } else {
+            deadline
+        };
         let mut readback_failed = false;
         for (idx, seqs) in candidates.iter().enumerate() {
             let mut proven_cleared = 0u64;
@@ -399,10 +494,35 @@ impl Channel {
         } else if rep.remaining_total > 0 {
             rep.reason = Some("remaining_candidates".into());
             "partial".into()
+        } else if rep.retained_taken_total > 0 {
+            "complete_with_retained".into()
         } else {
             "complete".into()
         };
-        Ok(rep)
+        Ok((rep, unresolved.map(|seq| (stream, seq))))
+    }
+}
+
+/// Poll lookup until the sequence is proven absent (typed
+/// NoMessageFound) or the window expires. Present/error/timeout
+/// never prove absence.
+async fn reconcile_absent(
+    stream: &jetstream::stream::Stream,
+    seq: u64,
+    window: Duration,
+) -> bool {
+    let end = Instant::now() + window;
+    loop {
+        match tokio::time::timeout(NET_LIMIT, stream.get_raw_message(seq)).await {
+            Ok(Err(e)) if matches!(e.kind(), RawMessageErrorKind::NoMessageFound) => {
+                return true
+            }
+            _ => {}
+        }
+        if Instant::now() >= end {
+            return false;
+        }
+        tokio::time::sleep(RECONCILE_POLL.min(end - Instant::now())).await;
     }
 }
 

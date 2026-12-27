@@ -4,6 +4,7 @@
 //!   cargo test --test clear_pending_acceptance -- --ignored --nocapture
 use bridge_backend::api::{router, ApiState};
 use bridge_backend::channel::{Channel, FETCH_BUSY};
+use bridge_backend::runtime::Runtime;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -30,7 +31,7 @@ async fn clear_pending_isolated() {
     let ch = Arc::new(Channel::connect_stream(&url, "AGENT_CLEAR_TEST").await.unwrap());
     let gpt = ch.consumer("gpt").await.unwrap();
     let muse = ch.consumer("muse").await.unwrap();
-    let no_local = &|_: &str| None;
+    let no_local = known_none();
 
     // History + taken retained, untaken cleared both directions.
     ch.publish("gpt", "g1").await.unwrap();
@@ -44,9 +45,9 @@ async fn clear_pending_isolated() {
     ch.publish("gpt", "g3").await.unwrap();
     let (body, taken) = ch.fetch_next("gpt", &gpt).await.unwrap().expect("taken g2");
     assert_eq!(body, "g2");
-    let rep = ch.clear_pending(no_local).await;
+    let rep = ch.clear_pending(no_local.clone()).await;
     println!("clear1 {rep:?}");
-    assert_eq!(rep.status, "complete");
+    assert_eq!(rep.status, "complete_with_retained");
     assert_eq!(rep.cleared_total, 2, "g3+m2");
     assert_eq!(rep.retained_taken_total, 1);
     assert_eq!(rep.remaining_total, 0);
@@ -59,19 +60,53 @@ async fn clear_pending_isolated() {
 
     // Local state beyond broker watermark refuses, zero delete.
     ch.publish("gpt", "g5").await.unwrap();
-    let rep = ch.clear_pending(&|t| if t == "gpt" { Some(999_999) } else { None }).await;
+    let rep = ch.clear_pending(Arc::new(|t: &str| if t == "gpt" { Some(Some(999_999)) } else { Some(None) })).await;
     println!("conflict {rep:?}");
     assert_eq!(rep.status, "refused");
     assert_eq!(rep.cleared_total, 0);
     assert_eq!(ch.consumer_info("gpt").await, Some((1, 0)));
-    let rep = ch.clear_pending(no_local).await;
+    let rep = ch.clear_pending(no_local.clone()).await;
     assert_eq!((rep.status.as_str(), rep.cleared_total), ("complete", 1));
+
+    // G2: local state unknown refuses fail-closed, zero delete.
+    ch.publish("gpt", "g-unknown-local").await.unwrap();
+    let rep = ch.clear_pending(Arc::new(|_| None)).await;
+    println!("local-unknown {rep:?}");
+    assert_eq!(rep.status, "refused");
+    assert_eq!(rep.reason.as_deref(), Some("local_state_unknown"));
+    assert_eq!(ch.consumer_info("gpt").await, Some((1, 0)));
+    let rep = ch.clear_pending(no_local.clone()).await;
+    assert_eq!(rep.cleared_total, 1);
+
+    // G2: recovered Attempting/Unknown/Delivered/Parked state at or
+    // below the broker watermark is retained, untaken cleared.
+    // Sequences so far: gpt taken-state=9 (fetched), stale=10.
+    ch.publish("gpt", "taken-state").await.unwrap();
+    let (body, taken_state) = ch.fetch_next("gpt", &gpt).await.unwrap().expect("taken-state");
+    assert_eq!(body, "taken-state");
+    ch.publish("gpt", "stale-state").await.unwrap();
+    let state_path = std::env::temp_dir().join(format!("issue42-state-{}.txt", std::process::id()));
+    std::fs::write(&state_path, concat!(
+        "gpt:9\t{\"v\":2,\"state\":\"unknown\",\"before\":[],\"first_unknown_at_ms\":1,\"reason\":\"test\"}\n",
+        "gpt:6\tdelivered\n",
+        "muse:2\t{\"v\":2,\"state\":\"parked\",\"before\":[],\"first_unknown_at_ms\":1,\"reason\":\"test\",\"ack_confirmed\":false}\n",
+        "gpt:3\t{\"v\":2,\"state\":\"attempting\",\"before\":[],\"attempt_started_at_ms\":1}\n",
+    )).unwrap();
+    let rt = Arc::new(Runtime::from_state_file(state_path.clone()));
+    assert_eq!(rt.max_local_seq("gpt"), Some(Some(9)));
+    let rt2 = rt.clone();
+    let rep = ch.clear_pending(Arc::new(move |t: &str| rt2.max_local_seq(t))).await;
+    println!("state-recovery {rep:?}");
+    assert_eq!(rep.status, "complete_with_retained");
+    assert_eq!((rep.cleared_total, rep.retained_taken_total), (1, 1));
+    taken_state.double_ack().await.unwrap();
 
     // API: auth, strict confirm, real clear, repeat zero.
     let slot: Arc<std::sync::RwLock<Option<Arc<Channel>>>> =
         Arc::new(std::sync::RwLock::new(Some(ch.clone())));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
+    let slot2 = slot.clone();
     tokio::spawn(async move {
         let _ = axum::serve(listener, router(ApiState {
             factory: None,
@@ -80,12 +115,24 @@ async fn clear_pending_isolated() {
             heartbeat: None,
             heartbeat_secs: 5,
             system: None,
-            channel: slot,
-            runtime: None,
+            channel: slot2,
+            runtime: Some(Arc::new(Runtime::from_state_file(
+                std::env::temp_dir().join(format!("issue42-api-state-{}.txt", std::process::id())),
+            ))),
         })).await;
     });
     ch.publish("gpt", "g6").await.unwrap();
     ch.publish("muse", "m3").await.unwrap();
+    // G2: runtime reference missing -> 503 zero delete.
+    let port_none = serve_api(slot.clone(), None).await;
+    assert_eq!(http(port_none, Some("test-token"), r#"{"confirm":true}"#).await.0, 503);
+    assert_eq!(ch.consumer_info("gpt").await, Some((1, 0)), "zero delete runtime-none");
+    // G2: state load failed -> 503 zero delete.
+    let bad_path = std::env::temp_dir().join(format!("issue42-bad-state-{}.txt", std::process::id()));
+    std::fs::write(&bad_path, "gpt:1\tnot-a-state\n").unwrap();
+    let port_bad = serve_api(slot.clone(), Some(Arc::new(Runtime::from_state_file(bad_path)))).await;
+    assert_eq!(http(port_bad, Some("test-token"), r#"{"confirm":true}"#).await.0, 503);
+    assert_eq!(ch.consumer_info("gpt").await, Some((1, 0)), "zero delete load-failed");
     assert_eq!(http(port, None, r#"{"confirm":true}"#).await.0, 401);
     assert_eq!(http(port, Some("test-token"), r#"{"confirm":false}"#).await.0, 400);
     assert_eq!(http(port, Some("test-token"), r#"{"confirm":true,"target":"gpt"}"#).await.0, 400);
@@ -105,7 +152,7 @@ async fn clear_pending_isolated() {
     let fetch = tokio::spawn(async move { ch2.fetch_next("muse", &muse2).await });
     tokio::time::sleep(Duration::from_millis(100)).await;
     let ch3 = ch.clone();
-    let clear = tokio::spawn(async move { ch3.clear_pending(&|_| None).await });
+    let clear = tokio::spawn(async move { ch3.clear_pending(known_none()).await });
     assert!(
         tokio::time::timeout(Duration::from_millis(300), async {
             // clear must not complete while the fetch holds its gate
@@ -122,12 +169,12 @@ async fn clear_pending_isolated() {
         ch.publish("gpt", &format!("burst-{i}")).await.unwrap();
     }
     let ch4 = ch.clone();
-    let clear = tokio::spawn(async move { ch4.clear_pending(&|_| None).await });
+    let clear = tokio::spawn(async move { ch4.clear_pending(known_none()).await });
     tokio::time::sleep(Duration::from_millis(300)).await;
     let busy_fetch = ch.fetch_next("muse", &muse).await;
     println!("fetch during clear: {busy_fetch:?}");
     assert_eq!(busy_fetch.unwrap_err(), FETCH_BUSY);
-    let second = ch.clear_pending(no_local).await;
+    let second = ch.clear_pending(no_local.clone()).await;
     println!("second clear {second:?}");
     assert_eq!(second.status, "busy");
     assert_eq!(second.cleared_total, 0);
@@ -142,7 +189,7 @@ async fn clear_pending_isolated() {
         ch.publish("muse", &format!("stale-{i}")).await.unwrap();
     }
     let ch5 = ch.clone();
-    let clear = tokio::spawn(async move { ch5.clear_pending(&|_| None).await });
+    let clear = tokio::spawn(async move { ch5.clear_pending(known_none()).await });
     tokio::time::sleep(Duration::from_millis(100)).await;
     for i in 1..=3 {
         ch.publish("gpt", &format!("new-{i}")).await.unwrap();
@@ -159,4 +206,302 @@ async fn clear_pending_isolated() {
     }
     assert!(ch.fetch_next("muse", &muse).await.unwrap().is_none());
     println!("PASS clear_pending_isolated");
+}
+
+async fn serve_api(
+    slot: Arc<std::sync::RwLock<Option<Arc<Channel>>>>,
+    runtime: Option<Arc<Runtime>>,
+) -> u16 {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router(ApiState {
+            factory: None,
+            token: Some("test-token".into()),
+            telemetry: None,
+            heartbeat: None,
+            heartbeat_secs: 5,
+            system: None,
+            channel: slot,
+            runtime,
+        })).await;
+    });
+    port
+}
+
+
+// ---- G1 fault proxy: hold broker responses after a delete request
+// is seen, or drop the delete request entirely. Isolated only.
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+#[derive(Default)]
+struct ProxyCtl {
+    mode: AtomicU8, // 0 off, 1 hold response, 2 drop delete
+    hold: AtomicBool,
+    delete_seen: AtomicBool,
+}
+async fn start_proxy(upstream: std::net::SocketAddr, ctl: Arc<ProxyCtl>) -> u16 {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((client, _)) = listener.accept().await else { break };
+            let ctl = ctl.clone();
+            tokio::spawn(async move {
+                let Ok(server) = tokio::net::TcpStream::connect(upstream).await else { return };
+                let (mut cr, mut cw) = client.into_split();
+                let (mut sr, mut sw) = server.into_split();
+                let ctl2 = ctl.clone();
+                tokio::spawn(async move {
+                    // server -> client, optionally held
+                    let mut buf = vec![0u8; 16384];
+                    let mut held: Vec<u8> = Vec::new();
+                    loop {
+                        // Always bounded read + hold check before write:
+                        // a blocking read would leak the delete response.
+                        match tokio::time::timeout(Duration::from_millis(50), sr.read(&mut buf)).await {
+                            Ok(Ok(0)) | Ok(Err(_)) => break,
+                            Ok(Ok(n)) => {
+                                if ctl2.hold.load(Ordering::SeqCst) {
+                                    held.extend_from_slice(&buf[..n]);
+                                } else {
+                                    if !held.is_empty() {
+                                        if cw.write_all(&held).await.is_err() { break }
+                                        held.clear();
+                                    }
+                                    if cw.write_all(&buf[..n]).await.is_err() { break }
+                                }
+                            }
+                            Err(_) => {
+                                if !ctl2.hold.load(Ordering::SeqCst) && !held.is_empty() {
+                                    if cw.write_all(&held).await.is_err() { break }
+                                    held.clear();
+                                }
+                            }
+                        }
+                    }
+                });
+                // client -> server, frame-aware for PUB/HPUB
+                let mut pending: Vec<u8> = Vec::new();
+                let mut buf = vec![0u8; 16384];
+                loop {
+                    match cr.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => pending.extend_from_slice(&buf[..n]),
+                    }
+                    loop {
+                        let Some(pos) = pending.windows(2).position(|w| w == b"\r\n") else { break };
+                        let line = String::from_utf8_lossy(&pending[..pos]).into_owned();
+                        let parts: Vec<&str> = line.split_whitespace().collect();
+                        let payload_len = match parts.first().copied() {
+                            Some("PUB") => parts.last().and_then(|s| s.parse::<usize>().ok()),
+                            Some("HPUB") => parts.last().and_then(|s| s.parse::<usize>().ok()),
+                            _ => None,
+                        };
+                        if let Some(len) = payload_len {
+                            let frame = pos + 2 + len + 2;
+                            if pending.len() < frame { break }
+                            let subject = parts.get(1).copied().unwrap_or("");
+                            let is_delete = subject.contains("STREAM.MSG.DELETE");
+                            if is_delete {
+                                ctl.delete_seen.store(true, Ordering::SeqCst);
+                                if ctl.mode.load(Ordering::SeqCst) == 1 {
+                                    ctl.hold.store(true, Ordering::SeqCst);
+                                }
+                            }
+                            let drop = is_delete && ctl.mode.load(Ordering::SeqCst) == 2;
+                            let data: Vec<u8> = pending.drain(..frame).collect();
+                            if !drop && sw.write_all(&data).await.is_err() { return }
+                        } else {
+                            let data: Vec<u8> = pending.drain(..pos + 2).collect();
+                            if sw.write_all(&data).await.is_err() { return }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+fn known_none() -> Arc<dyn Fn(&str) -> Option<Option<u64>> + Send + Sync> {
+    Arc::new(|_| Some(None))
+}
+
+#[tokio::test]
+#[ignore = "requires isolated NATS via ISSUE42_NATS_URL"]
+async fn clear_pending_g1_g2_isolated() {
+    assert_eq!(std::env::var("ISSUE42_ISOLATED").as_deref(), Ok("1"));
+    let url = std::env::var("ISSUE42_NATS_URL").expect("ISSUE42_NATS_URL");
+    assert!(!url.contains(":14222"), "refuse production NATS");
+    let upstream: std::net::SocketAddr =
+        url.trim_start_matches("nats://").parse().unwrap();
+    let ctl = Arc::new(ProxyCtl::default());
+    let proxy_port = start_proxy(upstream, ctl.clone()).await;
+    let ch = Arc::new(
+        Channel::connect_stream(&format!("nats://127.0.0.1:{proxy_port}"), "AGENT_CLEAR_G1")
+            .await
+            .unwrap(),
+    );
+    let direct = Arc::new(Channel::connect_stream(&url, "AGENT_CLEAR_G1").await.unwrap());
+    let gpt = ch.consumer("gpt").await.unwrap();
+    let _muse = ch.consumer("muse").await.unwrap();
+    ch.publish("gpt", "hist").await.unwrap();
+    let (_, m) = ch.fetch_next("gpt", &gpt).await.unwrap().expect("hist");
+    m.double_ack().await.unwrap();
+
+    // G1a: delete processed by broker, response held/lost.
+    ch.publish("gpt", "candidate-a").await.unwrap();
+    ctl.mode.store(1, Ordering::SeqCst);
+    ctl.delete_seen.store(false, Ordering::SeqCst);
+    let ch2 = ch.clone();
+    let clear = tokio::spawn(async move {
+        ch2.clear_pending_with(known_none(), Duration::from_millis(1200), Duration::from_millis(800))
+            .await
+    });
+    while !ctl.delete_seen.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    direct.publish("gpt", "new-a").await.unwrap();
+    let rep = clear.await.unwrap();
+    println!("G1a report {rep:?}");
+    assert_eq!(rep.status, "unknown");
+    assert_eq!(rep.reason.as_deref(), Some("delete_unresolved_gate_held"));
+    assert_eq!(ch.fetch_next("gpt", &gpt).await.unwrap_err(), FETCH_BUSY);
+    assert_eq!(ch.clear_pending(known_none()).await.status, "busy");
+    ctl.mode.store(0, Ordering::SeqCst);
+    ctl.hold.store(false, Ordering::SeqCst);
+    // Gate releases only after absence proof; candidate never delivered.
+    let mut body = None;
+    for _ in 0..50 {
+        match ch.fetch_next("gpt", &gpt).await {
+            Err(e) if e == FETCH_BUSY => tokio::time::sleep(Duration::from_millis(100)).await,
+            Ok(Some((b, m))) => { body = Some(b); m.double_ack().await.unwrap(); break }
+            other => panic!("unexpected fetch {other:?}"),
+        }
+    }
+    assert_eq!(body.as_deref(), Some("new-a"));
+    println!("G1a PASS response-lost gate held then released, candidate never delivered");
+
+    // G1b: HTTP/caller future cancelled mid-delete; spawned task
+    // keeps gates until broker operation ends.
+    ch.publish("gpt", "candidate-b").await.unwrap();
+    ctl.mode.store(1, Ordering::SeqCst);
+    ctl.delete_seen.store(false, Ordering::SeqCst);
+    let ch3 = ch.clone();
+    let clear = tokio::spawn(async move { ch3.clear_pending(known_none()).await });
+    while !ctl.delete_seen.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    clear.abort();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(ch.fetch_next("gpt", &gpt).await.unwrap_err(), FETCH_BUSY);
+    assert_eq!(ch.clear_pending(known_none()).await.status, "busy");
+    ctl.mode.store(0, Ordering::SeqCst);
+    ctl.hold.store(false, Ordering::SeqCst);
+    let mut done = false;
+    for _ in 0..50 {
+        let rep = ch.clear_pending(known_none()).await;
+        if rep.status != "busy" {
+            assert_eq!(rep.cleared_total, 0, "first clear already deleted candidate-b");
+            done = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(done);
+    assert!(ch.fetch_next("gpt", &gpt).await.unwrap().is_none());
+    println!("G1b PASS caller-cancel gate held until delete ended");
+
+    // G1c: delete request dropped before broker; candidate present,
+    // gate stays held fail-closed until absence is proven externally.
+    ch.publish("gpt", "candidate-c").await.unwrap();
+    ctl.mode.store(2, Ordering::SeqCst);
+    ctl.delete_seen.store(false, Ordering::SeqCst);
+    let rep = ch
+        .clear_pending_with(known_none(), Duration::from_millis(1200), Duration::from_millis(800))
+        .await;
+    println!("G1c report {rep:?}");
+    assert_eq!(rep.status, "unknown");
+    assert_eq!(rep.reason.as_deref(), Some("delete_unresolved_gate_held"));
+    assert_eq!(ch.fetch_next("gpt", &gpt).await.unwrap_err(), FETCH_BUSY);
+    assert_eq!(direct.consumer_info("gpt").await, Some((1, 0)), "candidate retained");
+    // Prove absence via direct native delete, then gate releases.
+    let js = async_nats::jetstream::new(async_nats::connect(&url).await.unwrap());
+    let mut stream = js.get_stream("AGENT_CLEAR_G1").await.unwrap();
+    let info = stream.info().await.unwrap().clone();
+    let mut start = info.state.first_sequence;
+    let msg = loop {
+        let m = stream
+            .get_first_raw_message_by_subject("agent.gpt".to_string(), start)
+            .await
+            .unwrap();
+        if String::from_utf8_lossy(&m.payload) == "candidate-c" { break m }
+        start = m.sequence + 1;
+    };
+    assert!(stream.delete_message(msg.sequence).await.unwrap());
+    ctl.mode.store(0, Ordering::SeqCst);
+    let mut released = false;
+    for _ in 0..50 {
+        match ch.fetch_next("gpt", &gpt).await {
+            Err(e) if e == FETCH_BUSY => tokio::time::sleep(Duration::from_millis(100)).await,
+            Ok(None) => { released = true; break }
+            other => panic!("unexpected fetch {other:?}"),
+        }
+    }
+    assert!(released);
+    println!("G1c PASS dropped-delete fail-closed until absence proven");
+
+    // G2 strict broker contract: wrong ack policy refuses zero-delete.
+    let js = async_nats::jetstream::new(async_nats::connect(&url).await.unwrap());
+    js.delete_stream("AGENT_CLEAR_G1").await.unwrap();
+    let bad = js
+        .get_or_create_stream(async_nats::jetstream::stream::Config {
+            name: "AGENT_CLEAR_BAD".into(),
+            subjects: vec!["agent.gpt".into(), "agent.muse".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    bad.get_or_create_consumer(
+        "gpt-durable",
+        async_nats::jetstream::consumer::pull::Config {
+            durable_name: Some("gpt-durable".into()),
+            filter_subject: "agent.gpt".into(),
+            max_ack_pending: 1,
+            ack_wait: Duration::from_secs(2),
+            ack_policy: async_nats::jetstream::consumer::AckPolicy::None,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let bad_ch = Arc::new(Channel::connect_stream(&url, "AGENT_CLEAR_BAD").await.unwrap());
+    let _ = bad_ch.consumer("muse").await.unwrap();
+    bad_ch.publish("gpt", "bad-1").await.unwrap();
+    let rep = bad_ch.clear_pending(known_none()).await;
+    println!("G2 bad-ack {rep:?}");
+    assert_eq!(rep.status, "refused");
+    assert_eq!(rep.cleared_total, 0);
+    assert_eq!(bad_ch.consumer_info("gpt").await, Some((1, 0)));
+
+    js.delete_stream("AGENT_CLEAR_BAD").await.unwrap();
+    // G2 retention contract: Interest retention refuses zero-delete.
+    js.get_or_create_stream(async_nats::jetstream::stream::Config {
+        name: "AGENT_CLEAR_RET".into(),
+        subjects: vec!["agent.gpt".into(), "agent.muse".into()],
+        retention: async_nats::jetstream::stream::RetentionPolicy::Interest,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let ret_ch = Arc::new(Channel::connect_stream(&url, "AGENT_CLEAR_RET").await.unwrap());
+    let _ = ret_ch.consumer("gpt").await.unwrap();
+    let _ = ret_ch.consumer("muse").await.unwrap();
+    ret_ch.publish("gpt", "ret-1").await.unwrap();
+    let rep = ret_ch.clear_pending(known_none()).await;
+    println!("G2 retention {rep:?}");
+    assert_eq!(rep.status, "refused");
+    assert_eq!(rep.reason.as_deref(), Some("stream_config_mismatch"));
+    assert_eq!(ret_ch.consumer_info("gpt").await, Some((1, 0)));
+    println!("PASS clear_pending_g1_g2_isolated");
 }

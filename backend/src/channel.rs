@@ -85,6 +85,27 @@ impl ClearReport {
     }
 }
 
+/// Producer recovery uses the actual broker generation and configured dedup window.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub(crate) struct PublishStream {
+    pub name: String,
+    pub created: String,
+    pub duplicate_window_ms: u64,
+    pub last_sequence: u64,
+}
+impl PublishStream {
+    pub(crate) fn same_generation(&self, other: &Self) -> bool {
+        self.name == other.name && self.created == other.created
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct PublishReceipt {
+    pub stream: String,
+    pub sequence: u64,
+    pub duplicate: bool,
+}
+
 pub struct Channel {
     js: jetstream::Context,
     stream_name: String,
@@ -173,25 +194,132 @@ impl Channel {
     /// Publish with an explicit source. Tool receipts use
     /// "executor" so they are never recorded as the peer Agent's
     /// speech. Ok means broker PubAck (queued), not Agent delivery.
+    pub(crate) async fn publish_with_id(
+        &self,
+        target: &str,
+        body: &str,
+        source: &str,
+        msg_id: &str,
+    ) -> Result<PublishReceipt, Box<dyn std::error::Error>> {
+        self.publish_inner(target, body, source, Some(msg_id)).await
+    }
     pub async fn publish_from(
         &self,
         target: &str,
         body: &str,
         source: &str,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let source = source.to_string();
+        self.publish_inner(target, body, source, None).await.map(|_| ())
+    }
+    async fn publish_inner(
+        &self,
+        target: &str,
+        body: &str,
+        source: &str,
+        msg_id: Option<&str>,
+    ) -> Result<PublishReceipt, Box<dyn std::error::Error>> {
+        let mut headers = async_nats::HeaderMap::new();
+        if let Some(id) = msg_id {
+            headers.insert("Nats-Msg-Id", id);
+            // Keep a non-reserved correlation header for positive
+            // persisted-message readback. It is the SAME occurrence
+            // ID, not a second dedup mechanism or message identity.
+            headers.insert("Bridge-Capture-Id", id);
+            headers.insert("Nats-Expected-Stream", self.stream_name.as_str());
+        }
         tokio::time::timeout(NET_LIMIT, async {
             let ack = self.js
-                .publish(format!("agent.{target}"), body.to_string().into())
+                .publish_with_headers(format!("agent.{target}"), headers, body.to_string().into())
                 .await?
                 .await?;
-            let id = format!("{target}:{}", ack.sequence);
-            crate::telemetry::record("published", &source, Some(target), Some(&id), None);
-            Ok::<_, Box<dyn std::error::Error>>(())
+            if ack.stream != self.stream_name {
+                return Err("publish stream mismatch".into());
+            }
+            if !ack.duplicate {
+                let id = format!("{target}:{}", ack.sequence);
+                crate::telemetry::record("published", source, Some(target), Some(&id), None);
+            }
+            Ok(PublishReceipt { stream: ack.stream, sequence: ack.sequence, duplicate: ack.duplicate })
         })
         .await
-        .map_err(|_| "publish timeout")??;
-        Ok(())
+        .map_err(|_| "publish timeout")?
+    }
+
+    pub(crate) async fn publish_stream(&self) -> Option<PublishStream> {
+        let deadline = Instant::now() + NET_LIMIT;
+        let mut stream = bounded(deadline, self.js.get_stream(&self.stream_name)).await?.ok()?;
+        let info = bounded(deadline, stream.info()).await?.ok()?;
+        if info.config.name != self.stream_name { return None; }
+        Some(PublishStream {
+            name: info.config.name.clone(),
+            created: info.created.unix_timestamp_nanos().to_string(),
+            duplicate_window_ms: u64::try_from(info.config.duplicate_window.as_millis()).ok()?,
+            last_sequence: info.state.last_sequence,
+        })
+    }
+
+    /// Positive readback only: expiry, deletion, timeout or a replaced
+    /// stream never prove a publish was absent. Do not consume or ACK.
+    pub(crate) async fn find_publish(
+        &self, original: &PublishStream, target: &str, id: &str, body: &str,
+    ) -> Option<u64> {
+        let deadline = Instant::now() + NET_LIMIT;
+        let mut stream = bounded(deadline, self.js.get_stream(&self.stream_name)).await?.ok()?;
+        let info = bounded(deadline, stream.info()).await?.ok()?;
+        if info.config.name != original.name ||
+            info.created.unix_timestamp_nanos().to_string() != original.created {
+            eprintln!("capture readback failed reason=stream_identity");
+            return None;
+        }
+        let cutoff = info.state.last_sequence;
+        let subject = format!("agent.{target}");
+        let mut seq = original.last_sequence.checked_add(1)?;
+        // Use the existing exact-sequence GET path, rather than
+        // treating subject-query failures as absence. This is a
+        // bounded read-only walk of the actual stored sequence range.
+        while seq <= cutoff {
+            let msg = match bounded(deadline, stream.get_raw_message(seq)).await {
+                Some(Ok(msg)) => msg,
+                Some(Err(e)) if matches!(e.kind(), RawMessageErrorKind::NoMessageFound) => {
+                    seq = seq.checked_add(1)?;
+                    continue;
+                }
+                _ => {
+                    eprintln!("capture readback failed reason=raw_get");
+                    return None;
+                }
+            };
+            if msg.sequence != seq { return None; }
+            if msg.subject.as_str() == subject {
+                // Header names can be normalized by the wire parser.
+                // A matching ID must be present, and any second ID
+                // header must agree. Never match on body alone.
+                let mut matching = false;
+                let mut conflicting = false;
+                for (name, values) in msg.headers.iter() {
+                    let name: &str = name.as_ref();
+                    if name.eq_ignore_ascii_case("Nats-Msg-Id") ||
+                        name.eq_ignore_ascii_case("Bridge-Capture-Id") {
+                        for value in values {
+                            if value.as_str() == id { matching = true; }
+                            else { conflicting = true; }
+                        }
+                    }
+                }
+                if matching {
+                    if conflicting || &msg.payload[..] != body.as_bytes() {
+                        eprintln!("capture readback failed reason=identity_conflict");
+                        return None;
+                    }
+                    let info = bounded(deadline, stream.info()).await?.ok()?;
+                    return (info.config.name == original.name &&
+                        info.created.unix_timestamp_nanos().to_string() == original.created).then_some(seq);
+                }
+            }
+            seq = seq.checked_add(1)?;
+        }
+        eprintln!("capture readback failed reason=id_not_found");
+        None
     }
     pub async fn consumer(
         &self,
@@ -818,3 +946,4 @@ mod tests {
         assert_eq!(rep.directions.len(), 2);
     }
 }
+

@@ -413,6 +413,7 @@ impl Runtime {
         ticks: usize,
         heartbeat_ms: u64,
         token: tokio_util::sync::CancellationToken,
+        data_dir: PathBuf,
     ) {
         let snapshots: [Arc<Mutex<Snapshot>>; 2] = [
             Arc::new(Mutex::new(Snapshot::default())),
@@ -435,8 +436,9 @@ impl Runtime {
                 token.clone(),
                 watch_notify.clone(),
             );
+            let data_dir = data_dir.clone();
             handles.push(tokio::spawn(async move {
-                let mut patrol = Patrol::new();
+                let mut patrol = Patrol::new(data_dir);
                 let mut pending_read: Option<tokio::task::JoinHandle<Result<Vec<Turn>, String>>> =
                     None;
                 let mut pending_watch: Option<
@@ -492,8 +494,9 @@ impl Runtime {
                     if info.is_none() {
                         eprintln!("channel degraded target={}", agent.other().subject());
                     }
-                    let read_ok = read.is_ok();
-                    let published_now = patrol.tick_source(agent, read, &ch, &snap).await;
+                    let read_ok = read.as_ref().is_ok_and(|turns| !turns.is_empty());
+                    let source_session = if agent == Agent::Muse { Some(muse.session_id.as_str()) } else { None };
+                    let capture = patrol.tick_source(agent, source_session, read, &ch, &snap).await;
                     if agent == Agent::Muse && read_ok {
                         // Finite watch sample after history publish,
                         // sharing this cycle's 5s budget with history:
@@ -542,7 +545,7 @@ impl Runtime {
                         t.record(if read_ok { "patrol_ok" } else { "patrol_fail" }, "patrol", Some(agent.subject()), None, if read_ok { None } else { Some("read_failed") });
                         t.agent_snapshot(agent.subject(), valid, observed, changed);
                     }
-                    if published_now > 0 {
+                    if capture.confirmed {
                         rt.note_legal_reply(agent.subject());
                     }
                 }

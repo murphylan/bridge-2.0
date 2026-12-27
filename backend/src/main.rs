@@ -135,6 +135,7 @@ async fn main() -> ExitCode {
         // execution units are created once, after connect succeeds.
         let hb = hb.clone();
         let heartbeat_ms = c.heartbeat_secs * 1000;
+        let data_dir = c.data_dir.clone();
         let url = c.nats_url.clone();
         let token = runtime_token.clone();
         let rt = runtime.clone();
@@ -151,7 +152,7 @@ async fn main() -> ExitCode {
                     Ok(ch) => {
                         let ch = std::sync::Arc::new(ch);
                         *slot.write().expect("channel slot") = Some(ch.clone());
-                        rt.run_ticks(&hb, &gpt, &muse, &ch, 0, heartbeat_ms, token)
+                        rt.run_ticks(&hb, &gpt, &muse, &ch, 0, heartbeat_ms, token, data_dir)
                             .await;
                         break;
                     }

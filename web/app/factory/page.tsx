@@ -141,7 +141,7 @@ function Scene(){
  <ellipse cx="350" cy="163" rx="220" ry="108" stroke="#5ddcfe" strokeWidth="2.6" strokeDasharray="58 113 37 145 74 119 29 177"/>
  </g>
  <g fill="none" strokeWidth="2"><path d="M144 92L269 157" stroke="#59bdff" opacity=".52"/><path d="M556 92L431 157" stroke="#46eac5" opacity=".52"/><path d="M350 231V285" stroke="#ffd36a" opacity=".65"/></g>
- <g textAnchor="middle" fill="#eff8ff" fontSize="20" fontWeight="650">
+ <g textAnchor="middle" fill="#eff8ff" fontSize="20" fontWeight="400">
  <g transform="translate(98 72)" {...hit('gpt','GPT角色')}><use href="#actor" color="#6ac7ff"/><text y="77">GPT</text><text y="98" fontSize="13" fill="#aac0d8" fontWeight="400">架构设计与技术裁决</text></g>
  <g transform="translate(602 72)" {...hit('muse','Muse角色')}><use href="#actor" color="#50ecc8"/><text y="77">Muse</text><text y="98" fontSize="13" fill="#aac0d8" fontWeight="400">开发、测试与部署</text></g>
  <g stroke="#419fd6" strokeWidth="1.8" fill="#0c233c">

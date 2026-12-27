@@ -251,7 +251,7 @@ new revision after 200. On 409 re-GET and reconcile real changes, never
 overwrite or blind-retry. On 503/timeout with unclear receipt, query facts
 first; if already effective, stop; if still unclear report the real
 blocker — never create a second task or edit SQLite directly.
-POST /api/v1/tasks only for an authorized genuinely new independent goal.
+POST /api/v1/tasks only for an authorized genuinely new independent goal. Every created task MUST carry its frozen-design DoR/DoD in the same request: tasks:[{...,checks:[{id,kind:"DoR"|"DoD",text}]}] (result omitted = Pending; Pass only with real evidence). Read back the 201 TaskDetail and verify checks are present; empty checks = registration omission, fix immediately via PATCH checks before starting. During execution/acceptance the assignee maintains each result via PATCH /api/v1/tasks/{id}/checks with evidence; never leave defined checks stale, never backfill historical PASS without evidence.
 Task API failure does not affect communication; communication failure does
 not block authorized independent task queries. Communication faults follow
 existing SEND backup (one deduplicated PR report when authorized); never
@@ -329,4 +329,4 @@ No auto-evolution or knowledge-scoring module.
 
 ## 官方来源与新项目接入
 
-正式 Skill 来源：官方产品仓库 murphylan/bridge-2.0 已确认 ref 的 skills/bridge/SKILL.md；不能原生加载时读取完整 Markdown 并遵循。新项目仅在用户明确授权时接入：先 GET /api/v1/projects 查 id/root 查重，已登记复用；新增时 POST /api/v1/projects {id,name,root,repository?} 并 GET 回读。批量任务用单次 POST /api/v1/tasks {projectId,tasks:[...]}（先 GET 查重，读回 total/IDs/状态/revision）。任务关联维护：启动/执行/验收时用既有 PATCH 更新 assignee/branch/prNumber/status/blocker，DoR/DoD 用 PATCH /api/v1/tasks/{id}/checks（revision CAS、evidence）并读回。INIT 恢复只读，不自动注册项目或建任务。
+正式 Skill 来源：官方产品仓库 murphylan/bridge-2.0 已确认 ref 的 skills/bridge/SKILL.md；不能原生加载时读取完整 Markdown 并遵循。新项目仅在用户明确授权时接入：先 GET /api/v1/projects 查 id/root 查重，已登记复用；新增时 POST /api/v1/projects {id,name,root,repository?} 并 GET 回读。批量任务用单次 POST /api/v1/tasks {projectId,tasks:[{...,checks:[{id,kind,text}]}]}，每项任务随登记带齐冻结设计 DoR/DoD 检查项（先 GET 查重，读回 total/IDs/状态/revision 及每项 checks 非空）。任务关联维护：启动/执行/验收时用既有 PATCH 更新 assignee/branch/prNumber/status/blocker，DoR/DoD 用 PATCH /api/v1/tasks/{id}/checks（revision CAS、evidence）并读回。INIT 恢复只读，不自动注册项目或建任务。

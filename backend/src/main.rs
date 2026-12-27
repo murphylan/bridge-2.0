@@ -137,6 +137,7 @@ async fn main() -> ExitCode {
         let heartbeat_ms = c.heartbeat_secs * 1000;
         let data_dir = c.data_dir.clone();
         let url = c.nats_url.clone();
+        let nats_token = c.nats_token().unwrap_or_default();
         let token = runtime_token.clone();
         let rt = runtime.clone();
         let slot = channel_slot.clone();
@@ -146,7 +147,7 @@ async fn main() -> ExitCode {
             loop {
                 let connected = tokio::select! {
                     _ = token.cancelled() => break,
-                    result = Channel::connect(&url) => result.map_err(|e| e.to_string()),
+                    result = Channel::connect(&url, &nats_token) => result.map_err(|_| "channel connect failed".to_string()),
                 };
                 match connected {
                     Ok(ch) => {

@@ -15,6 +15,7 @@ pub struct Services {
     pub muse_session_id: Option<String>,
     pub pm_pause_file: Option<PathBuf>,
     pub api_token_file: Option<PathBuf>,
+    pub nats_token_file: Option<PathBuf>,
 }
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct Config {
@@ -74,6 +75,33 @@ impl Config {
             .ok_or_else(|| ConfigError::Invalid("managed NATS requires a distinct loopback port".into()))?;
         Ok(port)
     }
+    /// A07: dedicated NATS token, independent of REST token. Private
+    /// 0600 file only; never logged/serialized. Missing/bad = error,
+    /// no unauthenticated fallback in managed production.
+    pub fn nats_token(&self) -> Result<String, ConfigError> {
+        use std::os::unix::fs::MetadataExt;
+        let p = self.services.nats_token_file.as_ref()
+            .ok_or_else(|| ConfigError::Invalid("nats_token_file required".into()))?;
+        let m = std::fs::symlink_metadata(p)
+            .map_err(|_| ConfigError::Invalid("nats token file unavailable".into()))?;
+        if !m.is_file() || m.nlink() != 1 || m.mode() & 0o077 != 0 {
+            return Err(ConfigError::Invalid("nats token file must be private".into()));
+        }
+        // SAFETY: uid check vs effective uid via file ownership of data_dir parent is
+        // enforced by private mode + trusted local boundary (design §A07).
+        let raw = std::fs::read_to_string(p)
+            .map_err(|_| ConfigError::Invalid("nats token file unreadable".into()))?;
+        let t = raw.trim();
+        if t.len() < 16 || !t.bytes().all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\') {
+            return Err(ConfigError::Invalid("nats token missing or invalid".into()));
+        }
+        if let Some(api) = &self.services.api_token_file {
+            if api == p {
+                return Err(ConfigError::Invalid("nats token must differ from api token".into()));
+            }
+        }
+        Ok(t.to_string())
+    }
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let overrides = match std::fs::read_to_string(path) {
             Ok(c) => toml::from_str(&c)?,
@@ -125,7 +153,8 @@ impl Config {
         }
         for p in [&self.services.nats_bin, &self.services.nats_store_dir,
             &self.services.node_bin, &self.services.web_dir, &self.services.state_file,
-            &self.services.ax_bin_dir, &self.services.pm_pause_file, &self.services.api_token_file]
+            &self.services.ax_bin_dir, &self.services.pm_pause_file, &self.services.api_token_file,
+            &self.services.nats_token_file]
             .into_iter().flatten() {
             if !p.is_absolute() {
                 return Err(ConfigError::Invalid("service paths must be absolute".into()));

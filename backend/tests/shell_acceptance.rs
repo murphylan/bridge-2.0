@@ -397,7 +397,7 @@ async fn shell_channel_receipt_isolated() {
     .await
     .unwrap();
     let ch = Arc::new(
-        Channel::connect_stream(url, "AGENT_SHELL44")
+        Channel::connect_stream(url, "AGENT_SHELL44", None)
             .await
             .unwrap(),
     );

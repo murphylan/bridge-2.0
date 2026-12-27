@@ -209,7 +209,8 @@ fn nats_ready(c: &Config) -> bool {
     let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return false; };
     rt.block_on(async {
         tokio::time::timeout(Duration::from_secs(4), async {
-            let client = async_nats::connect(c.nats_url.as_str()).await.ok()?;
+            let tok = c.nats_token().ok()?;
+            let client = async_nats::ConnectOptions::with_token(tok).connect(c.nats_url.as_str()).await.ok()?;
             let msg = client.request("$JS.API.INFO", Vec::<u8>::new().into()).await.ok()?;
             let v: serde_json::Value = serde_json::from_slice(&msg.payload).ok()?;
             (v.get("error").is_none() && v.get("memory").is_some() && v.get("storage").is_some()).then_some(())
@@ -260,7 +261,7 @@ fn existing_path(p: Option<&PathBuf>, name: &str, dir: bool) -> R<PathBuf> {
     if !p.is_absolute() || if dir { !p.is_dir() } else { !p.is_file() } { return Err(format!("{name} invalid or unavailable")); }
     fs::canonicalize(p).map_err(|_| format!("{name} unavailable"))
 }
-struct StartConfig { config_path: PathBuf, nats: PathBuf, node: PathBuf, web: PathBuf, store: PathBuf, backend: PathBuf, state: PathBuf, token: String, runtime: bool, nudge: bool }
+struct StartConfig { config_path: PathBuf, nats: PathBuf, node: PathBuf, web: PathBuf, store: PathBuf, backend: PathBuf, state: PathBuf, token: String, nats_conf: PathBuf, runtime: bool, nudge: bool }
 fn preflight(c: &Config, config_path: Option<&Path>) -> R<StartConfig> {
     let sv = &c.services;
     let config_path = config_path.ok_or("explicit or default bridge.toml required for start")?.to_path_buf();
@@ -285,8 +286,26 @@ fn preflight(c: &Config, config_path: Option<&Path>) -> R<StartConfig> {
            !sv.muse_cli_cmd.as_deref().and_then(|x|x.split_whitespace().next()).is_some_and(|x|Path::new(x).is_absolute() && Path::new(x).is_file()) { return Err("explicit Agent identity/absolute CLI required".into()); }
     }
     let token = read_token(c)?;
+    // A07: dedicated token -> protected nats-server config (0600).
+    // Token never in argv/URL/log; only in this trusted local file.
+    let nats_token = c.nats_token().map_err(|e| e.to_string())?;
+    if nats_token == token { return Err("nats token must differ from api token".into()); }
+    let nats_conf = c.data_dir.join("nats-auth.conf");
+    {
+        use std::io::Write as _;
+        let body = format!("authorization {{ token: \"{}\" }}\n", nats_token);
+        let tmp = c.data_dir.join(".nats-auth.conf.tmp");
+        let mut f = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600)
+            .open(&tmp).map_err(|_| "nats auth config write failed".to_string())?;
+        f.write_all(body.as_bytes()).map_err(|_| "nats auth config write failed".to_string())?;
+        f.sync_all().map_err(|_| "nats auth config write failed".to_string())?;
+        drop(f);
+        fs::rename(&tmp, &nats_conf).map_err(|_| "nats auth config write failed".to_string())?;
+        fs::set_permissions(&nats_conf, fs::Permissions::from_mode(0o600))
+            .map_err(|_| "nats auth config write failed".to_string())?;
+    }
     let _ = svcs(c)?;
-    Ok(StartConfig{config_path,nats,node,web,store,backend,state,token,runtime,nudge})
+    Ok(StartConfig{config_path,nats,node,web,store,backend,state,token,nats_conf,runtime,nudge})
 }
 fn base_cmd(exe: &Path, cwd: &Path) -> Command {
     let mut cmd = Command::new(exe);
@@ -300,7 +319,8 @@ fn launch_cmd(c:&Config,s:&Svc,p:&StartConfig)->Command{
     let sv=&c.services;
     match s.name {
         "nats"=>{let mut cmd=base_cmd(&p.nats,&c.data_dir);
-            cmd.args(["-js","-a","127.0.0.1","-p",&s.port.to_string(),"-sd"]).arg(&p.store);cmd}
+            cmd.args(["-js","-a","127.0.0.1","-p",&s.port.to_string(),"-sd"]).arg(&p.store)
+                .arg("-c").arg(&p.nats_conf);cmd}
         "backend"=>{let mut cmd=base_cmd(&p.backend,&c.data_dir);
             cmd.env("BRIDGE_CONFIG",&p.config_path).env("BRIDGE_RUNTIME",if p.runtime{"1"}else{"0"})
                 .env("BRIDGE_PM_NUDGE",if p.nudge{"1"}else{"0"}).env("BRIDGE_STATE_FILE",&p.state)

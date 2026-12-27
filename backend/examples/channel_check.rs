@@ -3,7 +3,7 @@ use bridge_backend::channel::{next_body, Channel};
 async fn main() {
     let url = std::env::args().nth(1).unwrap();
     let mode = std::env::args().nth(2).unwrap();
-    let ch = Channel::connect(&url).await.unwrap();
+    let ch = Channel::connect_stream(&url, "AGENT", None).await.unwrap();
     if mode == "publish" {
         ch.publish("gpt", "m1").await.unwrap();
         ch.publish("gpt", "m2").await.unwrap();

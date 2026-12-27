@@ -32,7 +32,7 @@ async fn clear_pending_isolated() {
     assert_eq!(std::env::var("ISSUE42_ISOLATED").as_deref(), Ok("1"));
     let url = std::env::var("ISSUE42_NATS_URL").expect("ISSUE42_NATS_URL");
     assert!(!url.contains(":14222"), "refuse production NATS");
-    let ch = Arc::new(Channel::connect_stream(&url, "AGENT_CLEAR_TEST").await.unwrap());
+    let ch = Arc::new(Channel::connect_stream(&url, "AGENT_CLEAR_TEST", None).await.unwrap());
     let gpt = ch.consumer("gpt").await.unwrap();
     let muse = ch.consumer("muse").await.unwrap();
     let no_local = hooks(Arc::new(Runtime::from_state_file(
@@ -388,11 +388,11 @@ async fn clear_pending_g1_g2_isolated() {
     let ctl = Arc::new(ProxyCtl::default());
     let proxy_port = start_proxy(upstream, ctl.clone()).await;
     let ch = Arc::new(
-        Channel::connect_stream(&format!("nats://127.0.0.1:{proxy_port}"), "AGENT_CLEAR_G1")
+        Channel::connect_stream(&format!("nats://127.0.0.1:{proxy_port}"), "AGENT_CLEAR_G1", None)
             .await
             .unwrap(),
     );
-    let direct = Arc::new(Channel::connect_stream(&url, "AGENT_CLEAR_G1").await.unwrap());
+    let direct = Arc::new(Channel::connect_stream(&url, "AGENT_CLEAR_G1", None).await.unwrap());
     let muse_direct = direct.consumer("muse").await.unwrap();
     let gpt = ch.consumer("gpt").await.unwrap();
     let _muse = ch.consumer("muse").await.unwrap();
@@ -682,7 +682,7 @@ async fn clear_pending_g1_g2_isolated() {
     )
     .await
     .unwrap();
-    let bad_ch = Arc::new(Channel::connect_stream(&url, "AGENT_CLEAR_BAD").await.unwrap());
+    let bad_ch = Arc::new(Channel::connect_stream(&url, "AGENT_CLEAR_BAD", None).await.unwrap());
     let _ = bad_ch.consumer("muse").await.unwrap();
     bad_ch.publish("gpt", "bad-1").await.unwrap();
     let rep = bad_ch.clear_pending(hooks(empty_runtime())).await;
@@ -701,7 +701,7 @@ async fn clear_pending_g1_g2_isolated() {
     })
     .await
     .unwrap();
-    let ret_ch = Arc::new(Channel::connect_stream(&url, "AGENT_CLEAR_RET").await.unwrap());
+    let ret_ch = Arc::new(Channel::connect_stream(&url, "AGENT_CLEAR_RET", None).await.unwrap());
     let _ = ret_ch.consumer("gpt").await.unwrap();
     let _ = ret_ch.consumer("muse").await.unwrap();
     ret_ch.publish("gpt", "ret-1").await.unwrap();

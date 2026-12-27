@@ -108,55 +108,78 @@ function pulse(e:Event){
  if(e.kind==='ack')return {d:'M '+x+' 122 L 310 122',color:'#c9a7ff'}; if(['delivered','unknown','parked','failed','nudge_delivered'].includes(e.kind))return {d:'M '+x+' 100 L 310 100',color:['unknown','parked','failed'].includes(e.kind)?'#ff6c79':e.kind==='nudge_delivered'?'#ffa65b':'#52f2ae'};
  return null;
 }
-function Station({x,y,label,duty,color}:{x:number;y:number;label:string;duty:string;color:string}){
- return <g transform={'translate('+x+' '+y+')'}>
-  <path d="M-73 0L0 -33L73 0L0 33Z" fill="#0e2a47" stroke={color} strokeWidth="1.5"/>
-  <path d="M-73 0L0 33L73 0L73 10L0 43L-73 10Z" fill="#0a1f36" stroke={color} strokeOpacity=".45"/>
-  <circle cy="-23" r="11" fill="#12365c" stroke={color} strokeWidth="2"/>
-  <path d="M-20 8Q0 -6 20 8L24 22Q0 12 -24 22Z" fill="#12365c" stroke={color} strokeWidth="1.5"/>
-  <text y="62" textAnchor="middle" fill="#e8f6ff" fontSize="15" fontWeight="700">{label}</text>
-  <text y="80" textAnchor="middle" fill="#a3b7ca" fontSize="11">{duty}</text>
- </g>;
-}
+// Central SVG geometry verbatim from Bridge 1.0
+// workbench/components/digital-factory/FactoryDashboard.tsx (bl-map)
+// + workbench/lib/live-board.ts (gridPaths/ringRadii/stationLayers/
+// baseLayers/diagramPhase/packetPos/roleDefs), adapted only to
+// 2.0 real events and a single Muse session (no muse2 station).
+const gridPaths:string[]=Array.from({length:24},(_,i)=>`M${i*50-800} 0l940 540 M${i*50+200} 0l-940 540`);
+const ringRadii=[110,152,194,252,303] as const;
+const stationLayers=[3,2,1,0] as const;
+const baseLayers=[4,3,2,1,0] as const;
+const roleDefs=[
+ {id:'murphy',name:'Murphy',duty:'需求与业务决策',x:137,y:151,color:'#f7bd73'},
+ {id:'gpt',name:'GPT',duty:'架构设计和技术裁决',x:583,y:151,color:'#70caff'},
+ {id:'muse',name:'Muse',duty:'主会话 · 开发、验收与协调',x:137,y:418,color:'#4cf8ca'},
+] as const;
 function Scene({open}:{open:()=>void}){
  const inspect=useContext(OpenDetail);
  const activate=(id:SceneId)=>()=>inspect({kind:'scene',id});
  const keyboard=(id:SceneId)=>(e:KeyboardEvent<SVGElement>)=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();activate(id)();}};
  const events=useFactoryStore(s=>s.pulses),epoch=useFactoryStore(s=>s.snapshot?.epoch),hb=useFactoryStore(s=>s.snapshot?.heartbeat),agent=useFactoryStore(s=>s.snapshot?.agents);
+ const [elapsed,setElapsed]=useState(0);
+ useEffect(()=>{let raf=0;const t0=performance.now();
+  const loop=(t:number)=>{setElapsed((t-t0)/1000);raf=requestAnimationFrame(loop);};
+  raf=requestAnimationFrame(loop);return()=>cancelAnimationFrame(raf);},[]);
  useEffect(()=>{if(!events.length)return;const t=setTimeout(()=>useFactoryStore.getState().clearPulses(),500);return()=>clearTimeout(t);},[events]);
- const flow=(e:Event)=>{
-  const x=e.target==='gpt'?150:570;
-  if(e.kind==='heartbeat')return {d:'M360 380 L360 470',color:'#ffd36a'};
-  if(e.kind==='published')return {d:'M'+(e.source==='gpt'?150:570)+' 240 L360 290',color:'#53b5ff'};
-  if(e.kind==='attempt'||e.kind==='nudge_attempt')return {d:'M360 290 L'+x+' 240',color:e.kind==='nudge_attempt'?'#ffa65b':'#76ddff'};
-  if(e.kind==='ack')return {d:'M'+x+' 255 L360 305',color:'#c9a7ff'};
-  if(['delivered','unknown','parked','failed','nudge_delivered'].includes(e.kind))return {d:'M'+x+' 240 L360 290',color:['unknown','parked','failed'].includes(e.kind)?'#ff6c79':e.kind==='nudge_delivered'?'#ffa65b':'#52f2ae'};
-  return null;
- };
+ const z=(elapsed%5)/5;
+ const phase={rotDeg:elapsed*9,sweepDeg:z*360,pulseR:110+z*200,pulseOpacity:1-z,packetT:(elapsed%2)/2};
+ const active=(id:string)=>events.some(e=>e.target===id||e.source===id);
  return <section className="card scene"><h2>中央协作 <button className="quiet" onClick={open}>通信详情</button></h2>
  <svg className="bl-map" viewBox="0 0 720 540" role="group" aria-label="GPT、Rust PM、Muse 实际通信线路">
   <defs>
-   <filter id="light" x="-60%" y="-60%" width="220%" height="220%"><feGaussianBlur stdDeviation="6" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
-   <linearGradient id="holo" x1="0" y1="0" x2="0" y2="1"><stop stopColor="#53b5ff" stopOpacity=".55"/><stop offset="1" stopColor="#53b5ff" stopOpacity=".05"/></linearGradient>
-   <radialGradient id="base"><stop stopColor="#245ca0"/><stop offset="1" stopColor="#071e3c"/></radialGradient>
+   <filter id="light" x="-150%" y="-150%" width="400%" height="400%"><feGaussianBlur stdDeviation="5"/></filter>
+   <linearGradient id="holo" x2="0" y2="1"><stop stopColor="#1cafff" stopOpacity="0"/><stop offset="1" stopColor="#28d6ff" stopOpacity=".32"/></linearGradient>
+   <radialGradient id="base"><stop stopColor="#123b60"/><stop offset="1" stopColor="#061427"/></radialGradient>
   </defs>
-  {Array.from({length:9},(_,i)=><path key={'v'+i} d={'M'+(60+i*75)+' 40 L'+(60+i*75)+' 500'} stroke="#1d3d5c" strokeWidth="1"/>)}
-  {Array.from({length:7},(_,i)=><path key={'h'+i} d={'M40 '+(60+i*70)+' L680 '+(60+i*70)} stroke="#1d3d5c" strokeWidth="1"/>)}
-  <ellipse cx="360" cy="300" rx="300" ry="150" fill="none" stroke="#2a5a8a" strokeDasharray="4 8"/>
-  <ellipse cx="360" cy="300" rx="220" ry="108" fill="none" stroke="#2a5a8a" strokeOpacity=".6"/>
-  <path d="M360 290 L150 240 M360 290 L570 240" stroke="#3d7ab5" strokeWidth="2" strokeDasharray="22 53" fill="none"/>
-  <g transform="translate(360 300)">
-   <ellipse cy="70" rx="110" ry="30" fill="url(#base)" stroke="#53b5ff"/>
-   <ellipse cy="58" rx="84" ry="22" fill="none" stroke="#53b5ff" strokeOpacity=".7"/>
-   <path d="M-79 -148V0Q0 60 79 0V-148Z" fill="url(#holo)" stroke="#53b5ff" filter="url(#light)"/>
-   <text y="-70" textAnchor="middle" fill="#e8f6ff" fontSize="19" fontWeight="700">Rust PM</text>
-   <text y="-46" textAnchor="middle" fill="#a3b7ca" fontSize="12">Channel · 巡检 · 催办</text>
+  {gridPaths.map((d,i)=><path key={i} d={d} stroke="#468fca" opacity=".09"/>)}
+  <g transform="translate(360 290) scale(1 .63)">
+   {ringRadii.map(r=><circle key={r} r={r} fill="none" stroke="#308ac5" opacity=".4" strokeDasharray={r===303?'2 9':'none'}/>)}
+   <g transform={`rotate(${phase.rotDeg})`}>
+    <circle r="240" fill="none" stroke="#61dfff" strokeWidth="3" strokeDasharray="80 297" opacity=".65"/>
+    <circle r="165" stroke="#38acf8" fill="none" strokeWidth="6" strokeDasharray="3 14"/>
+   </g>
+   <g transform={`rotate(${phase.sweepDeg})`}>
+    <path d="M0 0L297 0A297 297 0 0 0 210 -210Z" fill="#1cceff" opacity=".09"/>
+    <path d="M0 0H297" stroke="#49d8ff" opacity=".7" strokeWidth="2"/>
+   </g>
+   <circle r={phase.pulseR} fill="none" stroke="#51fafa" strokeWidth="3" opacity={phase.pulseOpacity}/>
   </g>
-  <Station x={150} y={240} label="GPT" duty="设计 · 审查 · 验收" color="#4baaff"/>
-  <Station x={570} y={240} label="Muse" duty="研发 · 测试 · 交付" color="#46dcb0"/>
-  <text x="360" y="500" textAnchor="middle" fill="#ffd36a" fontSize="13">Heartbeat</text>
-  {events.map(e=>{const f=flow(e);return f&&<path key={epoch+':'+e.kind+':'+e.seq+':'+e.target} className="electric" d={f.d} stroke={f.color} strokeWidth="5" fill="none" strokeLinecap="round" pathLength="100"/>})}
-  {([{id:'gpt-line',name:'GPT 侧通信线路',x:190,y:200,w:140,h:90},{id:'muse-line',name:'Muse 侧通信线路',x:390,y:200,w:140,h:90},{id:'gpt',name:'GPT 角色',x:70,y:170,w:160,h:160},{id:'muse',name:'Muse 角色',x:490,y:170,w:160,h:160},{id:'channel',name:'Message Channel',x:275,y:145,w:170,h:230},{id:'heartbeat',name:'Heartbeat',x:290,y:440,w:140,h:80}] as const).map(({id,name,x,y,w,h})=><rect key={id} className="scene-hit" x={x} y={y} width={w} height={h} rx="8" fill="transparent" stroke="transparent" tabIndex={0} role="button" aria-label={name+'详情'} onClick={activate(id)} onKeyDown={keyboard(id)}><title>{name}详情</title></rect>)}
+  {roleDefs.map(role=>{
+   const on=active(role.id);
+   const packet={cx:360+(role.x-360)*phase.packetT,cy:290+(role.y-290)*phase.packetT};
+   return <g key={role.id}>
+    <path d={`M360 290L${role.x} ${role.y}`} stroke={role.color} opacity=".3" strokeWidth="2"/>
+    {on&&<><path className="flow" d={`M360 290L${role.x} ${role.y}`} stroke={role.color} strokeWidth="4" strokeDasharray="22 53"/><circle fill="white" r="5" cx={packet.cx} cy={packet.cy}/></>}
+    <g transform={`translate(${role.x} ${role.y})`}>
+     {stationLayers.map(j=><path key={j} transform={`translate(0 ${j*5})`} d="M-73 0L0 -33L73 0L0 33Z" stroke={role.color} strokeOpacity={on?1:.45} fill="#0f2641"/>)}
+     <g stroke={role.color} strokeWidth="3" fill="#113c59"><circle cy="-23" r="11"/><path d="M-20 3Q-20 -11 0 -9Q20 -11 20 3Z"/></g>
+    </g>
+    <text x={role.x} y={role.y+62} textAnchor="middle" fill="#e8f6ff" fontSize="15" fontWeight="700">{role.name}</text>
+    <text x={role.x} y={role.y+80} textAnchor="middle" fill="#a3b7ca" fontSize="11">{role.duty}</text>
+   </g>;})}
+  <g transform="translate(360 292)">
+   {baseLayers.map(j=><ellipse key={j} cy={j*8} rx={108-j*4} ry="47" fill="url(#base)" stroke="#2ea6e9" strokeWidth="2" opacity=".92"/>)}
+   <ellipse rx="95" ry="38" stroke="#53edff" strokeWidth="10" filter="url(#light)" fill="none"/>
+   <ellipse rx="94" ry="38" stroke="#6efaff" strokeWidth="2" fill="none"/>
+   <path d="M-79 -148V0Q0 60 79 0V-148Z" fill="url(#holo)"/>
+   <ellipse cy="-104" rx="79" ry="28" fill="none" stroke="#2da2db" strokeDasharray="4 5"/>
+   <ellipse rx="64" ry="23" fill="#1494d3" opacity=".55"/>
+   <text y="-70" textAnchor="middle" fill="#e8f6ff" fontSize="19" fontWeight="700">Rust PM</text>
+  </g>
+  {events.map(e=>{const role=roleDefs.find(r=>r.id===e.target);if(!role)return null;
+   return <path key={epoch+':'+e.kind+':'+e.seq+':'+e.target} className="electric" d={`M360 290L${role.x} ${role.y}`} stroke={['unknown','parked','failed'].includes(e.kind)?'#ff6c79':role.color} strokeWidth="5" fill="none" strokeLinecap="round" pathLength="100"/>;})}
+  {([{id:'gpt-line',name:'GPT 侧通信线路',x:400,y:170,w:120,h:90},{id:'muse-line',name:'Muse 侧通信线路',x:200,y:300,w:120,h:90},{id:'gpt',name:'GPT 角色',x:500,y:90,w:166,h:160},{id:'muse',name:'Muse 角色',x:54,y:357,w:166,h:160},{id:'channel',name:'Message Channel',x:275,y:145,w:170,h:230},{id:'heartbeat',name:'Heartbeat',x:290,y:440,w:140,h:80}] as const).map(({id,name,x,y,w,h})=><rect key={id} className="scene-hit" x={x} y={y} width={w} height={h} rx="8" fill="transparent" stroke="transparent" tabIndex={0} role="button" aria-label={name+'详情'} onClick={activate(id)} onKeyDown={keyboard(id)}><title>{name}详情</title></rect>)}
  </svg>
  <p className="muted">真实事件驱动 / 角色连线表示本轮协作 / 无证据不连线</p>
  <div className="toolbar"><span>Agent 观测：{state(agent?.state)}</span><span>心跳：{state(hb?.state)} <Num value={hb?.value?.sequence}/></span></div></section>

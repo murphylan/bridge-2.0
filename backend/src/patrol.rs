@@ -134,18 +134,11 @@ impl Patrol {
         }
         let cur = Self::frames(from, turns);
         let prev = &self.seen[Self::idx(from)];
-        let mut best = 0;
-        for k in 0..=prev.len().min(cur.len()) {
-            if prev[prev.len() - k..] == cur[..k] {
-                best = k;
-            }
+        // 1.0 align (rust-pm lib.rs:1429) adapted: unique overlap only
+        match align(prev, &cur) {
+            Ok(n) => cur[n..].to_vec(),
+            Err(_) => vec![],
         }
-        if best == 0 && !prev.is_empty() {
-            // F01 ambiguous/gap: no provable alignment, publish nothing
-            // rather than guessing a historical frame as new.
-            return vec![];
-        }
-        cur[best..].to_vec()
     }
     pub fn advance(&mut self, from: Agent, body: &str) {
         self.seen[Self::idx(from)].push(body.to_string());
@@ -355,4 +348,24 @@ mod tests {
         s.invalidate();
         assert!(!s.fresh(1000, 5000));
     }
+}
+
+fn align(old: &[String], current: &[String]) -> Result<usize, &'static str> {
+    if old.is_empty() { return Ok(0); }
+    if old == current { return Ok(current.len()); }
+    let mut hits = (1..=old.len().min(current.len()))
+        .filter(|&n| old[old.len()-n..] == current[..n]);
+    let overlap = hits.next();
+    if hits.next().is_some() { return Err("ambiguous_history_overlap"); }
+    if overlap == Some(old.len()) { return Ok(old.len()); }
+    if current.len() > old.len() {
+        let mut expanded = current.windows(old.len()).enumerate().filter(|(_, w)| *w == old);
+        if let Some((i, _)) = expanded.next() {
+            if overlap.is_some() || expanded.next().is_some() {
+                return Err("ambiguous_history_overlap");
+            }
+            return Ok(i + old.len());
+        }
+    }
+    overlap.ok_or("history_gap")
 }

@@ -3,6 +3,7 @@
 //! snapshot, restart recovery, and (isolated NATS) Channel receipt.
 use bridge_backend::api::{router, ApiState};
 use bridge_backend::channel::Channel;
+use bridge_backend::executor::ShellService;
 use bridge_backend::factory::*;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -23,6 +24,14 @@ fn tmp(name: &str) -> PathBuf {
 }
 
 async fn serve(factory: Factory, channel: Option<Arc<Channel>>) -> u16 {
+    serve_shell(factory, channel, Default::default()).await
+}
+
+async fn serve_shell(
+    factory: Factory,
+    channel: Option<Arc<Channel>>,
+    shell: ShellService,
+) -> u16 {
     let slot = Arc::new(std::sync::RwLock::new(channel));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -37,7 +46,7 @@ async fn serve(factory: Factory, channel: Option<Arc<Channel>>) -> u16 {
                 heartbeat_secs: 5,
                 system: None,
                 channel: slot,
-                shell: Default::default(),
+                shell: Arc::new(shell),
                 runtime: None,
             }),
         )
@@ -355,10 +364,27 @@ async fn shell_api_entry_dedup_contract_and_snapshot() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated NATS via ISSUE44_NATS_URL"]
+#[ignore = "spawns its own isolated nats-server on 14224"]
 async fn shell_channel_receipt_isolated() {
-    let url = std::env::var("ISSUE44_NATS_URL").expect("ISSUE44_NATS_URL");
-    assert!(!url.contains(":14222"), "refuse production NATS");
+    // The test starts and owns its broker; it never kills an
+    // externally supplied PID and never touches production 14222.
+    let bin = std::env::var("ISSUE44_NATS_BIN")
+        .unwrap_or_else(|_| "/opt/homebrew/bin/nats-server".into());
+    let store = tmp("receipt-nats-store");
+    let mut nats = std::process::Command::new(&bin)
+        .args(["-js", "-p", "14224", "-sd"])
+        .arg(&store)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn isolated nats-server");
+    let url = "nats://127.0.0.1:14224";
+    for _ in 0..50 {
+        if std::net::TcpStream::connect("127.0.0.1:14224").is_ok() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
     let data = tmp("receipt-data");
     let root = tmp("receipt-root");
     let f = Factory::open(&data).await.unwrap();
@@ -371,7 +397,7 @@ async fn shell_channel_receipt_isolated() {
     .await
     .unwrap();
     let ch = Arc::new(
-        Channel::connect_stream(&url, "AGENT_SHELL44")
+        Channel::connect_stream(url, "AGENT_SHELL44")
             .await
             .unwrap(),
     );
@@ -401,15 +427,13 @@ async fn shell_channel_receipt_isolated() {
     assert!(receipt.contains("requestId=r-receipt"));
     assert!(receipt.contains("status=succeeded"));
     msg.double_ack().await.unwrap();
-    // Publish ack loss: kill the isolated broker (harness passes
-    // its PID), then execute; notify must become unknown, the
-    // command must not re-run, and no receipt is resent.
-    if let Ok(pid) = std::env::var("ISSUE44_NATS_PID") {
-        let pid: i32 = pid.parse().unwrap();
-        extern "C" {
-            fn kill(pid: i32, sig: i32) -> i32;
-        }
-        unsafe { kill(pid, 9) };
+    // Publish ack loss: kill only the broker this test spawned
+    // (verified ownership via its Child handle), then execute;
+    // notify must become unknown, the command must not re-run,
+    // and no receipt is resent.
+    {
+        nats.kill().unwrap();
+        let _ = nats.wait();
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let (status, _) = http(
             port,
@@ -456,7 +480,45 @@ async fn shell_disconnect_progress_and_closed_gate() {
     })
     .await
     .unwrap();
-    let port = serve(f.clone(), None).await;
+    let shell = ShellService::default();
+    let port = serve_shell(f.clone(), None, shell.clone()).await;
+    // Disconnect DURING claim: hold the claim gate so the claim
+    // task is blocked before claiming, send POST, disconnect,
+    // then release. The independent task must still claim and
+    // execute exactly once; no ownerless running row.
+    {
+        let guard = shell.claim_gate().await.expect("gate open");
+        let payload = body(
+            "r-claim-disconnect",
+            &[
+                "node",
+                "-e",
+                "require('fs').appendFileSync('claim.txt','x\\n')",
+            ],
+            10,
+        );
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let req = format!(
+            "POST /api/v1/shell/executions HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer test-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        drop(s);
+        drop(guard);
+        let done = wait_terminal(port, "r-claim-disconnect").await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("claim.txt"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+        println!("PASS claim-period disconnect");
+    }
     // HTTP disconnect right after sending POST: claim/execute is
     // owned by the independent task, still completes exactly once.
     {

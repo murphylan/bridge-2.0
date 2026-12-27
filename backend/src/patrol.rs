@@ -134,10 +134,10 @@ impl Patrol {
                 best = k;
             }
         }
-        if best == 0 && !prev.is_empty() && !cur.is_empty() {
-            // F01 gap/ambiguous (1.0 gap boundary): do not replay whole
-            // window; only the newest frame is provably new.
-            return cur[cur.len() - 1..].to_vec();
+        if best == 0 && !prev.is_empty() {
+            // F01 ambiguous/gap: no provable alignment, publish nothing
+            // rather than guessing a historical frame as new.
+            return vec![];
         }
         cur[best..].to_vec()
     }
@@ -176,7 +176,7 @@ impl Patrol {
             let ckpt = std::path::Path::new(&data_dir)
                 .join(format!("patrol-{}-pending.json", agent.subject()));
             if let Ok(raw) = std::fs::read_to_string(&ckpt) {
-                eprintln!("patrol pending recovery source={} checkpoint={}", agent.subject(), raw.chars().take(80).collect::<String>());
+                eprintln!("patrol pending recovery source={} bytes={}", agent.subject(), raw.len());
             }
             self.seen[idx] = Self::frames(agent, &turns);
             self.initialized[idx] = true;

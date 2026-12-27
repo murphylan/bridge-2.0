@@ -29,8 +29,8 @@ const metricDefs={
  published:{label:'发布确认',source:'communication',read:(s:Snapshot)=>sum(s.communication?.value?.counts,'published'),meaning:'双向 JetStream 发布确认数'},
  delivered:{label:'已确认送达',source:'communication',read:(s:Snapshot)=>sum(s.communication?.value?.counts,'delivered'),meaning:'双向实际确认送达数，不含催办'},
  ack:{label:'Broker ACK',source:'communication',read:(s:Snapshot)=>sum(s.communication?.value?.counts,'ack'),meaning:'双向 broker 消费确认数，不等于会话送达'},
- pending:{label:'待消费',source:'channel',read:(s:Snapshot)=>sum(s.channel?.value??undefined,'pending'),meaning:'两个目标的 broker 待消费数量'},
- ackPending:{label:'待 ACK',source:'channel',read:(s:Snapshot)=>sum(s.channel?.value??undefined,'ackPending'),meaning:'两个目标的 broker 未确认数量，不等于发送中'},
+ pending:{label:'待消费',source:'channel',read:(s:Snapshot)=>sum(s.channel?.value??undefined,'pending'),meaning:'单位：条。JetStream consumer.num_pending，尚未被消费者取出的消息（发往 GPT 与 Muse 两方向之和）。不等于发送失败。'},
+ ackPending:{label:'未 ACK',source:'channel',read:(s:Snapshot)=>sum(s.channel?.value??undefined,'ackPending'),meaning:'单位：条。JetStream consumer.num_ack_pending，已交付给消费者、尚未得到 broker 消费确认的消息。未 ACK 不等于发送失败，也不等于目标 Agent 已确认收到；可能等待空闲/转发、正在确认、重投/未知对账或等待 ACK。broker ACK 与 Agent 会话送达、隔离（Parked）是不同事实。'},
  failed:{label:'明确失败尝试',source:'communication',read:(s:Snapshot)=>sum(s.communication?.value?.counts,'failed'),meaning:'双向明确失败的实际发送尝试数'},
  unknown:{label:'Unknown',source:'communication',read:(s:Snapshot)=>sum(s.communication?.value?.counts,'unknown'),meaning:'双向进入未知送达状态的观测次数'},
  parked:{label:'Parked',source:'communication',read:(s:Snapshot)=>sum(s.communication?.value?.counts,'parked'),meaning:'双向已隔离处置次数，不等于送达'},
@@ -214,7 +214,14 @@ function MetricDetail({selection}:{selection:Selection}){
  if(selection.kind==='metric'){
   const def:MetricDefinition=metricDefs[selection.id],v=metricValue(snap,def);
   const sample=def.source==='taskMetrics'?{state:snap.taskMetrics?'fresh':'unavailable',source:'snapshot.taskMetrics · 项目任务投影',sampledAtMs:snap.taskMetrics?snap.generatedAtMs:null}:snap[def.source];
-  facts=<article><h3>{def.label}</h3><p className="num">{v==null?'—':def.format?def.format(v):v.toLocaleString()}</p><p>{def.meaning}</p><SampleFact name="指标" sample={sample} stale={stale}/></article>;
+  const queue=(selection.id==='pending'||selection.id==='ackPending')?selection.id:null;
+  const queueStale=queue&&(stale||sample?.state!=='fresh');
+  facts=<article><h3>{def.label}</h3><p className="num">{v==null?'—':def.format?def.format(v):v.toLocaleString()}</p><p>{def.meaning}</p>
+  {queue&&<>{queueStale&&<p className="a">数据已过期，以下为最后采样值，不代表当前队列状态；当前队列状态不可知。</p>}
+  {(['gpt','muse'] as const).map(t=>{const n=snap.channel.value?.[t]?.[queue];return <p key={t}>发往 {t==='gpt'?'GPT':'Muse'}：{typeof n==='number'?n+' 条'+(queueStale?'（最后采样）':''):'不可得'}</p>;})}
+  <p>{v==null?(queueStale?'最后采样计数不可得，当前队列状态不可知，具体记录不可得。':'当前计数不可得，具体记录不可得。'):v===0?(queueStale?'最后采样为 0 条'+def.label+'，不代表当前队列为空。':'当前无'+def.label+'消息。'):(queueStale?'最后采样为 ':'有 ')+v+' 条'+def.label+'，具体记录不可得：现有快照仅提供分方向聚合计数，无可靠消息 ID、摘要、状态/原因、等待时长与任务/PR 关联，不以最近通信或任意消息冒充。'}</p>
+  <p className="muted">只读查看：打开本抽屉不会 fetch、ACK、重发或改变队列。</p></>}
+  <SampleFact name="指标" sample={sample} stale={stale}/></article>;
  }else if(selection.kind==='scene'){
   const id=selection.id;
   if(id==='heartbeat'){

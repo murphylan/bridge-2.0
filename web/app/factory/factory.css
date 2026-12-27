@@ -106,17 +106,18 @@
 .factory .metric{display:flex;flex-direction:column;gap:2px;min-width:0;height:auto;align-items:flex-start;justify-content:flex-start;padding:5px;background:transparent;color:inherit;margin:0!important;text-align:left}
 .factory .metric>span:first-child{font-size:.84em;color:var(--m);white-space:normal}
 .factory .metric .num{font-size:1.35em;font-weight:600}
-.factory .electric{pointer-events:none;stroke-dasharray:22 78;animation:flow .45s linear both;filter:drop-shadow(0 0 5px currentColor)}
-@keyframes flow{from{stroke-dashoffset:100;opacity:0}20%{opacity:1}to{stroke-dashoffset:0;opacity:0}}
-.factory .event-flash{animation:flash .45s ease-out both}@keyframes flash{30%{background:#3380c740}}
 @keyframes bu{0%{transform:scaleY(.92)}40%{transform:translateY(-8px)}70%{transform:translateY(2px)}100%{transform:none}}
 @keyframes bd{0%{transform:none}40%{transform:translateY(5px)}100%{transform:none}}
 .factory .bounce-up{animation:bu .42s ease}.factory .bounce-down{animation:bd .42s ease}
 @media(max-aspect-ratio:13/10){.factory{font-size:1.18vw}.factory .factory-grid{grid-template-columns:26fr 48fr 26fr}.factory .bottom button{flex-direction:column}.factory .legend{font-size:.82em}.factory .caption{top:77%}}
 @media(max-width:700px) and (orientation:portrait){.factory{font-size:clamp(10px,2.7vw,14px);--gap:1.2vw;--pad:2vw}.factory .header{height:6dvh;gap:.35em}.factory .header strong,.factory time,.factory .mini-placeholder,.factory .entry>span:nth-child(4),.factory .entry>span:nth-child(5){display:none}.factory .header .project{max-width:24vw;overflow:hidden}.factory .brand{font-size:1.2em}.factory .factory-grid{height:94dvh;grid-template-columns:1fr 1fr;grid-template-rows:27fr 23fr 23fr 27fr}.factory .panel h2{height:4.1vh}.factory .hero{grid-area:1/1/2/3}.factory .bottom{padding:.75vh 0}.factory .bottom button{flex-direction:row}.factory .caption{top:76%;font-size:.78em}.factory .caption small{display:none}.factory .log{grid-area:4/1/5/3}.factory .entry{grid-template-columns:17% 28% 52% 3%;font-size:.91em}.factory .entry .row{gap:.2em}.factory .legend{font-size:.76em}.factory .task{font-size:1em!important}.factory .matrix{gap:3px}.factory .big .num{font-size:1.55em}.factory .panel{padding-bottom:1vh;border-radius:8px}.factory .hero{padding:0}.factory .tabs{margin:0}.factory .tabs button{padding:.25em .4em}.factory .meter{gap:.3em}.factory .stats b{font-size:1.12em}}
 @media(min-aspect-ratio:2){.factory{font-size:1.65vh}}
-@media(prefers-reduced-motion:reduce){.factory .bounce-up,.factory .bounce-down,.factory .event-flash,.factory .drawer[open]{animation:none}.factory .electric{display:none}}
-/* User final exception: retain currently deployed 1.0-derived SVG instead of prototype robots. */
-.factory .old-scene{background-image:none;background:radial-gradient(ellipse at 50% 45%,#173f68,#0a1c30 82%)}
-.factory .bl-rot{transform-origin:0 0;animation:blrot 40s linear infinite}.factory .bl-sweep{transform-origin:0 0;animation:blrot 5s linear infinite}.factory .bl-pulse{animation:blpulse 5s linear infinite}@keyframes blrot{to{transform:rotate(360deg)}}@keyframes blpulse{0%{opacity:.9}100%{opacity:0}}
-@media(prefers-reduced-motion:reduce){.factory .bl-rot,.factory .bl-sweep,.factory .bl-pulse{animation:none}}
+@media(prefers-reduced-motion:reduce){.factory .bounce-up,.factory .bounce-down,.factory .drawer[open]{animation:none}}
+
+/* Exact final network-source overrides; no replay buttons in production. */
+.factory .scene{background:none}
+.factory .hero{background:radial-gradient(ellipse at 50% 47%,#102944,#0b1727 71%)}
+.factory .playbar{justify-content:center;gap:1.15em;padding:.6vh 0 1.1vh;font-size:.94em;flex:none;color:#ffd785;min-height:2em}
+.factory .bottom{padding:1.25vh 0}
+.factory .network-hit{cursor:pointer}
+.factory .network-hit:focus-visible{outline:2px solid #60b6ff;outline-offset:3px}

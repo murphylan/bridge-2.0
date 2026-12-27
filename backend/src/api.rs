@@ -852,52 +852,68 @@ async fn shell_create(State(st): State<ApiState>, ApiJson(body): ApiJson<ShellCr
             None,
         );
     };
-    let claim = match f
-        .claim_shell_execution(
-            &body.request_id,
-            &body.project_id,
-            &body.argv,
-            body.timeout_secs as i64,
-            &body.target,
-        )
-        .await
-    {
-        Ok(c) => c,
-        Err(e) => return map_err(e),
-    };
-    let execution = match claim {
-        ShellClaim::Conflict => {
-            return problem(
-                StatusCode::CONFLICT,
-                "conflict",
-                "requestId already used with different input".into(),
-                None,
-            );
-        }
-        ShellClaim::Existing(existing) => {
-            return shell_response(StatusCode::ACCEPTED, &existing);
-        }
-        ShellClaim::Claimed(created) => created,
-    };
-    // Detached from the HTTP request: caller cancellation never
-    // re-executes and never orphans the claimed record.
+    // Claim -> execute -> finish -> notify runs in one controlled
+    // independent task: HTTP disconnect/cancellation at any point
+    // (including during claim commit) cannot leave a running row
+    // without an owner, and never re-executes.
+    enum ClaimOutcome {
+        Accepted(ShellExecution),
+        Conflict,
+        Closed,
+        Failed(String),
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel::<ClaimOutcome>();
     let channel_slot = st.channel.clone();
+    let shell = st.shell.clone();
     let shutdown = st.shell.shutdown.clone();
     let request_id = body.request_id.clone();
+    let project_id = body.project_id.clone();
     let argv = body.argv.clone();
     let target = body.target.clone();
     let timeout_secs = body.timeout_secs;
-    let project_id = execution.project_id.clone();
     tokio::spawn(async move {
         let _permit = permit;
-        let result = crate::executor::run_in_cancellable(
+        let Some(gate) = shell.claim_gate().await else {
+            let _ = tx.send(ClaimOutcome::Closed);
+            return;
+        };
+        let claim = f
+            .claim_shell_execution(
+                &request_id,
+                &project_id,
+                &argv,
+                timeout_secs as i64,
+                &target,
+            )
+            .await;
+        drop(gate);
+        let execution = match claim {
+            Ok(ShellClaim::Conflict) => {
+                let _ = tx.send(ClaimOutcome::Conflict);
+                return;
+            }
+            Ok(ShellClaim::Existing(existing)) => {
+                let _ = tx.send(ClaimOutcome::Accepted(existing));
+                return;
+            }
+            Ok(ShellClaim::Claimed(created)) => {
+                let _ = tx.send(ClaimOutcome::Accepted(created.clone()));
+                created
+            }
+            Err(e) => {
+                let _ = tx.send(ClaimOutcome::Failed(e.to_string()));
+                return;
+            }
+        };
+        let result = crate::executor::agent_run_cancellable(
+            &f,
+            &project_id,
             &argv,
             timeout_secs,
-            &root,
             Some(shutdown),
         )
         .await;
-        let result = match result {
+        let mut result = match result {
             Ok(r) => r,
             Err(e) => crate::executor::ExecResult {
                 status: "unknown".into(),
@@ -911,12 +927,22 @@ async fn shell_create(State(st): State<ApiState>, ApiJson(body): ApiJson<ShellCr
             },
         };
         if let Err(e) = f.finish_shell_execution(&request_id, &result).await {
+            // Result persistence failed: record unknown honestly,
+            // never report success, never re-run.
             eprintln!("shell execution {request_id} result persist failed: {e}");
-            return;
+            let reason = format!("result persist failed: {e}");
+            if let Err(e2) = f.mark_shell_unknown(&request_id, &reason).await {
+                eprintln!("shell execution {request_id} mark unknown failed: {e2}");
+                return;
+            }
+            result.status = "unknown".into();
+            result.exit_code = None;
+            result.stderr = reason;
         }
         // One brief receipt via the existing Channel instance after
-        // the terminal result is durable. Execution fact and notify
-        // state stay separate; failure never re-executes.
+        // the terminal result is durable. PubAck means broker
+        // queued, not Agent delivered; any publish error may mean
+        // the ack was lost, so it is unknown and never resent.
         let channel = channel_slot.read().expect("channel slot").clone();
         let notify = match channel {
             None => "unavailable",
@@ -930,22 +956,54 @@ async fn shell_create(State(st): State<ApiState>, ApiJson(body): ApiJson<ShellCr
                         .map(|v| v.to_string())
                         .unwrap_or_else(|| "null".into()),
                     result.duration_ms,
-                    project_id,
+                    execution.project_id,
                     argv[0],
                     request_id,
                 );
-                match ch.publish(&target, &receipt).await {
-                    Ok(()) => "sent",
+                match ch.publish_from(&target, &receipt, "executor").await {
+                    Ok(()) => "queued",
                     Err(e) => {
-                        eprintln!("shell execution {request_id} receipt publish failed: {e}");
-                        "failed"
+                        eprintln!(
+                            "shell execution {request_id} receipt publish unknown: {e}"
+                        );
+                        "unknown"
                     }
                 }
             }
         };
-        let _ = f.set_shell_notify(&request_id, notify).await;
+        if let Err(e) = f.set_shell_notify(&request_id, notify).await {
+            eprintln!("shell execution {request_id} notify persist failed: {e}");
+        }
     });
-    shell_response(StatusCode::ACCEPTED, &execution)
+    match rx.await {
+        Ok(ClaimOutcome::Accepted(execution)) => {
+            shell_response(StatusCode::ACCEPTED, &execution)
+        }
+        Ok(ClaimOutcome::Conflict) => problem(
+            StatusCode::CONFLICT,
+            "conflict",
+            "requestId already used with different input".into(),
+            None,
+        ),
+        Ok(ClaimOutcome::Closed) => problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "shell executor shutting down".into(),
+            None,
+        ),
+        Ok(ClaimOutcome::Failed(detail)) => problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            detail,
+            None,
+        ),
+        Err(_) => problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "shell execution task unavailable".into(),
+            None,
+        ),
+    }
 }
 
 #[utoipa::path(get, path="/api/v1/shell/executions/{requestId}", responses((status=200, body=ShellExecution),(status=401, body=Problem),(status=404, body=Problem),(status=503, body=Problem)))]

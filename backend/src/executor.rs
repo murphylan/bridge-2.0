@@ -129,11 +129,16 @@ async fn drain<R: tokio::io::AsyncRead + Unpin>(mut reader: R) -> (Vec<u8>, bool
     (kept, truncated)
 }
 
-unsafe fn libc_kill(pgid: i32) {
+/// Kill a process group; true when signalled or already gone
+/// (ESRCH). Any other failure is a real cleanup failure.
+unsafe fn libc_kill(pgid: i32) -> bool {
     extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
     }
-    kill(pgid, 9);
+    if kill(pgid, 9) == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(3)
 }
 
 pub async fn run(argv: &[String], timeout_secs: u64) -> Result<ExecResult, String> {
@@ -154,6 +159,18 @@ pub async fn run_in_cancellable(
     cwd: &Path,
     shutdown: Option<tokio_util::sync::CancellationToken>,
 ) -> Result<ExecResult, String> {
+    if shutdown.as_ref().is_some_and(|t| t.is_cancelled()) {
+        return Ok(ExecResult {
+            status: "unknown".into(),
+            exit_code: None,
+            signal: None,
+            stdout: String::new(),
+            stderr: "shutdown before spawn: not executed".into(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            duration_ms: 0,
+        });
+    }
     let exe = validate(argv)?;
     let cwd = cwd
         .canonicalize()
@@ -200,7 +217,11 @@ pub async fn run_in_cancellable(
     let pid = child.id().map(|v| v as i32).filter(|v| *v > 1);
     let out_task = child.stdout.take().map(|r| tokio::spawn(drain(r)));
     let err_task = child.stderr.take().map(|r| tokio::spawn(drain(r)));
-    let deadline = Duration::from_secs(timeout_secs.max(1));
+    // One deadline covers execution AND pipe drain: a parent that
+    // exits while a same-group child holds the pipes does not
+    // succeed past the deadline; the group is cleaned up bounded
+    // and the result reports unknown instead of masking it.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs.max(1));
     enum Outcome {
         Exited(std::io::Result<std::process::ExitStatus>),
         TimedOut,
@@ -209,19 +230,21 @@ pub async fn run_in_cancellable(
     let outcome = match &shutdown {
         Some(token) => {
             tokio::select! {
-                r = tokio::time::timeout(deadline, child.wait()) => match r {
+                r = tokio::time::timeout_at(deadline, child.wait()) => match r {
                     Ok(r) => Outcome::Exited(r),
                     Err(_) => Outcome::TimedOut,
                 },
                 _ = token.cancelled() => Outcome::Shutdown,
             }
         }
-        None => match tokio::time::timeout(deadline, child.wait()).await {
+        None => match tokio::time::timeout_at(deadline, child.wait()).await {
             Ok(r) => Outcome::Exited(r),
             Err(_) => Outcome::TimedOut,
         },
     };
-    let (status, exit_code, signal) = match outcome {
+    let mut cleanup_note = String::new();
+    let exited = matches!(outcome, Outcome::Exited(_));
+    let (mut status, exit_code, signal) = match outcome {
         Outcome::Exited(Ok(st)) => {
             #[cfg(unix)]
             let signal = {
@@ -236,49 +259,97 @@ pub async fn run_in_cancellable(
                 signal,
             )
         }
-        Outcome::Exited(Err(_)) => ("unknown".to_string(), None, None),
+        Outcome::Exited(Err(e)) => {
+            cleanup_note = format!("wait failed: {e}");
+            ("unknown".to_string(), None, None)
+        }
         Outcome::TimedOut | Outcome::Shutdown => {
-            if let Some(pid) = pid {
-                unsafe {
-                    libc_kill(-pid);
-                }
+            let killed = pid.map(|pid| unsafe { libc_kill(-pid) }).unwrap_or(false);
+            let reaped = matches!(
+                tokio::time::timeout(Duration::from_secs(2), child.wait()).await,
+                Ok(Ok(_))
+            );
+            if !killed || !reaped {
+                cleanup_note = format!(
+                    "cleanup incomplete: group_kill_ok={killed} child_reaped={reaped}"
+                );
+                ("unknown".to_string(), None, None)
+            } else if matches!(outcome, Outcome::TimedOut) {
+                ("timed_out".to_string(), None, None)
+            } else {
+                ("unknown".to_string(), None, None)
             }
-            // Reap the child; bounded so a stuck wait cannot hang PM.
-            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-            (
-                if matches!(outcome, Outcome::TimedOut) {
-                    "timed_out"
-                } else {
-                    "unknown"
-                }
-                .to_string(),
-                None,
-                None,
-            )
         }
     };
-    let collect = |task: Option<tokio::task::JoinHandle<(Vec<u8>, bool)>>| async move {
-        match task {
-            Some(mut t) => {
-                match tokio::time::timeout(Duration::from_secs(2), &mut t).await {
-                    Ok(Ok(v)) => v,
-                    _ => {
-                        t.abort();
-                        (Vec::new(), true)
-                    }
-                }
-            }
+    let mut out_task = out_task;
+    let mut err_task = err_task;
+    async fn join_drains<'a>(
+        out_task: &'a mut Option<tokio::task::JoinHandle<(Vec<u8>, bool)>>,
+        err_task: &'a mut Option<tokio::task::JoinHandle<(Vec<u8>, bool)>>,
+    ) -> ((Vec<u8>, bool), (Vec<u8>, bool)) {
+        let out = match out_task {
+            Some(t) => t.await.unwrap_or((Vec::new(), true)),
             None => (Vec::new(), false),
+        };
+        let err = match err_task {
+            Some(t) => t.await.unwrap_or((Vec::new(), true)),
+            None => (Vec::new(), false),
+        };
+        (out, err)
+    }
+    // Parent exited: drain must finish by the deadline. Timeout/
+    // shutdown already killed the group: drain gets a bounded
+    // grace to observe pipe closure, not an instant expiry.
+    let drain_until = if exited {
+        deadline
+    } else {
+        tokio::time::Instant::now() + Duration::from_secs(2)
+    };
+    let drained =
+        tokio::time::timeout_at(drain_until, join_drains(&mut out_task, &mut err_task)).await;
+    let ((out, out_trunc), (err, err_trunc)) = match drained {
+        Ok(v) => v,
+        Err(_) => {
+            // Pipes still held past the deadline (e.g. a surviving
+            // same-group child): kill the group, drain bounded,
+            // and report unknown rather than succeeded.
+            let killed = pid.map(|pid| unsafe { libc_kill(-pid) }).unwrap_or(false);
+            cleanup_note = format!(
+                "output pipes held past deadline; group cleanup kill_ok={killed}"
+            );
+            status = "unknown".to_string();
+            match tokio::time::timeout(
+                Duration::from_secs(2),
+                join_drains(&mut out_task, &mut err_task),
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(_) => {
+                    if let Some(t) = &out_task {
+                        t.abort();
+                    }
+                    if let Some(t) = &err_task {
+                        t.abort();
+                    }
+                    ((Vec::new(), true), (Vec::new(), true))
+                }
+            }
         }
     };
-    let (out, out_trunc) = collect(out_task).await;
-    let (err, err_trunc) = collect(err_task).await;
+    let mut stderr = String::from_utf8_lossy(&err).into_owned();
+    if !cleanup_note.is_empty() {
+        if !stderr.is_empty() {
+            stderr.push('\n');
+        }
+        stderr.push_str(&cleanup_note);
+    }
     Ok(ExecResult {
         status,
         exit_code,
         signal,
         stdout: String::from_utf8_lossy(&out).into_owned(),
-        stderr: String::from_utf8_lossy(&err).into_owned(),
+        stderr,
         stdout_truncated: out_trunc,
         stderr_truncated: err_trunc,
         duration_ms: start.elapsed().as_millis() as u64,
@@ -291,11 +362,23 @@ pub async fn agent_run(
     argv: &[String],
     timeout_secs: u64,
 ) -> Result<ExecResult, String> {
+    agent_run_cancellable(factory, project_id, argv, timeout_secs, None).await
+}
+
+/// The single formal execution chain: registered project lookup
+/// then run_in. REST and internal callers share this entry.
+pub async fn agent_run_cancellable(
+    factory: &crate::factory::Factory,
+    project_id: &str,
+    argv: &[String],
+    timeout_secs: u64,
+    shutdown: Option<tokio_util::sync::CancellationToken>,
+) -> Result<ExecResult, String> {
     let p = factory
         .project(project_id)
         .await
         .map_err(|e| e.to_string())?;
-    run_in(argv, timeout_secs, Path::new(&p.root)).await
+    run_in_cancellable(argv, timeout_secs, Path::new(&p.root), shutdown).await
 }
 
 /// Shared execution gate: finite concurrency plus shutdown state.
@@ -303,6 +386,9 @@ pub async fn agent_run(
 pub struct ShellService {
     semaphore: std::sync::Arc<tokio::sync::Semaphore>,
     accepting: AtomicBool,
+    /// Serializes claim against shutdown/close: once closed, no
+    /// new claim is taken, so no running row is left ownerless.
+    claim_gate: std::sync::Arc<tokio::sync::Mutex<bool>>,
     pub shutdown: tokio_util::sync::CancellationToken,
 }
 
@@ -314,6 +400,7 @@ impl ShellService {
         Self {
             semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT)),
             accepting: AtomicBool::new(true),
+            claim_gate: std::sync::Arc::new(tokio::sync::Mutex::new(false)),
             shutdown,
         }
     }
@@ -323,6 +410,23 @@ impl ShellService {
     pub fn try_acquire(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
         self.semaphore.clone().try_acquire_owned().ok()
     }
+    /// Fail closed (e.g. startup recovery failed): stop accepting
+    /// new executions; GET of existing records is unaffected.
+    pub fn close(&self) {
+        self.accepting.store(false, Ordering::SeqCst);
+        if let Ok(mut closed) = self.claim_gate.try_lock() {
+            *closed = true;
+        }
+    }
+    /// Hold across the claim commit; None when closing/closed.
+    pub async fn claim_gate(&self) -> Option<tokio::sync::OwnedMutexGuard<bool>> {
+        let guard = self.claim_gate.clone().lock_owned().await;
+        if *guard || !self.accepting() {
+            None
+        } else {
+            Some(guard)
+        }
+    }
     pub fn running(&self) -> usize {
         MAX_CONCURRENT - self.semaphore.available_permits()
     }
@@ -330,6 +434,10 @@ impl ShellService {
     /// land their results before the Factory closes.
     pub async fn drain(&self, bound: Duration) {
         self.accepting.store(false, Ordering::SeqCst);
+        {
+            let mut closed = self.claim_gate.lock().await;
+            *closed = true;
+        }
         let sem = self.semaphore.clone();
         let _ = tokio::time::timeout(bound, async move {
             let _permits = sem
@@ -396,6 +504,37 @@ mod tests {
         assert_eq!(r.stdout.len(), OUTPUT_CAP);
         assert_eq!(r.stderr.len(), OUTPUT_CAP);
         assert!(r.stdout_truncated && r.stderr_truncated);
+    }
+    fn pid_alive(pid: i32) -> bool {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        unsafe { kill(pid, 0) == 0 }
+    }
+    #[tokio::test]
+    async fn parent_exits_child_holding_pipes_is_cleaned_unknown() {
+        let script = "const{spawn}=require('child_process');const c=spawn('sleep',['30'],{stdio:'inherit'});console.log(c.pid);c.unref()";
+        let r = run(&["node".into(), "-e".into(), script.into()], 2)
+            .await
+            .unwrap();
+        println!("parent-exit result: {r:?}");
+        assert_eq!(r.status, "unknown", "{r:?}");
+        assert!(r.duration_ms < 6000, "{r:?}");
+        let child_pid: i32 = r.stdout.trim().lines().next().unwrap().parse().unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!pid_alive(child_pid), "child {child_pid} still alive");
+    }
+    #[tokio::test]
+    async fn timeout_kills_child_process_group() {
+        let script = "const{spawn}=require('child_process');const c=spawn('sleep',['30'],{stdio:'inherit'});console.log(c.pid);setTimeout(()=>{},30000)";
+        let r = run(&["node".into(), "-e".into(), script.into()], 1)
+            .await
+            .unwrap();
+        println!("timeout-child result: {r:?}");
+        assert_eq!(r.status, "timed_out", "{r:?}");
+        let child_pid: i32 = r.stdout.trim().lines().next().unwrap().parse().unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!pid_alive(child_pid), "child {child_pid} still alive");
     }
     #[test]
     fn tools_discovered_without_hardcoded_node_version() {

@@ -83,10 +83,15 @@ async fn wait_terminal(port: u16, request_id: &str) -> serde_json::Value {
             None,
         )
         .await;
+        if status == 404 {
+            // Claim task may not have landed yet (disconnect case).
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            continue;
+        }
         assert_eq!(status, 200, "{v}");
         if v["status"] != "running" {
             // notify settles right after the terminal write
-            for _ in 0..50 {
+            for _ in 0..240 {
                 let (_, v2) = http(
                     port,
                     "GET",
@@ -135,15 +140,9 @@ async fn shell_api_entry_dedup_contract_and_snapshot() {
 
     // E02 contract: every rejection is zero execution.
     assert_eq!(
-        http(
-            port,
-            "POST",
-            "/api/v1/shell/executions",
-            None,
-            Some(&body("x1", &["pwd"], 5))
-        )
-        .await
-        .0,
+        http(port, "POST", "/api/v1/shell/executions", None, Some(&body("x1", &["pwd"], 5)))
+            .await
+            .0,
         401
     );
     for (id, payload, want) in [
@@ -221,20 +220,8 @@ async fn shell_api_entry_dedup_contract_and_snapshot() {
         10,
     );
     let (a, b) = tokio::join!(
-        http(
-            port,
-            "POST",
-            "/api/v1/shell/executions",
-            Some("test-token"),
-            Some(&counter_body)
-        ),
-        http(
-            port,
-            "POST",
-            "/api/v1/shell/executions",
-            Some("test-token"),
-            Some(&counter_body)
-        ),
+        http(port, "POST", "/api/v1/shell/executions", Some("test-token"), Some(&counter_body)),
+        http(port, "POST", "/api/v1/shell/executions", Some("test-token"), Some(&counter_body)),
     );
     assert_eq!(a.0, 202, "{a:?}");
     assert_eq!(b.0, 202, "{b:?}");
@@ -296,14 +283,7 @@ async fn shell_api_entry_dedup_contract_and_snapshot() {
     assert!(done["exitCode"].is_null());
 
     // Snapshot shell is real data, latest + counts + tools.
-    let (status, snap) = http(
-        port,
-        "GET",
-        "/api/v1/factory/snapshot",
-        Some("test-token"),
-        None,
-    )
-    .await;
+    let (status, snap) = http(port, "GET", "/api/v1/factory/snapshot", Some("test-token"), None).await;
     assert_eq!(status, 200);
     println!("shell snapshot {}", snap["shell"]);
     assert_eq!(snap["shell"]["state"], "fresh");
@@ -316,14 +296,7 @@ async fn shell_api_entry_dedup_contract_and_snapshot() {
         .any(|t| t["name"] == "git" && t["available"] == true));
 
     // OpenAPI carries the formal contract.
-    let (status, doc) = http(
-        port,
-        "GET",
-        "/api/v1/openapi.json",
-        Some("test-token"),
-        None,
-    )
-    .await;
+    let (status, doc) = http(port, "GET", "/api/v1/openapi.json", Some("test-token"), None).await;
     assert_eq!(status, 200);
     assert!(doc["paths"]["/api/v1/shell/executions"]["post"].is_object());
     assert!(doc["paths"]["/api/v1/shell/executions/{requestId}"]["get"].is_object());
@@ -338,9 +311,41 @@ async fn shell_api_entry_dedup_contract_and_snapshot() {
         ShellClaim::Claimed(_) => {}
         _ => panic!("orphan claim"),
     }
+    // Terminal row with pending notify: may or may not have been
+    // published before restart -> unknown, never resent.
+    match f
+        .claim_shell_execution("r-pending-notify", "p1", &["pwd".into()], 5, "muse")
+        .await
+        .unwrap()
+    {
+        ShellClaim::Claimed(_) => {}
+        _ => panic!("pending claim"),
+    }
+    f.finish_shell_execution(
+        "r-pending-notify",
+        &bridge_backend::executor::ExecResult {
+            status: "succeeded".into(),
+            exit_code: Some(0),
+            signal: None,
+            stdout: "ok".into(),
+            stderr: String::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            duration_ms: 1,
+        },
+    )
+    .await
+    .unwrap();
     f.close().await;
     let f2 = Factory::open(&data).await.unwrap();
     assert_eq!(f2.recover_shell_executions().await.unwrap(), 1);
+    let pending = f2
+        .shell_execution("r-pending-notify")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.status, "succeeded");
+    assert_eq!(pending.notify_status, "unknown");
     let orphan = f2.shell_execution("r-orphan").await.unwrap().unwrap();
     assert_eq!(orphan.status, "unknown");
     assert_eq!(orphan.notify_status, "unavailable");
@@ -384,7 +389,8 @@ async fn shell_channel_receipt_isolated() {
     let done = wait_terminal(port, "r-receipt").await;
     println!("r-receipt {done}");
     assert_eq!(done["status"], "succeeded");
-    assert_eq!(done["notifyStatus"], "sent");
+    assert_eq!(done["notifyStatus"], "queued");
+    println!("consumer_info muse: {:?}", ch.consumer_info("muse").await);
     let (receipt, msg) = ch
         .fetch_next("muse", &consumer)
         .await
@@ -395,5 +401,179 @@ async fn shell_channel_receipt_isolated() {
     assert!(receipt.contains("requestId=r-receipt"));
     assert!(receipt.contains("status=succeeded"));
     msg.double_ack().await.unwrap();
+    // Publish ack loss: kill the isolated broker (harness passes
+    // its PID), then execute; notify must become unknown, the
+    // command must not re-run, and no receipt is resent.
+    if let Ok(pid) = std::env::var("ISSUE44_NATS_PID") {
+        let pid: i32 = pid.parse().unwrap();
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        unsafe { kill(pid, 9) };
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let (status, _) = http(
+            port,
+            "POST",
+            "/api/v1/shell/executions",
+            Some("test-token"),
+            Some(&body(
+                "r-ack-loss",
+                &[
+                    "node",
+                    "-e",
+                    "require('fs').appendFileSync('ack.txt','x\\n')",
+                ],
+                10,
+            )),
+        )
+        .await;
+        assert_eq!(status, 202);
+        let done = wait_terminal(port, "r-ack-loss").await;
+        println!("r-ack-loss {done}");
+        assert_eq!(done["status"], "succeeded");
+        assert_eq!(done["notifyStatus"], "unknown");
+        assert_eq!(
+            std::fs::read_to_string(root.join("ack.txt"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+    }
     println!("PASS shell_channel_receipt_isolated");
+}
+
+#[tokio::test]
+async fn shell_disconnect_progress_and_closed_gate() {
+    let data = tmp("disc-data");
+    let root = tmp("disc-root");
+    let f = Factory::open(&data).await.unwrap();
+    f.add_project(ProjectCreate {
+        id: "p1".into(),
+        name: "p1".into(),
+        root: root.to_string_lossy().into_owned(),
+        repository: None,
+    })
+    .await
+    .unwrap();
+    let port = serve(f.clone(), None).await;
+    // HTTP disconnect right after sending POST: claim/execute is
+    // owned by the independent task, still completes exactly once.
+    {
+        let payload = body(
+            "r-disconnect",
+            &[
+                "node",
+                "-e",
+                "setTimeout(()=>require('fs').appendFileSync('disc.txt','x\\n'),1500)",
+            ],
+            10,
+        );
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let req = format!(
+            "POST /api/v1/shell/executions HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer test-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        // Read the 202 (claim committed, execution running in the
+        // independent task), then disconnect mid-execution.
+        let mut buf = [0u8; 4096];
+        let n = s.read(&mut buf).await.unwrap();
+        assert!(String::from_utf8_lossy(&buf[..n]).contains("202"));
+        drop(s);
+    }
+    let done = wait_terminal(port, "r-disconnect").await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("disc.txt"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    // While a long execution runs, snapshot/GET and another
+    // execution still progress (PM/heartbeat path not blocked).
+    http(
+        port,
+        "POST",
+        "/api/v1/shell/executions",
+        Some("test-token"),
+        Some(&body("r-long", &["sleep", "3"], 5)),
+    )
+    .await;
+    let (status, snap) = http(port, "GET", "/api/v1/factory/snapshot", Some("test-token"), None).await;
+    assert_eq!(status, 200);
+    assert_eq!(snap["shell"]["value"]["running"], 1);
+    http(
+        port,
+        "POST",
+        "/api/v1/shell/executions",
+        Some("test-token"),
+        Some(&body("r-parallel", &["echo", "parallel"], 5)),
+    )
+    .await;
+    let done = wait_terminal(port, "r-parallel").await;
+    assert_eq!(done["status"], "succeeded");
+    let done = wait_terminal(port, "r-long").await;
+    assert_eq!(done["status"], "succeeded");
+    println!("PASS shell_disconnect_progress_and_closed_gate");
+}
+
+#[tokio::test]
+async fn shell_closed_service_fails_closed_but_get_works() {
+    let data = tmp("closed-data");
+    let root = tmp("closed-root");
+    let f = Factory::open(&data).await.unwrap();
+    f.add_project(ProjectCreate {
+        id: "p1".into(),
+        name: "p1".into(),
+        root: root.to_string_lossy().into_owned(),
+        repository: None,
+    })
+    .await
+    .unwrap();
+    let shell = Arc::new(bridge_backend::executor::ShellService::new());
+    shell.close();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let factory = f.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router(ApiState {
+                factory: Some(factory),
+                token: Some("test-token".into()),
+                telemetry: None,
+                heartbeat: None,
+                heartbeat_secs: 5,
+                system: None,
+                channel: Default::default(),
+                shell,
+                runtime: None,
+            }),
+        )
+        .await;
+    });
+    let (status, _) = http(
+        port,
+        "POST",
+        "/api/v1/shell/executions",
+        Some("test-token"),
+        Some(&body("r-closed", &["pwd"], 5)),
+    )
+    .await;
+    assert_eq!(status, 503);
+    assert!(f.shell_execution("r-closed").await.unwrap().is_none());
+    let (status, _) = http(
+        port,
+        "GET",
+        "/api/v1/shell/executions/r-closed",
+        Some("test-token"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 404);
+    println!("PASS shell_closed_service_fails_closed_but_get_works");
 }

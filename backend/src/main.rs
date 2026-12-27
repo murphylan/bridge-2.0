@@ -68,18 +68,23 @@ async fn main() -> ExitCode {
                 None
             }
         };
+    let shell = std::sync::Arc::new(
+        bridge_backend::executor::ShellService::with_token(runtime_token.clone()),
+    );
     if let Some(f) = &factory {
         match f.recover_shell_executions().await {
             Ok(n) if n > 0 => {
                 eprintln!("shell executions recovered as unknown: {n}")
             }
             Ok(_) => {}
-            Err(e) => eprintln!("shell execution recovery failed: {e}"),
+            Err(e) => {
+                // Fail closed: no new shell executions until the
+                // store is trustworthy again. GET stays available.
+                eprintln!("shell execution recovery failed, shell closed: {e}");
+                shell.close();
+            }
         }
     }
-    let shell = std::sync::Arc::new(
-        bridge_backend::executor::ShellService::with_token(runtime_token.clone()),
-    );
     let runtime = std::sync::Arc::new(runtime::Runtime::new());
     let channel_slot: std::sync::Arc<
         std::sync::RwLock<Option<std::sync::Arc<Channel>>>,

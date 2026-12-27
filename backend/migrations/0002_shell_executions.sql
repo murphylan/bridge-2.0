@@ -14,7 +14,7 @@ CREATE TABLE shell_executions (
   stderr_truncated INTEGER NOT NULL DEFAULT 0,
   duration_ms INTEGER NULL,
   notify_status TEXT NOT NULL DEFAULT 'pending'
-    CHECK (notify_status IN ('pending','sent','failed','unavailable')),
+    CHECK (notify_status IN ('pending','queued','unknown','unavailable')),
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   finished_at TEXT NULL

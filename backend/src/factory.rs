@@ -1066,6 +1066,9 @@ impl Factory {
     }
     /// Restart recovery: executions left running by a previous
     /// process become unknown and are never re-run automatically.
+    /// Terminal rows whose receipt was still pending may or may
+    /// not have been published: notify becomes unknown, never
+    /// resent. Returns running rows recovered.
     pub async fn recover_shell_executions(&self) -> Result<u64, FactoryError> {
         let r = sqlx::query(
             "UPDATE shell_executions SET status='unknown',notify_status='unavailable',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),finished_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE status='running'",
@@ -1073,7 +1076,30 @@ impl Factory {
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
+        sqlx::query(
+            "UPDATE shell_executions SET notify_status='unknown',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE status<>'running' AND notify_status='pending'",
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
         Ok(r.rows_affected())
+    }
+    /// Persist an unknown terminal state when the real result
+    /// could not be stored; never re-runs the command.
+    pub async fn mark_shell_unknown(
+        &self,
+        request_id: &str,
+        reason: &str,
+    ) -> Result<(), FactoryError> {
+        sqlx::query(
+            "UPDATE shell_executions SET status='unknown',stderr=?,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),finished_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE request_id=? AND status='running'",
+        )
+        .bind(reason)
+        .bind(request_id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
     }
     /// (total, running, latest) for the factory snapshot.
     pub async fn shell_snapshot(

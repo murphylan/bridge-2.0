@@ -1,5 +1,5 @@
 'use client';
-import {createContext,useCallback,useContext,useEffect,useRef,useState,type KeyboardEvent} from 'react';
+import {createContext,useCallback,useContext,useEffect,useRef,useState,type KeyboardEvent,type ReactNode} from 'react';
 import AnimatedNumber from '../../components/AnimatedNumber';
 import {connectBridgeFlow} from '../../components/bridge-flow.mjs';
 import './factory.css';
@@ -352,19 +352,46 @@ function mdInline(text:string,key:string){
 }
 function Markdown({text}:{text?:string}){
  if(!text?.trim())return <p className="muted">未登记</p>;
- const blocks=text.replace(/\r\n/g,'\n').split(/\n{2,}/);
- return <div className="md">{blocks.map((block,i)=>{
-  if(block.startsWith('```'))return <pre key={i}><code>{block.replace(/^```[^\n]*\n?/,'').replace(/\n?```$/,'')}</code></pre>;
-  const lines=block.split('\n');
-  if(lines.every(l=>/^\s*[-*]\s+/.test(l)))return <ul key={i}>{lines.map((l,j)=><li key={j}>{mdInline(l.replace(/^\s*[-*]\s+/,''),'u'+i+'-'+j)}</li>)}</ul>;
-  if(lines.every(l=>/^\s*\d+[.)]\s+/.test(l)))return <ol key={i}>{lines.map((l,j)=><li key={j}>{mdInline(l.replace(/^\s*\d+[.)]\s+/,''),'o'+i+'-'+j)}</li>)}</ol>;
-  const h=block.match(/^(#{1,4})\s+(.*)$/s);
-  if(h)return h[1].length<=2?<h4 key={i}>{mdInline(h[2],'h'+i)}</h4>:<h5 key={i}>{mdInline(h[2],'h'+i)}</h5>;
-  if(lines.every(l=>l.startsWith('>')))return <blockquote key={i}>{mdInline(lines.map(l=>l.replace(/^>\s?/,'')).join(' '),'q'+i)}</blockquote>;
-  return <p key={i}>{lines.map((l,j)=><span key={j}>{mdInline(l,'p'+i+'-'+j)}{j<lines.length-1&&<br/>}</span>)}</p>;
- })}</div>;
+ const lines=text.replace(/\r\n?/g,'\n').split('\n'),out:ReactNode[]=[];
+ let i=0,k=0;
+ while(i<lines.length){
+  const line=lines[i];
+  if(!line.trim()){i++;continue;}
+  const fence=line.match(/^\s*```/);
+  if(fence){const buf:string[]=[];i++;
+   while(i<lines.length&&!/^\s*```\s*$/.test(lines[i]))buf.push(lines[i++]);
+   if(i<lines.length)i++;
+   out.push(<pre key={k++}><code>{buf.join('\n')}</code></pre>);continue;}
+  const h=line.match(/^(#{1,6})\s+(.*)$/);
+  if(h){out.push(h[1].length<=2?<h4 key={k}>{mdInline(h[2],'h'+k)}</h4>:<h5 key={k}>{mdInline(h[2],'h'+k)}</h5>);k++;i++;continue;}
+  if(/^\s*[-*]\s+/.test(line)){const items:string[]=[];
+   while(i<lines.length&&/^\s*[-*]\s+/.test(lines[i]))items.push(lines[i++].replace(/^\s*[-*]\s+/,''));
+   out.push(<ul key={k}>{items.map((t,j)=><li key={j}>{mdInline(t,'u'+k+'-'+j)}</li>)}</ul>);k++;continue;}
+  if(/^\s*\d+[.)]\s+/.test(line)){const items:string[]=[];
+   while(i<lines.length&&/^\s*\d+[.)]\s+/.test(lines[i]))items.push(lines[i++].replace(/^\s*\d+[.)]\s+/,'')); 
+   out.push(<ol key={k}>{items.map((t,j)=><li key={j}>{mdInline(t,'o'+k+'-'+j)}</li>)}</ol>);k++;continue;}
+  if(line.startsWith('>')){const buf:string[]=[];
+   while(i<lines.length&&lines[i].startsWith('>'))buf.push(lines[i++].replace(/^>\s?/,''));
+   out.push(<blockquote key={k}>{mdInline(buf.join(' '),'q'+k)}</blockquote>);k++;continue;}
+  const buf=[line];i++;
+  while(i<lines.length&&lines[i].trim()&&!/^(#{1,6})\s+/.test(lines[i])&&!/^\s*```/.test(lines[i])&&!/^\s*[-*]\s+/.test(lines[i])&&!/^\s*\d+[.)]\s+/.test(lines[i])&&!lines[i].startsWith('>'))buf.push(lines[i++]);
+  out.push(<p key={k}>{buf.map((l,j)=><span key={j}>{mdInline(l,'p'+k+'-'+j)}{j<buf.length-1&&<br/>}</span>)}</p>);k++;
+ }
+ return <div className="md">{out}</div>;
 }
-function TaskDrawer({d,openTasks}:{d:NonNullable<Snapshot['currentTask']>;openTasks:()=>void}){
+// PR link only from real project.repository + prNumber; strict GitHub
+// owner/repo validation, otherwise null (plain text, never guessed).
+function prUrl(repository:string|undefined,prNumber:number|undefined){
+ if(!repository||!prNumber||!Number.isSafeInteger(prNumber)||prNumber<=0)return null;
+ const m=repository.trim().match(/^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)?([A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9._-]+?)(?:\.git)?\/?$/);
+ return m?'https://github.com/'+m[1]+'/pull/'+prNumber:null;
+}
+function durationText(ms:number){
+ if(!Number.isFinite(ms)||ms<0)return '—';
+ const sec=Math.floor(ms/1000),d=Math.floor(sec/86400),h=Math.floor(sec%86400/3600),min=Math.floor(sec%3600/60),s2=sec%60;
+ return [d?d+'天':'',h?h+'小时':'',min?min+'分':'',(!d&&!h)?s2+'秒':''].filter(Boolean).join(' ')||'0秒';
+}
+function TaskDrawer({d,repository,generatedAtMs,openTasks}:{d:NonNullable<Snapshot['currentTask']>;repository?:string;generatedAtMs?:number;openTasks:()=>void}){
  const checks=d.checks??[];
  const section=(kind:string)=>{const rows=checks.filter(c=>c.kind===kind);
   return <><h4>{kind}（{rows.filter(c=>c.result==='Pass').length}/{rows.length} Pass）</h4>
@@ -372,9 +399,11 @@ function TaskDrawer({d,openTasks}:{d:NonNullable<Snapshot['currentTask']>;openTa
  const fact=(name:string,value?:string|number|null)=><div className="pair"><em>{name}</em><span>{value??'—'}</span></div>;
  return <><h3>{d.id} · {d.title}</h3>
  {fact('状态',state(d.status))}{fact('负责人',d.assignee??'未指派')}{fact('优先级',d.priority)}
- {fact('里程碑',d.milestoneId)}{fact('分支',d.branch)}{fact('PR',d.prNumber?'#'+d.prNumber:null)}
+ {fact('里程碑',d.milestoneId)}{fact('分支',d.branch)}
+ <div className="pair"><em>PR</em><span>{d.prNumber?(prUrl(repository,d.prNumber)?<a href={prUrl(repository,d.prNumber)!} target="_blank" rel="noreferrer noopener">#{d.prNumber}</a>:'#'+d.prNumber):'—'}</span></div>
  {fact('revision',d.revision)}{fact('创建',timeText(Date.parse(d.createdAt)))}
  {fact('更新',timeText(Date.parse(d.updatedAt)))}{fact('完成',d.completedAt?timeText(Date.parse(d.completedAt)):null)}
+ {fact(d.completedAt?'实际耗时（创建→完成）':'已耗时（创建→快照）',durationText((d.completedAt?Date.parse(d.completedAt):(generatedAtMs??NaN))-Date.parse(d.createdAt)))}
  <h4>任务描述 / 目标 / 设计引用</h4><Markdown text={d.description}/>
  <h4>阻塞</h4><Markdown text={d.blocker??'无已记录阻塞'}/>
  {d.resolutionNote&&<><h4>处置说明</h4><Markdown text={d.resolutionNote}/></>}
@@ -397,7 +426,7 @@ function Detail({type,task,project,close,selection,offset,setOffset,onTask,onMes
  :type==='tasks'?<><h3>研发指标</h3><div className="metrics">{(['completed','inProgress','pendingTasks','completionRate','completedToday','cancelled','dorOk','dodOk','dorReady','dorNotReady','dorUnspecified'] as const).map(id=><Metric id={id} key={id}/>)}</div><h3>任务列表</h3>{snap?.tasks?.items.map(t=><button key={t.id} className="drawer-item" onClick={()=>onTask(t.id)}><small>{t.id} · {state(t.status)}{t.prNumber?' · PR '+t.prNumber:''}</small><p>{t.title}</p></button>)}{snap?.tasks&&snap.tasks.total>snap.tasks.limit&&<div className="pair"><Button size="1" disabled={offset===0} onClick={()=>setOffset(Math.max(0,offset-snap.tasks!.limit))}>上一页</Button><small>{snap.tasks.offset+1}–{snap.tasks.offset+snap.tasks.items.length} / {snap.tasks.total}</small><Button size="1" disabled={offset+snap.tasks.limit>=snap.tasks.total} onClick={()=>setOffset(offset+snap.tasks!.limit)}>下一页</Button></div>}</>
  :type==='metric'?<MetricDetail selection={selection}/>
  :type==='settings'?<><p>{p?.name??'未选择项目'}</p><p>{p?.repository}</p><PmSettings/><ClearPending/><p className="muted">自检由 Agent 按初始化提示词自行执行；Bridge 无全局自检回执，skill 不可得不代表自检成功或失败。有对应任务时，真实验证证据记录在任务详情的 DoR/DoD checks 中。</p>{['GPT','Muse'].map(role=>{const prompt=buildInitPrompt(role,p,project);return <div key={role}><h4>{role} 初始化提示词</h4><TextArea readOnly rows={10} style={{width:'100%'}} value={prompt} aria-label={role+' 初始化提示词'}/><Button variant="soft" disabled={!project||!p?.repository} onClick={()=>navigator.clipboard.writeText(prompt).then(()=>alert('已复制 '+role+' INIT 提示词')).catch(()=>alert('复制失败，请手动复制上方正文'))}>复制 {role} 初始化提示词</Button></div>})}</>
- :d?.id===task?<TaskDrawer d={d} openTasks={openTasks}/>:<p>等待任务数据（{task}）</p>}
+ :d?.id===task?<TaskDrawer d={d} repository={p?.repository} generatedAtMs={snap?.generatedAtMs} openTasks={openTasks}/>:<p>等待任务数据（{task}）</p>}
  </dialog>
 }
 function Clock(){const [now,setNow]=useState('—');useEffect(()=>{const tick=()=>setNow(new Date().toLocaleTimeString('zh-CN',{hour12:false}));tick();const t=setInterval(tick,1000);return()=>clearInterval(t);},[]);return <time>{now}</time>}

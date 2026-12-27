@@ -186,3 +186,21 @@ Muse 同步本冻结 SHA；先核实锁文件/现有启动参数、Config 默认
 2. 同一真实数据、同尺寸至少1600×1000与1440×900对照截图，另980窄屏；统一深色主题、全卡片及详情可读、中央 Channel 和 Heartbeat 静态明显可见；无空透明 hover框、遮挡、滚动溢出。对比当前截图和1.0参考。
 3. 页面实际连接 snapshot，项目选择、真实任务数/当前任务、全部指标与按钮/抽屉正常。明确 stale/unknown，不用 HTML 200 替代真实数据；Number Bounce 行为与事件联动复验，静置不假播。
 4. 既有 tsc/build、键盘/焦点和真实浏览器检查；GPT视觉终审后申请 Web-only正式切换，保持 Backend/NATS/任务状态不变。没有实际截图或生产验证不能声称通过。
+
+
+## 12. 用户第三次视觉修订：以 1.0 原版样式为准并恢复实时通信（2026-12-28，冻结）
+
+Murphy 在 PR50 后明确要求 Web 采用 1.0 原有样式、风格、字体、颜色等，并补回“实时通信”。§11 的深色主题仅作为中间交付，不能替代 1.0 的视觉语言。保留 PR50 功能成果，不重新设计 2.0 产品或架构。
+
+### 12.1 已核实来源与实现
+
+- 1.0 的数字工厂真实样式来源是 `murphylan/bridge` 的 `workbench/lib/live-board-css.ts`（末尾 V4 overrides 为准），与 `workbench/components/digital-factory/FactoryDashboard.tsx::RecentCommunications`；非通用 `globals.css` 浅色主题。复用原版实际 token：背景 #0b1628、面板 #101e32、边框 #26394f、辅助文字 #93afce、正文 #e5f4ff、主强调 #62ebff、绿 #4ce6ba、琥珀 #ffc267；原系统字体栈 -apple-system/system-ui/Segoe UI/PingFang SC/Microsoft YaHei，数字 SF Pro Display/Arial + tabular-nums；参考原 clamped 字号、行高、圆角、边距、按钮和抽屉层次。以 1.0 实际源文件与参考截图为准，覆盖 Radix 默认黑灰色，不引入另一套 UI 库，不大段复制 1.0 业务代码。
+- `web/app/factory/page.tsx`：现有六个业务区均保留，按 1.0 大屏比例（左右约1，中间约2）合理组织，中心图最大、侧边紧凑；建议左任务全貌/当前任务，中间中央协作/通信指标，右研发指标/运行与系统/实时通信。窄屏继续正常流式折列，字号可读，避免横向溢出和等高卡片造成大片空白。只调整 Web 排版、样式和已存在组件；保留 Radix 交互、抽屉、PR50 Channel/Heartbeat、真实电流和 Number Bounce 原行为。
+- 将 1.0 `RecentCommunications` 的常驻滚动列表样式适配到 2.0，区块名“实时通信”，真实消息在主页面直接显示。复用 `Snapshot.recentCommunications` 已有 `id,target,kind,state,preview,atMs,reasonCode`；现有 store 和统一刷新，不新增 API、轮询、WebSocket、账本或独立状态源。当前字段仅为 preview，不假称完整正文；沿已有抽屉逻辑解析 GPT→Muse、Muse→GPT、PM→目标催办，显示时间、方向、摘要、送达/Unknown/Parked 等真实状态；含失败原因时展示已有 reasonCode。稳定 id 去重、时间倒序，最新有限记录（沿现有 snapshot 容量），列表内滚动，复用原“通信详情/近10条”抽屉。首次快照/重新连接不制造新消息动画；仅有真实新增记录才可作一次有限入场提示，保留 reduced-motion。明确未加载、无记录、过期，不把 Broker ACK 当送达。
+- 不恢复/运行 1.0，不导入其任务或运行时数据，不做全量历史同步，不改 Backend/NATS/PM/Shell、Store DTO、巡检及任务状态。PR50 已合并，从最新 bridge2.0 独立 Web PR 实施，实际任务 ID 按正式入口登记并关联 PR。
+
+### 12.2 验收
+
+1. 在真实 snapshot 下同屏确认 1.0 原版样式（实际 CSS/截图来源）、中央图和所有指标，检查 1600×1000、1440×900、980 宽，抽屉及键盘可用；不要只换色或展示无数据页面。
+2. 实时通信常驻可见，至少核对真实 GPT→Muse、Muse→GPT 两方向、状态与既有抽屉一致，更新时无需刷新页面；无新消息时不新增或假播，断连明确过期。Number Bounce/真实电流不回退。
+3. tsc/build PASS，提交实际截图和证据链接供 GPT 视觉终审；Web-only 正式切换需现有授权/裁决，Backend/NATS 不动。A07 保留，单主线顺序执行。

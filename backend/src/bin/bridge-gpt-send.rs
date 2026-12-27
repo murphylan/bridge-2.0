@@ -360,7 +360,7 @@ mod tests {
         // invalid window obs after intact voids freshness -> 16
         let mut switched=data("msg",before.clone()); switched.handle=2;
         let mut scans=vec![Ok(data("msg",before.clone())),Ok(data("msg",before.clone())),Ok(data("msg",before.clone()))];
-        scans.extend((0..30).map(|_|Ok(switched.clone())));
+        for _ in 0..30 { let mut x=data("msg",before.clone()); x.handle=2; scans.push(Ok(x)); }
         let mut s=Sender{backend:Fake::new(scans),pause:p.0.clone()};
         assert_eq!(s.send_message("msg",&before),Err(16));
     }

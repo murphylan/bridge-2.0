@@ -78,29 +78,59 @@ impl Config {
     /// A07: dedicated NATS token, independent of REST token. Private
     /// 0600 file only; never logged/serialized. Missing/bad = error,
     /// no unauthenticated fallback in managed production.
-    pub fn nats_token(&self) -> Result<String, ConfigError> {
+    /// Shared credential-file validation (A07): the checked object is
+    /// the read object. Opens once, fstats the handle, requires a
+    /// regular single-link private (0600-class) file owned by the
+    /// effective uid (trusted owner), and rejects symlink/replacement
+    /// by comparing handle metadata with the path metadata.
+    pub fn credential_file(path: &Path) -> Result<String, ConfigError> {
+        use std::io::Read as _;
         use std::os::unix::fs::MetadataExt;
+        extern "C" { fn geteuid() -> u32; }
+        let bad = || ConfigError::Invalid("credential file must be private and owned by the effective user".into());
+        let before = std::fs::symlink_metadata(path).map_err(|_| bad())?;
+        let mut f = std::fs::File::open(path).map_err(|_| bad())?;
+        let m = f.metadata().map_err(|_| bad())?;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let euid = unsafe { geteuid() };
+        if !before.is_file() || before.file_type().is_symlink()
+            || !m.is_file() || m.nlink() != 1 || m.mode() & 0o077 != 0
+            || m.uid() != euid
+            || before.dev() != m.dev() || before.ino() != m.ino()
+            || before.uid() != m.uid() || before.mode() != m.mode()
+        {
+            return Err(bad());
+        }
+        let mut raw = String::new();
+        f.read_to_string(&mut raw).map_err(|_| bad())?;
+        let t = raw.trim();
+        if t.is_empty() || !t.bytes().all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\') {
+            return Err(ConfigError::Invalid("credential missing or invalid".into()));
+        }
+        Ok(t.to_string())
+    }
+    pub fn nats_token(&self) -> Result<String, ConfigError> {
         let p = self.services.nats_token_file.as_ref()
             .ok_or_else(|| ConfigError::Invalid("nats_token_file required".into()))?;
-        let m = std::fs::symlink_metadata(p)
-            .map_err(|_| ConfigError::Invalid("nats token file unavailable".into()))?;
-        if !m.is_file() || m.nlink() != 1 || m.mode() & 0o077 != 0 {
-            return Err(ConfigError::Invalid("nats token file must be private".into()));
-        }
-        // SAFETY: uid check vs effective uid via file ownership of data_dir parent is
-        // enforced by private mode + trusted local boundary (design §A07).
-        let raw = std::fs::read_to_string(p)
-            .map_err(|_| ConfigError::Invalid("nats token file unreadable".into()))?;
-        let t = raw.trim();
-        if t.len() < 16 || !t.bytes().all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\') {
+        let t = Self::credential_file(p)?;
+        if t.len() < 16 {
             return Err(ConfigError::Invalid("nats token missing or invalid".into()));
         }
+        // Independence by value, not only by path: direct Backend
+        // startup must not reuse the REST token from its file or from
+        // BRIDGE_API_TOKEN (CLI preflight uses this same entry).
         if let Some(api) = &self.services.api_token_file {
-            if api == p {
+            let api_t = Self::credential_file(api)?;
+            if api_t == t {
                 return Err(ConfigError::Invalid("nats token must differ from api token".into()));
             }
         }
-        Ok(t.to_string())
+        if let Ok(env_t) = std::env::var("BRIDGE_API_TOKEN") {
+            if env_t.trim() == t {
+                return Err(ConfigError::Invalid("nats token must differ from api token".into()));
+            }
+        }
+        Ok(t)
     }
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let overrides = match std::fs::read_to_string(path) {
@@ -344,6 +374,33 @@ mod tests {
             Config::load(&std::env::temp_dir()),
             Err(ConfigError::Io(_))
         ));
+    }
+
+    #[test]
+    fn credential_file_requires_private_owned_and_independent() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = pm_fixture("cred", "data_dir = '/tmp/bridge-test'");
+        let dir = dir.parent().unwrap().to_path_buf();
+        let nats = dir.join("nats.token"); let api = dir.join("api.token");
+        std::fs::write(&nats, "nats-secret-123456").unwrap();
+        std::fs::write(&api, "nats-secret-123456").unwrap();
+        for p in [&nats, &api] { std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600)).unwrap(); }
+        assert_eq!(Config::credential_file(&nats).unwrap(), "nats-secret-123456");
+        std::fs::set_permissions(&nats, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(Config::credential_file(&nats).is_err());
+        std::fs::set_permissions(&nats, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.join("link.token");
+        std::os::unix::fs::symlink(&nats, &link).unwrap();
+        assert!(Config::credential_file(&link).is_err());
+        // Same value in two distinct files must be rejected (direct Backend path).
+        let mut c = Config::resolve(toml::from_str("data_dir = '/tmp/bridge-test'").unwrap(), None).unwrap();
+        c.services.nats_token_file = Some(nats.clone());
+        c.services.api_token_file = Some(api.clone());
+        assert!(c.nats_token().is_err());
+        std::fs::write(&api, "api-secret-1234567").unwrap();
+        std::fs::set_permissions(&api, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(c.nats_token().unwrap(), "nats-secret-123456");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     // Explicit absolute data_dir avoids environment mutation in concurrent tests.

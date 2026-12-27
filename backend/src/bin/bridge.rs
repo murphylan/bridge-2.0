@@ -178,9 +178,7 @@ fn read_token(c: &Config) -> R<String> {
         Ok(v) => v,
         Err(_) => {
             let p = c.services.api_token_file.as_ref().ok_or("API token source required")?;
-            let m = fs::metadata(p).map_err(|_| "API token file unavailable")?;
-            if !m.is_file() || m.permissions().mode() & 0o077 != 0 { return Err("API token file must be private".into()); }
-            fs::read_to_string(p).map_err(|_| "API token file unreadable")?
+            Config::credential_file(p).map_err(|_| "API token file must be private and owned by the effective user".to_string())?
         }
     };
     let t = token.trim();

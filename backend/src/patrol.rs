@@ -1,5 +1,5 @@
 use crate::channel::Channel;
-use crate::gpt_adapter::{parse_frames, GptAdapter, SendOutcome, Turn};
+use crate::gpt_adapter::{parse_frames, AdapterState, GptAdapter, SendOutcome, Turn};
 use crate::heartbeat::Heartbeat;
 use crate::muse_adapter::MuseAdapter;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -12,12 +12,26 @@ pub fn now_ms() -> u64 {
 /// Per-target read-only session snapshot (D01-D05). A failed read
 /// marks it invalid immediately; an empty snapshot is never a
 /// new baseline.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Snapshot {
     pub turns: Vec<Turn>,
     pub observed_at_ms: u64,
     pub last_changed_at_ms: u64,
     pub valid: bool,
+    pub agent_state: AdapterState,
+    pub state_observed_at_ms: u64,
+}
+impl Default for Snapshot {
+    fn default() -> Self {
+        Self {
+            turns: vec![],
+            observed_at_ms: 0,
+            last_changed_at_ms: 0,
+            valid: false,
+            agent_state: AdapterState::Unknown,
+            state_observed_at_ms: 0,
+        }
+    }
 }
 impl Snapshot {
     pub fn fresh(&self, now: u64, heartbeat_ms: u64) -> bool {
@@ -33,6 +47,16 @@ impl Snapshot {
     }
     pub fn invalidate(&mut self) {
         self.valid = false;
+    }
+    /// Watch state observation: Busy/Unknown interrupt idle
+    /// timing; entering Idle restarts the continuous-idle clock.
+    /// Text changes reset it through observe() as before.
+    pub fn observe_state(&mut self, state: AdapterState, now: u64) {
+        if state != AdapterState::Idle || self.agent_state != AdapterState::Idle {
+            self.last_changed_at_ms = now;
+        }
+        self.agent_state = state;
+        self.state_observed_at_ms = now;
     }
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -220,6 +244,25 @@ mod tests {
         assert_eq!(p.new_frames(Agent::Gpt, &cur), vec!["old".to_string()]);
         p.advance(Agent::Gpt, "old");
         assert!(p.new_frames(Agent::Gpt, &cur).is_empty());
+    }
+    #[test]
+    fn idle_timing_state_transitions() {
+        let mut s = Snapshot::default();
+        s.observe(vec![turn("hi")], 0);
+        s.observe_state(AdapterState::Busy, 10_000);
+        assert_eq!(s.last_changed_at_ms, 10_000);
+        s.observe_state(AdapterState::Busy, 70_000);
+        assert_eq!(s.last_changed_at_ms, 70_000);
+        s.observe_state(AdapterState::Idle, 80_000);
+        assert_eq!(s.last_changed_at_ms, 80_000);
+        s.observe_state(AdapterState::Idle, 90_000);
+        assert_eq!(s.last_changed_at_ms, 80_000);
+        s.observe_state(AdapterState::Unknown, 100_000);
+        assert_eq!(s.last_changed_at_ms, 100_000);
+        s.observe_state(AdapterState::Idle, 110_000);
+        assert_eq!(s.last_changed_at_ms, 110_000);
+        s.observe(vec![turn("new")], 120_000);
+        assert_eq!(s.last_changed_at_ms, 120_000);
     }
     #[test]
     fn source_baseline_independent() {

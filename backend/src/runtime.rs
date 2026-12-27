@@ -479,6 +479,20 @@ impl Runtime {
                     }
                     let read_ok = read.is_ok();
                     let published_now = patrol.tick_source(agent, read, &ch, &snap).await;
+                    if agent == Agent::Muse && read_ok {
+                        // Finite watch sample after history publish:
+                        // failure only marks nudge state Unknown.
+                        let m = muse.clone();
+                        let state = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            tokio::task::spawn_blocking(move || m.watch_state()),
+                        )
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok())
+                        .unwrap_or(crate::gpt_adapter::AdapterState::Unknown);
+                        snap.lock().unwrap().observe_state(state, now_ms());
+                    }
                     if let Some(t) = crate::telemetry::global() {
                         let (valid, observed, changed) = {
                             let s = snap.lock().unwrap();
@@ -657,6 +671,9 @@ impl Runtime {
                 snap.last_changed_at_ms,
                 pending,
                 unknown,
+                target != "muse"
+                    || (snap.agent_state == crate::gpt_adapter::AdapterState::Idle
+                        && now.saturating_sub(snap.state_observed_at_ms) <= heartbeat_ms),
             )
         {
             return;
@@ -1266,7 +1283,7 @@ mod tests {
             observed_at_ms: now,
             last_changed_at_ms: now,
             valid: true,
-        };
+        ..Default::default() };
         assert!(rt.nudge_intent_blocking("gpt", &snap, 5_000));
         assert!(!rt.nudge_intent_blocking("muse", &snap, 5_000));
         let old = now - 31_000;

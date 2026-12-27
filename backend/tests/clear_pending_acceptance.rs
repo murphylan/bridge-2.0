@@ -638,6 +638,24 @@ async fn clear_pending_g1_g2_isolated() {
     assert!(rt.pending_clear_intents().unwrap().is_empty());
     println!("R1 PASS refused re-delete retains marker, zero send, later success resolves");
 
+    // S1: old marker already absent, newer seq taken unacked in
+    // same direction: retained snapshot must not be deducted.
+    ch.publish("gpt", "s1-old").await.unwrap();
+    let s1_old = stream.info().await.unwrap().state.last_sequence;
+    assert!(rt.record_clear_intent("gpt", s1_old, "AGENT_CLEAR_G1", &created));
+    assert!(stream.delete_message(s1_old).await.unwrap());
+    ch.publish("gpt", "s1-new").await.unwrap();
+    let (body, held) = ch.fetch_next("gpt", &gpt).await.unwrap().expect("s1-new taken");
+    assert_eq!(body, "s1-new");
+    let rep = ch.clear_pending(hooks(rt.clone())).await;
+    println!("S1 absent-old-marker newer-inflight {rep:?}");
+    assert_eq!(rep.status, "complete_with_retained", "{rep:?}");
+    assert_eq!(rep.cleared_total, 1);
+    assert_eq!(rep.retained_taken_total, 1, "newer in-flight retained, not deducted");
+    assert!(rt.pending_clear_intents().unwrap().is_empty());
+    held.double_ack().await.unwrap();
+    println!("S1 PASS absent old marker does not deduct newer retained");
+
     // G2 strict broker contract: wrong ack policy refuses zero-delete.
     let js = async_nats::jetstream::new(async_nats::connect(&url).await.unwrap());
     js.delete_stream("AGENT_CLEAR_G1").await.unwrap();

@@ -385,8 +385,12 @@ impl Channel {
         let created = info.created.unix_timestamp_nanos().to_string();
         // Existing unresolved marker first: at most one, exact
         // identity, single bounded readback, no automatic re-delete.
-        // (target, was_taken_at_snapshot): retained count is the
-        // start snapshot minus this item once it is proven cleared.
+        // (target, ack_pending_is_marker): retained count is the
+        // start snapshot minus this item only when the snapshot's
+        // ack_pending provably belongs to the marker itself
+        // (max_ack_pending=1 and marker seq == delivered high
+        // water); an absent old marker must not deduct a newer
+        // in-flight message.
         let mut marker_cleared: Option<(&str, bool)> = None;
         match (hooks.pending_intents)() {
             None => return Err(refused("local_state_unknown")),
@@ -431,7 +435,7 @@ impl Channel {
                         }
                         marker_cleared = Some((
                             if idx == 0 { "gpt" } else { "muse" },
-                            *seq <= snap[idx].1,
+                            *seq == snap[idx].1 && snap[idx].3 > 0,
                         ));
                     }
                     Some(Ok(raw)) => {
@@ -458,7 +462,7 @@ impl Channel {
                                 }
                                 marker_cleared = Some((
                                     if idx == 0 { "gpt" } else { "muse" },
-                                    *seq <= snap[idx].1,
+                                    *seq == snap[idx].1 && snap[idx].3 > 0,
                                 ));
                             }
                             Some(Ok(false)) => {

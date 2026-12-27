@@ -419,8 +419,13 @@ impl Runtime {
             Arc::new(Mutex::new(Snapshot::default())),
         ];
         let mut handles = vec![];
+        // Watch-landed notification: patrol never sends; the muse
+        // deliver task wakes, drains normal messages first, then
+        // runs the original maybe_nudge. Strict send mutex by
+        // single-task execution; patrol is never blocked.
+        let watch_notify = Arc::new(tokio::sync::Notify::new());
         for (idx, agent) in [Agent::Gpt, Agent::Muse].into_iter().enumerate() {
-            let (rt, hb, gpt, muse, ch, snap, token) = (
+            let (rt, hb, gpt, muse, ch, snap, token, watch_notify) = (
                 self.clone(),
                 hb.clone(),
                 gpt.clone(),
@@ -428,6 +433,7 @@ impl Runtime {
                 ch.clone(),
                 snapshots[idx].clone(),
                 token.clone(),
+                watch_notify.clone(),
             );
             handles.push(tokio::spawn(async move {
                 let mut patrol = Patrol::new();
@@ -524,19 +530,9 @@ impl Runtime {
                             }
                         };
                         snap.lock().unwrap().observe_state(state, now_ms());
-                        // Nudge check with the just-landed state:
-                        // the deliver task ticks in phase with
-                        // mark_state_pending, so its check always
-                        // sees the pending window.
-                        rt.maybe_nudge(
-                            "muse",
-                            &ch,
-                            &gpt,
-                            &muse,
-                            &snap,
-                            heartbeat_ms,
-                        )
-                        .await;
+                        // Wake the muse deliver task; it drains
+                        // normal messages before maybe_nudge.
+                        watch_notify.notify_one();
                     }
                     if let Some(t) = crate::telemetry::global() {
                         let (valid, observed, changed) = {
@@ -553,7 +549,7 @@ impl Runtime {
             }));
         }
         for (idx, target) in ["gpt", "muse"].into_iter().enumerate() {
-            let (rt, hb, gpt, muse, ch, snap, token) = (
+            let (rt, hb, gpt, muse, ch, snap, token, watch_notify) = (
                 self.clone(),
                 hb.clone(),
                 gpt.clone(),
@@ -561,6 +557,7 @@ impl Runtime {
                 ch.clone(),
                 snapshots[idx].clone(),
                 token.clone(),
+                watch_notify.clone(),
             );
             handles.push(tokio::spawn(async move {
                 let mut rx = hb.subscribe().expect("heartbeat");
@@ -569,12 +566,19 @@ impl Runtime {
                     if ticks > 0 && done >= ticks {
                         break;
                     }
+                    let mut watch_wake = false;
                     tokio::select! {
                         _ = token.cancelled() => break,
-                        ok = next_tick(&mut rx) => if !ok { break; }
+                        ok = next_tick(&mut rx) => if !ok { break; },
+                        _ = watch_notify.notified(), if target == "muse" => {
+                            watch_wake = true;
+                        }
                     }
-                    done += 1;
+                    if !watch_wake {
+                        done += 1;
+                    }
                     // Drain what is ready this tick; each step bounded.
+                    // Normal messages always before any nudge.
                     let mut idle = false;
                     for _ in 0..16 {
                         match rt
@@ -589,10 +593,9 @@ impl Runtime {
                             _ => break,
                         }
                     }
-                    if idle && target != "muse" {
-                        // Muse nudge runs only after the watch
-                        // sample lands in the patrol cycle: single
-                        // execution entry per target.
+                    if idle && (target != "muse" || watch_wake) {
+                        // Muse nudge only on watch-landed wake,
+                        // after normal drain: single entry.
                         rt.maybe_nudge(target, &ch, &gpt, &muse, &snap, heartbeat_ms)
                             .await;
                     }

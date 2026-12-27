@@ -100,14 +100,6 @@ function Research(){
  return <section className="card"><h2>研发指标</h2><div className="metrics"><Metric id="completed"/><Metric id="inProgress"/><Metric id="pendingTasks"/><Metric id="completionRate"/><Metric id="completedToday"/><Metric id="cancelled"/><Metric id="dorOk"/><Metric id="dodOk"/><Metric id="dorReady"/><Metric id="dorNotReady"/><Metric id="dorUnspecified"/></div></section>
 }
 const toX=(t?:string)=>t==='gpt'?100:520;
-function pulse(e:Event){
- const x=toX(e.target),y=100;
- if(e.kind==='heartbeat')return {d:'M 310 112 L 310 176',color:'#ffd36a'};
- if(e.kind==='published')return {d:'M '+toX(e.source)+' '+y+' L 310 '+y,color:'#53b5ff'};
- if(e.kind==='attempt'||e.kind==='nudge_attempt')return {d:'M 310 '+y+' L '+x+' '+y,color:e.kind==='nudge_attempt'?'#ffa65b':'#76ddff'};
- if(e.kind==='ack')return {d:'M '+x+' 122 L 310 122',color:'#c9a7ff'}; if(['delivered','unknown','parked','failed','nudge_delivered'].includes(e.kind))return {d:'M '+x+' 100 L 310 100',color:['unknown','parked','failed'].includes(e.kind)?'#ff6c79':e.kind==='nudge_delivered'?'#ffa65b':'#52f2ae'};
- return null;
-}
 // Central SVG geometry verbatim from Bridge 1.0
 // workbench/components/digital-factory/FactoryDashboard.tsx (bl-map)
 // + workbench/lib/live-board.ts (gridPaths/ringRadii/stationLayers/
@@ -144,11 +136,11 @@ function Scene({open}:{open:()=>void}){
     <circle r="240" fill="none" stroke="#61dfff" strokeWidth="3" strokeDasharray="80 297" opacity=".65"/>
     <circle r="165" stroke="#38acf8" fill="none" strokeWidth="6" strokeDasharray="3 14"/>
    </g>
-   <g className="bl-sweep">
+   {events.length>0&&<g className="bl-sweep">
     <path d="M0 0L297 0A297 297 0 0 0 210 -210Z" fill="#1cceff" opacity=".09"/>
     <path d="M0 0H297" stroke="#49d8ff" opacity=".7" strokeWidth="2"/>
-   </g>
-   <circle className="bl-pulse" r="210" fill="none" stroke="#51fafa" strokeWidth="3" opacity=".5"/>
+   </g>}
+   {events.length>0&&<circle className="bl-pulse" r="210" fill="none" stroke="#51fafa" strokeWidth="3" opacity=".5"/>}
   </g>
   {roleDefs.map(role=>{
    const on=active(role.id);
@@ -172,17 +164,6 @@ function Scene({open}:{open:()=>void}){
    <ellipse rx="64" ry="23" fill="#1494d3" opacity=".55"/>
    <text y="-70" textAnchor="middle" fill="#e8f6ff" fontSize="19" fontWeight="700">Rust PM</text>
   </g>
-  {events.map(e=>{
-   const src=roleDefs.find(r=>r.id===e.source),tgt=roleDefs.find(r=>r.id===e.target);
-   let d:string|null=null,color='#76ddff';
-   if(e.kind==='published'&&src){d=`M${src.x} ${src.y}L360 290`;color='#53b5ff';}
-   else if((e.kind==='attempt'||e.kind==='nudge_attempt')&&tgt){d=`M360 290L${tgt.x} ${tgt.y}`;color=e.kind==='nudge_attempt'?'#ffa65b':'#76ddff';}
-   else if(e.kind==='ack'&&tgt){d=`M${tgt.x} ${tgt.y}L360 290`;color='#c9a7ff';}
-   else if(['delivered','nudge_delivered'].includes(e.kind)&&tgt){d=`M${tgt.x} ${tgt.y}L360 290`;color=e.kind==='nudge_delivered'?'#ffa65b':'#52f2ae';}
-   else if(['unknown','parked','failed','nudge_unknown','nudge_parked','nudge_failed'].includes(e.kind)&&tgt){d=`M360 290L${tgt.x} ${tgt.y}`;color='#ff6c79';}
-   else if(e.kind==='heartbeat'){d='M360 380L360 470';color='#ffd36a';}
-   if(!d)return null;
-   return <path key={epoch+':'+e.kind+':'+e.seq+':'+e.target} className="electric" d={d} stroke={color} strokeWidth="5" fill="none" strokeLinecap="round" pathLength="100"/>;})}
   {([{id:'gpt-line',name:'GPT 侧通信线路',x:400,y:170,w:120,h:90},{id:'muse-line',name:'Muse 侧通信线路',x:200,y:300,w:120,h:90},{id:'gpt',name:'GPT 角色',x:500,y:90,w:166,h:160},{id:'muse',name:'Muse 角色',x:54,y:357,w:166,h:160},{id:'channel',name:'Message Channel',x:275,y:145,w:170,h:230},{id:'heartbeat',name:'Heartbeat',x:290,y:440,w:140,h:80}] as const).map(({id,name,x,y,w,h})=><rect key={id} className="scene-hit" x={x} y={y} width={w} height={h} rx="8" fill="transparent" stroke="transparent" tabIndex={0} role="button" aria-label={name+'详情'} onClick={activate(id)} onKeyDown={keyboard(id)}><title>{name}详情</title></rect>)}
  </svg>
  <p className="muted">真实事件驱动 / 角色连线表示本轮协作 / 无证据不连线</p>

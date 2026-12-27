@@ -159,3 +159,30 @@ Muse 同步本冻结 SHA；先核实锁文件/现有启动参数、Config 默认
 - **全页视觉**：从同一稳定1.0 Web实际页面/源码提取字体族、字号层次、字重、数字大小、文字/状态色、背景与面板色、边框/圆角、间距、卡片标题/按钮/表单/抽屉表现及布局密度；在现有2.0 CSS/组件中复用对应视觉值，减少大块空白及厚重边框，强化中央场景而非六张同质大卡片。尊重已确认的六区功能和任务方块颜色语义，布局尺寸/比例可按1.0参考适度调整，不删减指标、导航或现有交互，不继承1.0冗余文字。
 - **保持现状**：现有 Number Bounce 组件、跃动曲线/节奏/方向/触发规则保留，不改动画行为；字体大小/颜色仅按视觉统一调整。真实事件驱动、电流方向及确认/Unknown/ACK差异保留，禁止模拟成功。现有 REST、Store、唯一轮询、业务逻辑、Backend/NATS/PM/Shell 均不变。
 - **验收范围**：独立Web视觉修订PR，提供同尺寸1.0与2.0实机截图对照（中央SVG和字体、配色、字号、密度），核对实际SVG来源、现有指标/按钮/抽屉完整性、Number Bounce与真实通信联动未回退，并执行既有TypeScript检查及Web build。不得为视觉修订重复后端实机全量验收或重启Backend/NATS；待GPT审查通过后再按正式入口切换Web。单主线执行，若当前通信验收仍未闭环，先完成该验收，随后切换视觉任务。
+
+## 11. 用户二次视觉修订：统一组件主题与中央 Channel/Heartbeat 显形（2026-12-28，冻结）
+
+依据 Murphy 实机截图（13200/factory，26项、当前0107、snapshot已连接），用户指出中央 Channel 图缺失、浅色外围与深蓝中央割裂，并要求选成熟互联网 UI 库统一美化、借鉴1.0 UI设计 Skill。截图指向的底部区域实际在 `web/app/factory/page.tsx::Scene` 是 `heartbeat` 的透明 `scene-hit` 矩形（290,440,140,80），仅有瞬时 heartbeat electric path，没有常驻可见节点；中心平台目前仅显示 Rust PM，而 channel 点击区覆盖平台，无清晰 Message Channel 图标/名称。两项均核实为视觉缺口，不表示真实 NATS/Heartbeat 停止。其它截图标识的 Agent/巡检过期仍按真实数据呈现，不能通过样式掩盖。
+
+### 11.1 选型与视觉方向
+
+- 选用开源 **Radix Themes**（https://www.radix-ui.com/themes/docs/overview/getting-started；主题 https://www.radix-ui.com/themes/docs/theme/overview）。1.0 `workbench/package.json` 已使用 Radix Dropdown Menu，2.0 使用 Next 15.5.31 / React 19.1.10 / Zustand 5 / CSS，无 Tailwind；因此不引入 shadcn/Tailwind 全量迁移、AntD 主题混搭或动画引擎。Muse 在当前 Node/React/Next 版本实测单独引入 `@radix-ui/themes` 的 peer dependencies、生产 build，锁定实际兼容版本/lockfile，不从 CDN 加载；若版本或供应链有真实阻塞回报 GPT，不自行切库。
+- 1.0 源码可核实 `workbench/app/globals.css`、`workbench/components/digital-factory/FactoryDashboard.tsx`、`docs/skills/bridge-development/SKILL.md`；公开树未定位专门 UI 设计 Skill，Muse 在1.0既有本地 Skill 安装和知识库只读查找实际名称/版本，优先遵循其设计 token、层次/密度及验收规范，未找到明确说明，不编造 Skill，不恢复/运行1.0。
+- 整个数字工厂采用统一深海蓝/深石板的科技运维主题，延续用户此前批准的深空蓝、青蓝/翡翠电流风格与现有中央原 SVG。背景建议 #08131F，面板 #102234，边框 #274057，正文 #E6EDF5，辅助 #A3B5C7；Radix dark、blue 主色、slate 灰阶、medium radius，统一语义 token，以上起始色可在对比度测试后在同色系微调。标题20–24px、卡标题16–18px、正文13–14px、指标数字26–32px/等宽数字、边角8–12px、间距以4/8px节奏为基础。无过亮面板/过度阴影/多余装饰；中央仍是视觉中心。完成绿、进行蓝、推荐紫、待办灰/取消中性，Unknown/告警/失败有可识别颜色及文本，不因装饰改变语义。对齐紧凑布局减少大块空白，响应式沿原六区。
+- 只选择必要组件：Theme、Card、Button、Select/Dropdown、Badge、Tooltip、ScrollArea/现有 Drawer 的视觉样式；保留原业务组件和抽屉行为，必要时逐一适配，不复制第三方整个 dashboard 模板、不重写现有状态层。一个统一 token 权威，不叠加第二套主题。字体沿1.0系统字体（中文使用系统 PingFang 等），不引入远程字体。主站、项目选择、设置/告警/详情抽屉均同一视觉语言，焦点/键盘/文字对比度保留。
+
+### 11.2 方法级实施边界
+
+| 现有入口 | 必须实现 |
+|---|---|
+| `Scene` / bl-map SVG | 保留1.0角色、基座、既有几何与真实 electric，不重画整张图。中心 Rust PM 平台上/内补明确可见的 Message Channel / NATS JetStream 视觉标识及状态，正常静置仍有形状、文字和可点击范围；按既有 channel sample 状态展示实时/过期/未知，不假造业务连接；若布局需要轻调整标签或图标位置，不改变真实事件指向。底部绘制独立常驻 Heartbeat 小节点（金色/中性）、真实可用/未知状态及合适的点击范围，与 Channel 区分；透明 hitbox 只能覆盖实际可见图元，不单独显示空矩形，鼠标/Tab/Enter/Space 可打开原详情。避免文字/角色重叠、SVG裁剪；保留时序、方向、颜色、真实事件动画有限播放，不额外模拟流量。 |
+| `app/layout.tsx`、现有页面与共享CSS | 在既有根布局/工厂范围接入 Radix Theme 和基础样式，统一原 CSS token 与实际组件，不新增平行 FactoryController、轮询、页面或 API；先在同一真实 snapshot 下改视觉，不把数据空白或 stale 隐藏。既有六区域、指标、任务全貌、当前任务、项目选择、设置、抽屉和交互保留；卡片密度、对齐、留白和响应式适配。 |
+| 共享 `Num` / Number Bounce / store | 完全保留数字跳跃触发、幅度、方向、时序、降动态和真实事件来源，CSS仅视觉值；不改zustand、polling、DTO、Backend/NATS/PM/Shell、不清任务或通信状态。 |
+
+### 11.3 验收
+
+独立视觉PR，真实隔离 Web 构建/预览，不与 A06 PR49 混合，不改现有已完成0108历史。先完成当前 A06 实测回报，再按单主线推进本视觉修订；A07保留待办。Muse通过现有正式任务入口新登记一项视觉任务（先核查唯一未用 ID，不重开旧完成项），关联真实 PR/分支与负责人。
+1. 实际源代码核对：1.0 SVG/Style/本地 UI Skill 来源、Radix 兼容版本、锁文件及实际组件、无后端差异。
+2. 同一真实数据、同尺寸至少1600×1000与1440×900对照截图，另980窄屏；统一深色主题、全卡片及详情可读、中央 Channel 和 Heartbeat 静态明显可见；无空透明 hover框、遮挡、滚动溢出。对比当前截图和1.0参考。
+3. 页面实际连接 snapshot，项目选择、真实任务数/当前任务、全部指标与按钮/抽屉正常。明确 stale/unknown，不用 HTML 200 替代真实数据；Number Bounce 行为与事件联动复验，静置不假播。
+4. 既有 tsc/build、键盘/焦点和真实浏览器检查；GPT视觉终审后申请 Web-only正式切换，保持 Backend/NATS/任务状态不变。没有实际截图或生产验证不能声称通过。

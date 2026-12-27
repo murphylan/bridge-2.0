@@ -151,6 +151,11 @@ impl Telemetry {
             }
         }
     }
+    pub fn alert(&self, key: &str, reason: Option<&str>) {
+        if let Ok(mut g) = self.inner.lock() {
+            match reason { Some(r) => { g.alerts.insert(key.into(), r.into()); } None => { g.alerts.remove(key); } }
+        }
+    }
     pub fn channel(&self, target: &str, info: Option<(u64, u64)>) {
         if let Ok(mut g) = self.inner.lock() {
             let c = g.counts.entry(target.into()).or_default();
@@ -290,6 +295,10 @@ mod tests {
         assert_eq!(recent.len(), 10);
         assert_eq!(recent[0].id, "gpt:139");
         assert_eq!(recent[0].state, "delivered");
+        t.alert("degraded:factory", Some("factory_open_failed"));
+        assert!(t.snapshot(None).7.iter().any(|a| a.contains("factory_open_failed")));
+        t.alert("degraded:factory", None);
+        assert!(!t.snapshot(None).7.iter().any(|a| a.contains("factory")));
         assert!(t.snapshot(None).2.is_empty());
         assert_eq!(t.snapshot(Some(139)).2[0].seq, 140);
     }

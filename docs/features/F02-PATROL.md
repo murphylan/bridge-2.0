@@ -233,3 +233,33 @@ GPT 裁决：纳入 BRIDGE-2-0018 自我研发与切换验收的必过项；属�
 - 已开始的发送或 Unknown 不属于待触发候选，不丢弃其实际安全对账，不盲重发；正常通信帧，即使正文恰为“继续”，也不得按催办合并、过期或删除。单方向问题不阻塞其他方向正常发送。
 - 验收：对现有 Heartbeat/Nudge/Runtime 使用可复现实测或隔离环境制造长于多个催办周期的阻塞/恢复（包括 Lagged），验证两个目标分别至多一次仍有效的新催办、过期候选零重放、下一次满足新计时才发送；有合法回复/新活动、待发正常消息、Unknown 未闭环或 mode off/patrol 时零催办；同时正常双向消息无丢失、无重复投递并按各自 FIFO 处理。对照实际发送时间、结果、客户端收到的内容，而非只看计数。恢复后连续真实双向通信和催办行为通过才可完成0018；隔离测试不替代实机验收。
 - 若现场异常仍在持续、影响真实自我研发，优先独立定位并以现有方法最小修复，GPT 先冻结必要补充方法设计、Muse 实施独立 PR；不等0018才处置。不在0015知识文档任务混入运行时代码，不擅自重启、清空账本或扩大范围。
+
+## 0107 / Issue39 A06、A07 最小缺口实施冻结（2026-12-27，GPT）
+
+依据 §1.9、§1.10、§2现有容错、ARCHITECTURE §5.7、DESIGN-BASELINE、V02/V03、AGENT-COLLABORATION §3.9.7、Issue39。基线PR48 6280b17及0107设计f271cdb。原需求已经确认，不重新设计，不引入新消息服务、队列、守护进程或第二套发送/消费/跟催机制；按单主线分别独立PR，A06先验证和实施，A07随后。在隔离真实NATS/独立状态目录验证，不向生产会话注入故障、不清队列或重放Unknown/Parked、不修改1.0/main/生产；部署另行合并并获相应授权，现Web-only授权尚未给出。0105既往合并保留，真实遗留通过0107关联证据跟踪，不重复登记旧任务。
+
+### A06 — 复用1.0生产去重并补JetStream发布幂等
+实读现有 patrol.rs：seen为两路正文Vec、new_frames仅匹配正文后缀/前缀、断档会返回整个当前窗口、成功append、启动无持久化源状态；channel.rs publish_from等待PubAck但无Nats-Msg-Id。实读1.0 main rust-pm/src/lib.rs（blob d775bd54459ae9a93e92b5c863f77c10174ae08a）：align/keys、capture_multi、capture_multi_gap、gap_*_id/seed_gap_ids及测试；其Row与2.0 Turn均有role/text，已有前后邻居、同一窗口位置、帧索引、上下文序号及断档去重。此为已确认的自有算法片段参考，Muse先核对实际本机1.0最终稳定ref并复用源方法/必要测试，禁止整体复制旧ledger、multi-route、状态机、旧催办或任务逻辑。无可靠源ref/适配证据则暂停编码并报告。
+
+| 现有方法 | 最小实施契约 |
+|---|---|
+| Patrol::frames/new_frames/init_baseline/advance | 从完整现有Turn(role,text)复用1.0快照对齐/上下文识别与稳定occurrence ID；保留源方向独立和合法完整独立行帧规则，仅将Agent实际发言作为生产对象，区分用户/普通文本，未闭合流式尾部不提交。以行指纹、帧在行内位置、相邻上下文、可证实出现序号识别，同文不同真实出现可被区分；禁止正文hash单独当消息ID或每tick随机ID。复用1.0 gap历史/边界别名判断；窗口缩放或重复读取不重新生产。无法分辨新旧时遵循1.0已验证安全边界，明确记录ambiguous/gap及可见范围；不可见的帧无法重建，不宣称绝对无丢失。第一次有效读取仅建立当前历史基线，重启不盲回放旧窗口。 |
+| Patrol::tick_source 持久化边界 | 使用现有持久化机制的短原子replace/fsync语义，必要增加一个最小源捕获checkpoint（同data_dir、两方向隔离、只存源会话标识、最近窗口指纹/已知ID及每源最多一个未决发布意图的ID、必要正文/时间/stream标识；正文仅未决所需、不复制完整聊天、不建独立队列或第二消息账本）。现有Runtime delivery文件的旧版本decode不支持新增状态，优先不改变旧消费态格式以防回退后degraded；可用独立小型checkpoint文件复用现有安全写法，不引入数据库服务。源身份/session或stream变化时不复用旧身份；存储失败禁止该源新发布、告警，另一源独立。已知历史保留策略依据1.0已验证上下文；不任意删除未决/近期去重证据，容量与保留边界明确，不无限复制历史文本。先持久化识别ID及一条未决发布意图，再await实际publish；确认PubAck后原子推进源游标/已知ID并清未决意图，失败/未知不advance；失败后下一轮仅对同一意图恢复，不创建新ID或越过未决发布。 |
+| Channel::publish/publish_from | 在现有发布接口扩充可选已识别occurrence ID，Patrol必须传同一稳定ID到NATS原生Nats-Msg-Id header（async-nats锁定版本真实隔离POC验证，非假定具体函数签名），不新增并列发布入口；原Shell Executor receipt路径、source标签及requestId幂等保持，不顺手重做。服务端PubAck（包括同ID重复确认）才算发布已接受；重复确认不虚增已接受业务消息计数。验证真实AGENT stream去重窗口、实际stream身份与PubAck duplicate字段；不擅改既有stream/consumer配置，不删除/重建stream。 |
+| 未决发布恢复 | 在同一真实stream且原生去重保护仍能由实际配置和时间证明有效时，允许对未决**生产发布**使用原ID安全重试（不是Agent发送重试）；Broker已接收但PubAck丢失应返回同一序列，不产生第二条。进程崩溃/落盘失败后依据同一持久ID恢复；窗口已过、stream身份变化或时间/证据无法证明时先只读真实broker记录按该ID对账，能证明已发布则commit；不能证明时保留生产发布Unknown并告警，不盲重发，报告首个断点。消费侧Attempting/Unknown/Parked、ACK、单目标FIFO与fresh_echo不变；旧终态不受影响。 |
+
+A06验证（最多五组有效测试，优先移植1.0已有测试片段与现有隔离NATS harness）：D1同窗口反复读/扩缩、初始基线及完整尾部不误转发；D2明确独立同文、窗口断档/上下文边界、两源独立；D3真实JetStream同ID重复发布、模拟PubAck应答未取得且broker已入队、同ID恢复只有一个seq/消费者只收一条；D4持久意图/commit失败、重启、过期/stream变化/错误读取不盲重发、不推进旧状态、旧消费态与正常FIFO/ACK/Unknown隔离回归；D5最终HEAD必要全量cargo、源码引用与实际隔离证据。如果1.0算法或原生去重不能在已有输入条件下区分、或需改变交付政策，先提交实际反例和最小候选给GPT/Murphy，不自设时间阈值或新方案。
+
+### A07 — NATS本地认证（现有设计要求）
+现状实读config.rs/bridge.rs/main.rs/channel.rs：NATS绑定loopback但launch_cmd无认证，Channel::connect_stream和CLI readiness均直接async_nats::connect(url)。不把loopback等于认证。首选单一原生NATS token认证，NATS独立于现有REST token，不新增用户/权限表、代理、TLS服务或复杂密钥管理；仅受信本机用户边界，不宣称能隔离有同OS账户/文件读取权限的程序。需先在锁定生产NATS/async-nats 0.46环境验证原生token/config和客户端认证能力，再接线。
+
+| 方法 | 最小实施契约 |
+|---|---|
+| Config::load/validate、CLI preflight | 仅增加必要独立 nats_token_file 受管绝对路径，读取本机现有权限机制提供的高熵专用token（首次配置用户授权的本机随机生成，文件权限0600、可信属主、非公开、非空；拒绝坏格式/越权路径，不把token写入TOML/Git/URL/参数/日志或前端；不复用BRIDGE_API_TOKEN）。受管正常生产启动缺/坏凭据显式拒绝，不默默无认证回退，不将旧测试无认证路径带入生产。旧配置安全迁移需在获准切换窗口执行，不在研发中改生产。 |
+| bridge.rs launch_cmd / ready / preflight | 用原生受保护配置文件（0600，token仅在可信本机文件中）传给nats-server的配置路径；采用实际版本验证支持的token语法/本机安全变量或配置生成，一处最小适配，禁止明文token作命令行参数、URL或输出。保留loopback、端口、原store_dir、JetStream及stream/consumer身份，CLI readiness使用同一认证方式；不改变启停顺序、单实例锁或Web独立运行，不新增进程；配置文件安全写入/读取失败拒绝启动，保持旧生产直到正式切换。 |
+| main / Channel::connect_stream | 复用与Config/CLI相同专用凭据来源，用锁定async-nats版本实际支持的ConnectOptions等认证连接；连接失败沿用既有有界超时与原生重连，脱敏错误、不退化成无认证；GET snapshot/告警只表达真实连接状态，不显示token。既有隔离测试显式配置认证或明确仅测试无认证fixture，不提供生产无认证快捷开关。 |
+
+A07验证（最多五组）：S1锁定真实NATS拒绝无token/错token、正确token正常PubAck/消费/ACK；S2实际进程参数和配置权限检查，错误/日志/Web/OpenAPI不泄露；S3 CLI readiness正确、缺失/无效凭据失败且不意外启动，认证连接重连；S4隔离重启同一JetStream store保留stream/consumer/待处理/已知终态，正常双向链路与现有HTTP/Shell无回退，A06新header生效；S5最终SHA必要cargo回归及实际隔离证据。无生产认证验证前不宣称已部署，批准后才配置实际token与受控NATS/Backend切换并验证保持既有数据及单实例；这需要与Web-only不同的另外明确授权，不能借Web窗口执行。
+
+### 0107后续缺口约束
+A09–A13先用F01 §15、已经完成的README/Skill、真实界面及安全错误/日志核查补证；已确认功能不重新编码。若A10/A11实际发现错误泄露或稳定性阻塞，提交具体代码与影响，GPT冻结一次最小修复；A12跟催间隔是否新增用户配置属于明确产品裁决，不擅自增加设置。Issue33仍依据PR35/G01–G05及实际sender证据关闭；Issue39按事实逐条核销。0018未闭环证据、24h延期及未授权正式恢复维持原状态。

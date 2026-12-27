@@ -1,12 +1,16 @@
 //! Bridge 2.0 GPT sender: bounded worker, 8s prepress rescan recovery (3.9.6).
-use bridge_backend::gpt_adapter::{confirm_delivery, Turn as Row};
+use bridge_backend::gpt_adapter::{body_fingerprint, confirm_delivery, Turn as Row};
 use serde::Deserialize;
 use serde_json::json;
 use std::{io::{self, Read}, path::PathBuf, time::{Duration, Instant}};
 const STEP: Duration = Duration::from_millis(500);
 
 #[derive(Deserialize)]
-struct Request { send: String, before: Vec<Row> }
+struct Request { send: String, before: Vec<Row>,
+    #[serde(default)] message_id: String,
+    #[serde(default)] recover_proof: Option<ProofIn> }
+#[derive(Clone, Deserialize)]
+struct ProofIn { session: String, message_id: String, fingerprint: String }
 #[derive(Clone, Deserialize)]
 struct ScanData { session: String, busy: bool, editors: usize, sends: usize, rows: Vec<Row>, draft: Option<String> }
 struct Snapshot<H> { handle: H, data: ScanData }
@@ -42,9 +46,32 @@ fn postwrite(reason: &str) -> i32 {
     println!("{}", json!({"postwrite_check":reason}));
     16
 }
+/// D07: zero-press proof, only after own AXValue in this call or a
+/// persisted own-write proof re-verified for this recovery call.
+fn prepress_recoverable(reason: &str, eligible: bool, session: &str,
+                        message_id: &str, message: &str) -> i32 {
+    if eligible && matches!(reason, "prepress_timeout" | "window_changed") {
+        println!("{}", json!({"kind":"prepress_zero_press",
+            "submission_not_invoked":true,"presses":0,"wrote":true,
+            "reason":reason,"session":session,"message_id":message_id,
+            "fingerprint":body_fingerprint(message)}));
+        35
+    } else { postwrite(reason) }
+}
+fn submit_not_taken(presses: usize, wrote: bool, session: &str, message_id: &str,
+                    message: &str) -> i32 {
+    println!("{}", json!({"kind":"submit_not_taken","draft_intact":true,
+        "fresh":true,"presses":presses,"wrote":wrote,"session":session,
+        "message_id":message_id,"fingerprint":body_fingerprint(message)}));
+    35
+}
 struct Sender<B> { backend: B, pause: PathBuf }
 impl<B: AxBackend> Sender<B> {
     fn send_message(&mut self, message: &str, before: &[Row]) -> Result<&'static str, i32> {
+        self.send_inner(message, before, "test:1", None)
+    }
+    fn send_inner(&mut self, message: &str, before: &[Row], message_id: &str,
+                  recover: Option<&ProofIn>) -> Result<&'static str, i32> {
         let total = self.backend.now() + Duration::from_secs(22);
         if strip(message).is_empty() || before.is_empty()
             || before.iter().any(|r| !matches!(r.role.as_str(), "user" | "assistant") || strip(&r.text).is_empty()) {
@@ -60,24 +87,41 @@ impl<B: AxBackend> Sender<B> {
         // Own-draft resume: exact match is provably our unsubmitted body.
         // Foreign draft is never touched.
         let resume = draft == message;
-        if !strip(draft).is_empty() && !resume { return Err(34); }
+        if let Some(p) = recover {
+            // Ownership = persisted proof bound to session+id+body;
+            // exact draft text alone never suffices.
+            if p.session != s.session || p.message_id != message_id
+                || p.fingerprint != body_fingerprint(message) || !resume {
+                return Err(34);
+            }
+        }
+        // No recover_proof: ANY non-empty draft is protected,
+        // including same-text (could be the user's own draft).
+        // Same text alone never authorizes AXPress.
+        if recover.is_none() && !strip(draft).is_empty() { return Err(34); }
         if !s.rows.ends_with(before) || !self.backend.current_window(&initial.handle) {
             return Err(32);
         }
         if !self.pause.is_file() { return Err(17); }
-        if self.backend.now() >= total { return Err(postwrite("prepress_timeout")); }
+        if self.backend.now() >= total {
+            return Err(prepress_recoverable("prepress_timeout",
+                recover.is_some(), &s.session, message_id, message));
+        }
         let prepress_deadline = std::cmp::min(self.backend.now() + Duration::from_secs(8), total);
-        if !resume && !self.backend.set_value(&initial.handle, message) { return Err(postwrite("input_failed")); }
+        // recover=true: draft already proven ours; NEVER AXValue again.
+        let own_write = strip(draft).is_empty() && recover.is_none();
+        if own_write && !self.backend.set_value(&initial.handle, message) { return Err(postwrite("input_failed")); }
+        let eligible = own_write || recover.is_some();
 
         let next = loop {
             if !self.pause.is_file() { return Err(postwrite("pause_lost")); }
             let remaining = prepress_deadline.saturating_duration_since(self.backend.now());
-            if remaining.is_zero() { return Err(postwrite("prepress_timeout")); }
+            if remaining.is_zero() { return Err(prepress_recoverable("prepress_timeout", eligible, &s.session, message_id, message)); }
             self.backend.wait(STEP.min(remaining));
             if !self.pause.is_file() { return Err(postwrite("pause_lost")); }
-            if self.backend.now() >= prepress_deadline { return Err(postwrite("prepress_timeout")); }
+            if self.backend.now() >= prepress_deadline { return Err(prepress_recoverable("prepress_timeout", eligible, &s.session, message_id, message)); }
             let result = self.backend.scan();
-            if self.backend.now() >= prepress_deadline { return Err(postwrite("prepress_timeout")); }
+            if self.backend.now() >= prepress_deadline { return Err(prepress_recoverable("prepress_timeout", eligible, &s.session, message_id, message)); }
             if !self.pause.is_file() { return Err(postwrite("pause_lost")); }
             let Ok(next) = result else { continue; };
             let n = &next.data;
@@ -96,8 +140,8 @@ impl<B: AxBackend> Sender<B> {
             }
         };
         if !self.pause.is_file() { return Err(postwrite("pause_lost")); }
-        if !self.backend.current_window(&next.handle) { return Err(postwrite("window_changed")); }
-        if self.backend.now() >= prepress_deadline { return Err(postwrite("prepress_timeout")); }
+        if !self.backend.current_window(&next.handle) { return Err(prepress_recoverable("window_changed", eligible, &s.session, message_id, message)); }
+        if self.backend.now() >= prepress_deadline { return Err(prepress_recoverable("prepress_timeout", eligible, &s.session, message_id, message)); }
         let echo_deadline = std::cmp::min(self.backend.now() + Duration::from_secs(10), total);
         let n = &next.data;
         let base_echo = echo_count(&n.rows, message);
@@ -113,8 +157,7 @@ impl<B: AxBackend> Sender<B> {
                 // AXFocused must succeed before any AXPress; no click on failure.
                 // Prepress scan just proved draft intact, so provably unsubmitted.
                 if !self.backend.focus(&next.handle) {
-                    println!("{}", json!({"postwrite_check":"submit_not_taken","presses":0,"focus_failed":true}));
-                    return Err(35);
+                    return Err(submit_not_taken(0, eligible, &s.session, message_id, message));
                 }
                 pressed = self.backend.press(&next.handle);
                 presses += 1;
@@ -173,8 +216,7 @@ impl<B: AxBackend> Sender<B> {
         // unsubmitted; anything else stays on the Unknown path.
         if fresh_intact_at.is_some_and(|t| last_press.is_some_and(|lp| t >= lp)
             && self.backend.now() <= t + Duration::from_secs(1)) {
-            println!("{}", json!({"postwrite_check":"submit_not_taken","presses":presses}));
-            return Err(35);
+            return Err(submit_not_taken(presses, eligible, &s.session, message_id, message));
         }
         Err(postwrite(if pressed { "echo_missing" } else { "press_uncertain" }))
     }
@@ -217,7 +259,7 @@ fn main(){
  if raw.len()>4_194_304{std::process::exit(17);}
  let req:Request=match serde_json::from_slice(&raw){Ok(r)=>r,Err(_)=>std::process::exit(17)};
  #[cfg(target_os="macos")]
- {let mut s=Sender{backend:mac::NativeAx,pause};match s.send_message(&req.send,&req.before){Ok(proof)=>println!("{}",json!({"sent":true,"echo_confirmed":true,"ledger_fresh_echo":true,"ledger_echo_proof":proof})),Err(c)=>std::process::exit(c)}}
+ {let mut s=Sender{backend:mac::NativeAx,pause};match s.send_inner(&req.send,&req.before,&req.message_id,req.recover_proof.as_ref()){Ok(proof)=>println!("{}",json!({"sent":true,"echo_confirmed":true,"ledger_fresh_echo":true,"ledger_echo_proof":proof})),Err(c)=>std::process::exit(c)}}
  #[cfg(not(target_os="macos"))]
  {let _=(req,pause);std::process::exit(17);}
 }
@@ -279,15 +321,52 @@ mod tests {
         assert_eq!((s.backend.sets,s.backend.presses),(1,1));
 
         for (idx,cost,sets,presses) in [(0,23,0,0),(1,9,1,0),(2,11,1,1)] {
+            let expect = if idx==1 {35} else {16}; // D07 zero-press prepress
             let mut f=Fake::new(vec![Ok(data("",before.clone())),Ok(data("msg",before.clone())),Ok(data("",after.clone()))]);
             f.scans[idx].0=Duration::from_secs(cost);
             let mut s=Sender{backend:f,pause:p.0.clone()};
-            assert_eq!(s.send_message("msg",&before),Err(16));
+            assert_eq!(s.send_message("msg",&before),Err(expect));
             assert_eq!((s.backend.sets,s.backend.presses),(sets,presses));
         }
         let mut s=Sender{backend:Fake::new(vec![Ok(data("",before.clone()))]),pause:p.0.clone()};
-        assert_eq!(s.send_message("msg",&before),Err(16));
+        assert_eq!(s.send_message("msg",&before),Err(35)); // D07 zero-press prepress
         assert_eq!((s.backend.sets,s.backend.presses),(1,0));
+    }
+    #[test]
+    fn g05_cross_patrol_recovery() {
+        let p=Pause::new(); let before=vec![row("hi")];
+        let proof=ProofIn{session:"s".into(),message_id:"gpt:7".into(),
+            fingerprint:body_fingerprint("msg")};
+        // Recovery: proven own draft, zero AXValue, one press, delivered.
+        let mut s=Sender{backend:Fake::new(vec![Ok(data("msg",before.clone())),
+            Ok(data("msg",before.clone())),Ok(data("",vec![row("hi"),row("msg")]))]),
+            pause:p.0.clone()};
+        assert_eq!(s.send_inner("msg",&before,"gpt:7",Some(&proof)),Ok("full_history"));
+        assert_eq!((s.backend.sets,s.backend.presses),(0,1));
+        // Recovery prepress timeout again: still 35, still zero AXValue.
+        let mut s=Sender{backend:Fake::new(vec![Ok(data("msg",before.clone()))]),
+            pause:p.0.clone()};
+        assert_eq!(s.send_inner("msg",&before,"gpt:7",Some(&proof)),Err(35));
+        assert_eq!((s.backend.sets,s.backend.presses),(0,0));
+        // Session mismatch / wrong id / edited draft: protected, no touch.
+        let mut other=data("msg",before.clone()); other.data.session="x".into();
+        let mut s=Sender{backend:Fake::new(vec![Ok(other)]),pause:p.0.clone()};
+        assert_eq!(s.send_inner("msg",&before,"gpt:7",Some(&proof)),Err(34));
+        assert_eq!((s.backend.sets,s.backend.presses),(0,0));
+        let mut s=Sender{backend:Fake::new(vec![Ok(data("msg",before.clone()))]),
+            pause:p.0.clone()};
+        assert_eq!(s.send_inner("msg",&before,"gpt:8",Some(&proof)),Err(34));
+        let mut s=Sender{backend:Fake::new(vec![Ok(data("edited",before.clone()))]),
+            pause:p.0.clone()};
+        assert_eq!(s.send_inner("msg",&before,"gpt:7",Some(&proof)),Err(34));
+        assert_eq!((s.backend.sets,s.backend.presses),(0,0));
+        // Same-text user draft WITHOUT proof: protected 34, zero press
+        // even though later scans would show delivery.
+        let mut s=Sender{backend:Fake::new(vec![Ok(data("msg",before.clone())),
+            Ok(data("msg",before.clone())),Ok(data("",vec![row("hi"),row("msg")]))]),
+            pause:p.0.clone()};
+        assert_eq!(s.send_message("msg",&before),Err(34));
+        assert_eq!((s.backend.sets,s.backend.presses,s.backend.focuses),(0,0,0));
     }
     #[test]
     fn g02_draft_history_and_echo_safety() {
@@ -296,10 +375,10 @@ mod tests {
         let mut s=Sender{backend:Fake::new(vec![Ok(data("foreign",before.clone()))]),pause:p.0.clone()};
         assert_eq!(s.send_message("msg",&before),Err(34));
         assert_eq!((s.backend.sets,s.backend.presses),(0,0));
-        // own draft resume: no rewrite, one press, delivered once
+        // Same-text draft WITHOUT recover_proof: protected, zero press.
         let mut s=Sender{backend:Fake::new(vec![Ok(data("msg",before.clone())),Ok(data("msg",before.clone())),Ok(data("",vec![row("hi"),row("msg")]))]),pause:p.0.clone()};
-        assert_eq!(s.send_message("msg",&before),Ok("full_history"));
-        assert_eq!((s.backend.sets,s.backend.presses,s.backend.focuses),(0,1,1));
+        assert_eq!(s.send_message("msg",&before),Err(34));
+        assert_eq!((s.backend.sets,s.backend.presses,s.backend.focuses),(0,0,0));
         for next in [data("",before.clone()),data("edited",before.clone()),data("msg",vec![row("changed")])] {
             let mut s=Sender{backend:Fake::new(vec![Ok(data("",before.clone())),Ok(next)]),pause:p.0.clone()};
             assert_eq!(s.send_message("msg",&before),Err(16));
@@ -319,17 +398,18 @@ mod tests {
     fn g03_repress_and_submit_not_taken() {
         let p=Pause::new(); let before=vec![row("hi")];
         // press no-op twice (draft intact), third effective
-        let scans=vec![Ok(data("msg",before.clone())),Ok(data("msg",before.clone())),Ok(data("msg",before.clone())),Ok(data("msg",before.clone())),Ok(data("msg",before.clone())),Ok(data("msg",before.clone())),Ok(data("",vec![row("hi"),row("msg")]))];
+        let scans=vec![Ok(data("",before.clone())),Ok(data("msg",before.clone())),Ok(data("msg",before.clone())),Ok(data("msg",before.clone())),Ok(data("msg",before.clone())),Ok(data("msg",before.clone())),Ok(data("",vec![row("hi"),row("msg")]))];
         let mut s=Sender{backend:Fake::new(scans),pause:p.0.clone()};
         assert_eq!(s.send_message("msg",&before),Ok("full_history"));
         assert_eq!(s.backend.presses,3);
         // always no-op, draft intact at deadline -> 35, max 3 presses
-        let scans=(0..30).map(|_|Ok(data("msg",before.clone()))).collect();
+        let mut scans=vec![Ok(data("",before.clone()))];
+        scans.extend((0..30).map(|_|Ok(data("msg",before.clone()))));
         let mut s=Sender{backend:Fake::new(scans),pause:p.0.clone()};
         assert_eq!(s.send_message("msg",&before),Err(35));
         assert_eq!(s.backend.presses,3);
         // draft cleared, no echo -> Unknown path 16, no re-press
-        let mut scans=vec![Ok(data("msg",before.clone())),Ok(data("msg",before.clone()))];
+        let mut scans=vec![Ok(data("",before.clone())),Ok(data("msg",before.clone()))];
         scans.extend((0..30).map(|_|Ok(data("",before.clone()))));
         let mut s=Sender{backend:Fake::new(scans),pause:p.0.clone()};
         assert_eq!(s.send_message("msg",&before),Err(16));
@@ -339,13 +419,14 @@ mod tests {
     fn g04_focus_gate_and_fresh_err35() {
         let p=Pause::new(); let before=vec![row("hi")];
         // focus fails before first press: no click, provably unsubmitted -> 35
-        let mut f=Fake::new(vec![Ok(data("msg",before.clone())),Ok(data("msg",before.clone()))]);
+        let mut f=Fake::new(vec![Ok(data("",before.clone())),Ok(data("msg",before.clone()))]);
         f.focus_results=VecDeque::from([false]);
         let mut s=Sender{backend:f,pause:p.0.clone()};
         assert_eq!(s.send_message("msg",&before),Err(35));
         assert_eq!((s.backend.presses,s.backend.focuses),(0,1));
         // focus fails on re-press: never re-clicks, fresh intact obs -> 35
-        let scans=(0..30).map(|_|Ok(data("msg",before.clone()))).collect();
+        let mut scans=vec![Ok(data("",before.clone()))];
+        scans.extend((0..30).map(|_|Ok(data("msg",before.clone()))));
         let mut f=Fake::new(scans);
         f.focus_results=std::iter::once(true).chain(std::iter::repeat(false).take(30)).collect();
         let mut s=Sender{backend:f,pause:p.0.clone()};
@@ -353,13 +434,13 @@ mod tests {
         assert_eq!(s.backend.presses,1);
         assert!(s.backend.focuses>=2);
         // stale: intact obs then scan errors until deadline -> Unknown 16, not 35
-        let mut scans=vec![Ok(data("msg",before.clone())),Ok(data("msg",before.clone())),Ok(data("msg",before.clone()))];
+        let mut scans=vec![Ok(data("",before.clone())),Ok(data("msg",before.clone())),Ok(data("msg",before.clone()))];
         scans.extend((0..30).map(|_|Err(12)));
         let mut s=Sender{backend:Fake::new(scans),pause:p.0.clone()};
         assert_eq!(s.send_message("msg",&before),Err(16));
         // invalid window obs after intact voids freshness -> 16
         let mut switched=data("msg",before.clone()); switched.handle=2;
-        let mut scans=vec![Ok(data("msg",before.clone())),Ok(data("msg",before.clone())),Ok(data("msg",before.clone()))];
+        let mut scans=vec![Ok(data("",before.clone())),Ok(data("msg",before.clone())),Ok(data("msg",before.clone()))];
         for _ in 0..30 { let mut x=data("msg",before.clone()); x.handle=2; scans.push(Ok(x)); }
         let mut s=Sender{backend:Fake::new(scans),pause:p.0.clone()};
         assert_eq!(s.send_message("msg",&before),Err(16));

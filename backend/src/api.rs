@@ -32,7 +32,9 @@ pub struct ApiState {
         patch_task,
         patch_checks,
         task_metrics,
-        factory_snapshot
+        factory_snapshot,
+        pm_get,
+        pm_patch
     ),
     components(schemas(
         Problem,
@@ -55,7 +57,9 @@ pub struct ApiState {
         PatchTaskRequest,
         PatchChecksRequest,
         ItemsProject,
-        ItemsTaskDetail
+        ItemsTaskDetail,
+        PmPatch,
+        PmStatus
     )),
     info(title = "Bridge 2.0 Task API", version = "0.1.0"), security(("bearer" = [])), modifiers(&SecurityAddon)
 )]
@@ -588,6 +592,104 @@ pub fn router(state: ApiState) -> Router {
         .with_state(state)
 }
 
-async fn pm_get()->Response{let saved=crate::config::Config::load_effective().ok().and_then(|c|c.services.nudge_enabled);let eff=if std::env::var("BRIDGE_RUNTIME").ok().as_deref()==Some("1"){std::env::var("BRIDGE_PM_NUDGE").ok().and_then(|v|match v.as_str(){"1"=>Some(true),"0"=>Some(false),_=>None})}else{None};Json(json!({"savedNudgeEnabled":saved,"effectiveNudgeEnabled":eff,"restartRequired":saved!=eff,"available":saved.is_some()})).into_response()}
-#[derive(Deserialize)]#[serde(rename_all="camelCase",deny_unknown_fields)]struct PmPatch{nudge_enabled:bool}
-async fn pm_patch(Json(b):Json<PmPatch>)->Response{match crate::config::save_nudge_enabled(b.nudge_enabled){Ok(v)=>{let eff=std::env::var("BRIDGE_PM_NUDGE").ok().map(|x|x=="1");Json(json!({"savedNudgeEnabled":v,"effectiveNudgeEnabled":eff,"restartRequired":Some(v)!=eff,"available":true})).into_response()}Err(_)=>(StatusCode::BAD_REQUEST,Json(json!({"title":"invalid"}))).into_response()}}
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PmPatch {
+    nudge_enabled: bool,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct PmStatus {
+    available: bool,
+    saved_nudge_enabled: Option<bool>,
+    effective_nudge_enabled: Option<bool>,
+    runtime_state: String,
+    restart_required: Option<bool>,
+}
+
+fn pm_status(saved: Option<bool>, runtime: Option<&str>, nudge: Option<&str>, observed: bool) -> PmStatus {
+    // Boot flags describe the applied mode only when the runtime is observed.
+    // Never interpret a missing/invalid environment variable as false.
+    let (runtime_state, effective) = match (runtime, nudge, observed) {
+        (Some("0"), _, _) => ("off", None),
+        (Some("1"), Some("1"), true) => ("observed", Some(true)),
+        (Some("1"), Some("0"), true) => ("observed", Some(false)),
+        _ => ("unknown", None),
+    };
+    PmStatus {
+        available: saved.is_some(),
+        saved_nudge_enabled: saved,
+        effective_nudge_enabled: effective,
+        runtime_state: runtime_state.into(),
+        restart_required: saved.zip(effective).map(|(s, e)| s != e),
+    }
+}
+
+fn current_pm_status(st: &ApiState, saved: Option<bool>) -> PmStatus {
+    let runtime = std::env::var("BRIDGE_RUNTIME").ok();
+    let nudge = std::env::var("BRIDGE_PM_NUDGE").ok();
+    let now = crate::telemetry::now_ms();
+    let max_age = st.heartbeat_secs.saturating_mul(3000).min(i64::MAX as u64) as i64;
+    let observed = st.telemetry.as_ref().is_some_and(|t| {
+        let (_, _, _, _, counts, _, _, _) = t.snapshot(None);
+        counts.values().any(|c| c.patrol_rounds > 0 &&
+            c.last_observed_ms.is_some_and(|at| at <= now && now.saturating_sub(at) <= max_age))
+    });
+    pm_status(saved, runtime.as_deref(), nudge.as_deref(), observed)
+}
+
+fn pm_response(st: &ApiState, saved: Option<bool>) -> Response {
+    ([(header::CACHE_CONTROL, "no-store")], Json(current_pm_status(st, saved))).into_response()
+}
+
+#[utoipa::path(get, path="/api/v1/settings/pm", responses((status=200, body=PmStatus),(status=401, body=Problem),(status=503, body=Problem)))]
+async fn pm_get(State(st): State<ApiState>) -> Response {
+    let saved = tokio::task::spawn_blocking(crate::config::saved_nudge_enabled).await
+        .ok().and_then(Result::ok);
+    pm_response(&st, saved)
+}
+
+#[utoipa::path(patch, path="/api/v1/settings/pm", request_body=PmPatch, responses((status=200, body=PmStatus),(status=400, body=Problem),(status=401, body=Problem),(status=409, body=Problem),(status=503, body=Problem)))]
+async fn pm_patch(State(st): State<ApiState>, ApiJson(body): ApiJson<PmPatch>) -> Response {
+    let requested = body.nudge_enabled;
+    let result = tokio::task::spawn_blocking(move || {
+        crate::config::save_nudge_enabled(requested)?;
+        crate::config::saved_nudge_enabled()
+    }).await;
+    match result {
+        Ok(Ok(saved)) if saved == requested => pm_response(&st, Some(saved)),
+        Ok(Ok(_)) => problem(StatusCode::CONFLICT, "conflict", "PM configuration changed".into(), None),
+        Ok(Err(crate::config::ConfigError::Invalid(message))) if message == "configuration conflict" =>
+            problem(StatusCode::CONFLICT, "conflict", "PM configuration changed or busy".into(), None),
+        _ => problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "PM configuration could not be confirmed; reload before retrying".into(), None),
+    }
+}
+
+#[cfg(test)]
+mod pm_settings_tests {
+    use super::*;
+
+    #[test]
+    fn pm_mode_distinguishes_saved_effective_off_and_unknown() {
+        let status = pm_status(Some(false), Some("1"), Some("1"), true);
+        assert_eq!(status.effective_nudge_enabled, Some(true));
+        assert_eq!(status.restart_required, Some(true));
+        assert_eq!(pm_status(Some(false), Some("1"), Some("0"), true).restart_required, Some(false));
+        for (runtime, nudge, observed) in [
+            (Some("0"), Some("0"), true),
+            (Some("1"), Some("invalid"), true),
+            (Some("1"), Some("1"), false),
+            (None, Some("1"), true),
+        ] {
+            let s = pm_status(Some(false), runtime, nudge, observed);
+            assert_eq!(s.effective_nudge_enabled, None);
+            assert_eq!(s.restart_required, None);
+        }
+        assert!(!pm_status(None, Some("1"), Some("1"), true).available);
+        assert!(serde_json::from_str::<PmPatch>(r#"{"nudgeEnabled":true}"#).is_ok());
+        for bad in [r#"{"nudgeEnabled":"true"}"#, r#"{"nudgeEnabled":true,"runtimeEnabled":true}"#, "{}", "null"] {
+            assert!(serde_json::from_str::<PmPatch>(bad).is_err());
+        }
+    }
+}

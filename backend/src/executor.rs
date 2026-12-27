@@ -1,51 +1,166 @@
+//! Rust Shell Executor (Issue44 / A04-A05): controlled argv execution
+//! inside a registered project root. Reuses the V05 design: argv
+//! direct exec, allowlist, env_clear with controlled PATH/HOME,
+//! process-group timeout kill, concurrent bounded output drain.
+//! Trusted project directory, not a filesystem sandbox.
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
-fn search_dirs() -> Vec<PathBuf> {
-    let home = std::env::var("HOME").unwrap_or_default();
-    vec![
-        PathBuf::from(format!("{home}/.cargo/bin")),
-        PathBuf::from(format!("{home}/.nvm/versions/node/v24.18.0/bin")),
-        PathBuf::from("/opt/homebrew/bin"),
-        PathBuf::from("/usr/local/bin"),
-        PathBuf::from("/usr/bin"),
-        PathBuf::from("/bin"),
-        PathBuf::from("/usr/sbin"),
-    ]
+
+/// Per-stream retained output cap. Pipes keep draining past the cap
+/// so the child never deadlocks; excess is counted and flagged.
+pub const OUTPUT_CAP: usize = 64 * 1024;
+/// Finite concurrency; full load reports busy, never queues silently.
+pub const MAX_CONCURRENT: usize = 4;
+pub const MAX_TIMEOUT_SECS: u64 = 600;
+
+fn valid_home() -> Option<PathBuf> {
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    if home.is_absolute() && home.is_dir() {
+        Some(home)
+    } else {
+        None
+    }
 }
+
+fn search_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(home) = valid_home() {
+        dirs.push(home.join(".cargo/bin"));
+        // Discover installed Node versions instead of hardcoding one.
+        let nvm = home.join(".nvm/versions/node");
+        if let Ok(entries) = std::fs::read_dir(&nvm) {
+            let mut versions: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path().join("bin"))
+                .filter(|p| p.is_dir())
+                .collect();
+            versions.sort();
+            versions.reverse();
+            dirs.extend(versions);
+        }
+    }
+    for d in [
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+        "/usr/sbin",
+    ] {
+        dirs.push(PathBuf::from(d));
+    }
+    dirs.retain(|d| d.is_dir());
+    dirs.dedup();
+    dirs
+}
+
 fn resolve(prog: &str) -> Option<PathBuf> {
     for d in search_dirs() {
         let p = d.join(prog);
-        if p.exists() {
+        if p.is_file() {
             return Some(p);
         }
     }
     None
 }
+
 const ALLOW: &[&str] = &["echo", "git", "cargo", "node", "pwd", "ls", "sleep", "npm"];
-#[derive(Debug)]
-pub struct ExecResult {
-    pub exit_code: i32,
-    pub stdout: String,
-    pub stderr: String,
-    pub duration_ms: u64,
+
+pub fn allowed_commands() -> &'static [&'static str] {
+    ALLOW
 }
-pub async fn run(argv: &[String], timeout_secs: u64) -> Result<ExecResult, String> {
-    run_in(argv, timeout_secs, Path::new(".")).await
+
+/// Startup/call-time tool discovery: name -> absolute path if found.
+pub fn discover_tools() -> Vec<(&'static str, Option<PathBuf>)> {
+    ALLOW.iter().map(|name| (*name, resolve(name))).collect()
 }
-pub async fn run_in(argv: &[String], timeout_secs: u64, cwd: &Path) -> Result<ExecResult, String> {
+
+/// Validate argv against the allowlist and resolve the executable.
+/// Zero execution happens on any error here.
+pub fn validate(argv: &[String]) -> Result<PathBuf, String> {
     if argv.is_empty() {
         return Err("empty argv".into());
     }
     if argv[0].contains('/') {
-        return Err("path not allowed".into());
+        return Err("command path not allowed".into());
     }
     if !ALLOW.contains(&argv[0].as_str()) {
-        return Err(format!("not allowed: {}", argv[0]));
+        return Err(format!("command not allowed: {}", argv[0]));
     }
-    let exe = resolve(&argv[0]).ok_or("not found")?;
-    let cwd = cwd.canonicalize().map_err(|e| e.to_string())?;
+    resolve(&argv[0]).ok_or_else(|| format!("tool not found: {}", argv[0]))
+}
+
+#[derive(Debug, Clone)]
+pub struct ExecResult {
+    /// succeeded | failed | timed_out | spawn_failed | unknown
+    pub status: String,
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
+    pub duration_ms: u64,
+}
+
+async fn drain<R: tokio::io::AsyncRead + Unpin>(mut reader: R) -> (Vec<u8>, bool) {
+    let mut kept: Vec<u8> = Vec::new();
+    let mut truncated = false;
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if kept.len() < OUTPUT_CAP {
+                    let take = (OUTPUT_CAP - kept.len()).min(n);
+                    kept.extend_from_slice(&buf[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+        }
+    }
+    (kept, truncated)
+}
+
+unsafe fn libc_kill(pgid: i32) {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    kill(pgid, 9);
+}
+
+pub async fn run(argv: &[String], timeout_secs: u64) -> Result<ExecResult, String> {
+    run_in(argv, timeout_secs, Path::new(".")).await
+}
+
+pub async fn run_in(argv: &[String], timeout_secs: u64, cwd: &Path) -> Result<ExecResult, String> {
+    run_in_cancellable(argv, timeout_secs, cwd, None).await
+}
+
+/// Execute with a finite timeout and optional shutdown cancellation.
+/// Timeout/shutdown kills the whole process group and waits for the
+/// child to be reaped; pipe drain is bounded. Validation failures
+/// return Err before any spawn; spawn failure is a terminal result.
+pub async fn run_in_cancellable(
+    argv: &[String],
+    timeout_secs: u64,
+    cwd: &Path,
+    shutdown: Option<tokio_util::sync::CancellationToken>,
+) -> Result<ExecResult, String> {
+    let exe = validate(argv)?;
+    let cwd = cwd
+        .canonicalize()
+        .map_err(|e| format!("project root invalid: {e}"))?;
+    if !cwd.is_dir() {
+        return Err("project root not a directory".into());
+    }
     let start = std::time::Instant::now();
     let mut cmd = Command::new(&exe);
     cmd.args(&argv[1..])
@@ -59,37 +174,117 @@ pub async fn run_in(argv: &[String], timeout_secs: u64, cwd: &Path) -> Result<Ex
                 .collect::<Vec<_>>()
                 .join(":"),
         )
-        .env("HOME", std::env::var("HOME").unwrap_or_default())
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(home) = valid_home() {
+        cmd.env("HOME", home);
+    }
     #[cfg(unix)]
     cmd.process_group(0);
-    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return Ok(ExecResult {
+                status: "spawn_failed".into(),
+                exit_code: None,
+                signal: None,
+                stdout: String::new(),
+                stderr: format!("spawn failed: {e}"),
+                stdout_truncated: false,
+                stderr_truncated: false,
+                duration_ms: start.elapsed().as_millis() as u64,
+            });
+        }
+    };
     let pid = child.id().map(|v| v as i32).filter(|v| *v > 1);
-    match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output()).await {
-        Ok(Ok(o)) => Ok(ExecResult {
-            exit_code: o.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
-            duration_ms: start.elapsed().as_millis() as u64,
-        }),
-        Ok(Err(e)) => Err(e.to_string()),
-        Err(_) => {
+    let out_task = child.stdout.take().map(|r| tokio::spawn(drain(r)));
+    let err_task = child.stderr.take().map(|r| tokio::spawn(drain(r)));
+    let deadline = Duration::from_secs(timeout_secs.max(1));
+    enum Outcome {
+        Exited(std::io::Result<std::process::ExitStatus>),
+        TimedOut,
+        Shutdown,
+    }
+    let outcome = match &shutdown {
+        Some(token) => {
+            tokio::select! {
+                r = tokio::time::timeout(deadline, child.wait()) => match r {
+                    Ok(r) => Outcome::Exited(r),
+                    Err(_) => Outcome::TimedOut,
+                },
+                _ = token.cancelled() => Outcome::Shutdown,
+            }
+        }
+        None => match tokio::time::timeout(deadline, child.wait()).await {
+            Ok(r) => Outcome::Exited(r),
+            Err(_) => Outcome::TimedOut,
+        },
+    };
+    let (status, exit_code, signal) = match outcome {
+        Outcome::Exited(Ok(st)) => {
+            #[cfg(unix)]
+            let signal = {
+                use std::os::unix::process::ExitStatusExt;
+                st.signal()
+            };
+            #[cfg(not(unix))]
+            let signal = None;
+            (
+                if st.success() { "succeeded" } else { "failed" }.to_string(),
+                st.code(),
+                signal,
+            )
+        }
+        Outcome::Exited(Err(_)) => ("unknown".to_string(), None, None),
+        Outcome::TimedOut | Outcome::Shutdown => {
             if let Some(pid) = pid {
                 unsafe {
                     libc_kill(-pid);
                 }
             }
-            Err("timeout".into())
+            // Reap the child; bounded so a stuck wait cannot hang PM.
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            (
+                if matches!(outcome, Outcome::TimedOut) {
+                    "timed_out"
+                } else {
+                    "unknown"
+                }
+                .to_string(),
+                None,
+                None,
+            )
         }
-    }
+    };
+    let collect = |task: Option<tokio::task::JoinHandle<(Vec<u8>, bool)>>| async move {
+        match task {
+            Some(mut t) => {
+                match tokio::time::timeout(Duration::from_secs(2), &mut t).await {
+                    Ok(Ok(v)) => v,
+                    _ => {
+                        t.abort();
+                        (Vec::new(), true)
+                    }
+                }
+            }
+            None => (Vec::new(), false),
+        }
+    };
+    let (out, out_trunc) = collect(out_task).await;
+    let (err, err_trunc) = collect(err_task).await;
+    Ok(ExecResult {
+        status,
+        exit_code,
+        signal,
+        stdout: String::from_utf8_lossy(&out).into_owned(),
+        stderr: String::from_utf8_lossy(&err).into_owned(),
+        stdout_truncated: out_trunc,
+        stderr_truncated: err_trunc,
+        duration_ms: start.elapsed().as_millis() as u64,
+    })
 }
-unsafe fn libc_kill(pgid: i32) {
-    extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
-    }
-    kill(pgid, 9);
-}
+
 pub async fn agent_run(
     factory: &crate::factory::Factory,
     project_id: &str,
@@ -102,6 +297,56 @@ pub async fn agent_run(
         .map_err(|e| e.to_string())?;
     run_in(argv, timeout_secs, Path::new(&p.root)).await
 }
+
+/// Shared execution gate: finite concurrency plus shutdown state.
+/// Owned by ApiState; main wires the existing shutdown token in.
+pub struct ShellService {
+    semaphore: std::sync::Arc<tokio::sync::Semaphore>,
+    accepting: AtomicBool,
+    pub shutdown: tokio_util::sync::CancellationToken,
+}
+
+impl ShellService {
+    pub fn new() -> Self {
+        Self::with_token(tokio_util::sync::CancellationToken::new())
+    }
+    pub fn with_token(shutdown: tokio_util::sync::CancellationToken) -> Self {
+        Self {
+            semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT)),
+            accepting: AtomicBool::new(true),
+            shutdown,
+        }
+    }
+    pub fn accepting(&self) -> bool {
+        self.accepting.load(Ordering::SeqCst) && !self.shutdown.is_cancelled()
+    }
+    pub fn try_acquire(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.semaphore.clone().try_acquire_owned().ok()
+    }
+    pub fn running(&self) -> usize {
+        MAX_CONCURRENT - self.semaphore.available_permits()
+    }
+    /// Stop accepting and wait (bounded) for in-flight executions to
+    /// land their results before the Factory closes.
+    pub async fn drain(&self, bound: Duration) {
+        self.accepting.store(false, Ordering::SeqCst);
+        let sem = self.semaphore.clone();
+        let _ = tokio::time::timeout(bound, async move {
+            let _permits = sem
+                .acquire_many(MAX_CONCURRENT as u32)
+                .await
+                .expect("semaphore open");
+        })
+        .await;
+    }
+}
+
+impl Default for ShellService {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,11 +354,14 @@ mod tests {
     async fn runs_echo() {
         let r = run(&["echo".into(), "hi".into()], 5).await.unwrap();
         assert!(r.stdout.contains("hi"));
+        assert_eq!(r.status, "succeeded");
+        assert_eq!(r.exit_code, Some(0));
     }
     #[tokio::test]
     async fn whitelist_rejects() {
         assert!(run(&["rm".into()], 5).await.is_err());
         assert!(run(&["/bin/echo".into()], 5).await.is_err());
+        assert!(validate(&["sh".into(), "-c".into(), "echo hi".into()]).is_err());
     }
     #[tokio::test]
     async fn cwd_applied() {
@@ -122,7 +370,42 @@ mod tests {
     }
     #[tokio::test]
     async fn timeout_kills() {
-        let r = run(&["sleep".into(), "5".into()], 1).await;
-        assert!(r.is_err());
+        let r = run(&["sleep".into(), "5".into()], 1).await.unwrap();
+        assert_eq!(r.status, "timed_out");
+        assert_eq!(r.exit_code, None);
+        assert!(r.duration_ms < 4000);
+    }
+    #[tokio::test]
+    async fn nonzero_exit_is_real() {
+        let r = run(
+            &["node".into(), "-e".into(), "process.exit(7)".into()],
+            5,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.status, "failed");
+        assert_eq!(r.exit_code, Some(7));
+    }
+    #[tokio::test]
+    async fn large_output_truncates_without_deadlock() {
+        let script = "process.stdout.write('x'.repeat(300000));process.stderr.write('y'.repeat(300000))";
+        let r = run(&["node".into(), "-e".into(), script.into()], 10)
+            .await
+            .unwrap();
+        assert_eq!(r.status, "succeeded");
+        assert_eq!(r.stdout.len(), OUTPUT_CAP);
+        assert_eq!(r.stderr.len(), OUTPUT_CAP);
+        assert!(r.stdout_truncated && r.stderr_truncated);
+    }
+    #[test]
+    fn tools_discovered_without_hardcoded_node_version() {
+        let tools = discover_tools();
+        assert_eq!(tools.len(), ALLOW.len());
+        for (name, path) in &tools {
+            if let Some(p) = path {
+                assert!(p.is_absolute(), "{name}");
+            }
+        }
+        assert!(tools.iter().any(|(n, p)| *n == "git" && p.is_some()));
     }
 }

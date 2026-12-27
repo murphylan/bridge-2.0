@@ -34,6 +34,7 @@ async fn serve(factory: Option<Factory>, token: Option<String>) -> u16 {
                 heartbeat_secs: 5,
                 system: None,
                 channel: Default::default(),
+                shell: Default::default(),
                 runtime: None,
             }),
         )

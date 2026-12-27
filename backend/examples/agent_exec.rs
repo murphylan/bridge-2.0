@@ -19,6 +19,6 @@ async fn main() {
     ] {
         let a: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
         let r = agent_run(&f, "bridge-2", &a, 30).await.unwrap();
-        println!("{} {} {}", a[0], r.exit_code, r.stdout.trim());
+        println!("{} {} {:?} {}", a[0], r.status, r.exit_code, r.stdout.trim());
     }
 }

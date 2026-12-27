@@ -341,6 +341,59 @@ fn nonempty(v: &str, field: &str) -> Result<(), FactoryError> {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ShellExecution {
+    pub request_id: String,
+    pub project_id: String,
+    pub argv: Vec<String>,
+    pub timeout_secs: i64,
+    pub target: String,
+    pub status: String,
+    pub exit_code: Option<i64>,
+    pub signal: Option<i64>,
+    pub stdout: String,
+    pub stderr: String,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
+    pub duration_ms: Option<i64>,
+    pub notify_status: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub finished_at: Option<String>,
+}
+
+pub enum ShellClaim {
+    Claimed(ShellExecution),
+    Existing(ShellExecution),
+    Conflict,
+}
+
+const SHELL_COLS: &str = "request_id,project_id,argv_json,timeout_secs,target,status,exit_code,signal,stdout,stderr,stdout_truncated,stderr_truncated,duration_ms,notify_status,created_at,updated_at,finished_at";
+fn shell_from_row(r: &sqlx::sqlite::SqliteRow) -> Result<ShellExecution, FactoryError> {
+    let argv_json: String = r.try_get("argv_json").map_err(db_err)?;
+    Ok(ShellExecution {
+        request_id: r.try_get("request_id").map_err(db_err)?,
+        project_id: r.try_get("project_id").map_err(db_err)?,
+        argv: serde_json::from_str(&argv_json)
+            .map_err(|e| FactoryError::Internal(format!("argv_json: {e}")))?,
+        timeout_secs: r.try_get("timeout_secs").map_err(db_err)?,
+        target: r.try_get("target").map_err(db_err)?,
+        status: r.try_get("status").map_err(db_err)?,
+        exit_code: r.try_get("exit_code").map_err(db_err)?,
+        signal: r.try_get("signal").map_err(db_err)?,
+        stdout: r.try_get("stdout").map_err(db_err)?,
+        stderr: r.try_get("stderr").map_err(db_err)?,
+        stdout_truncated: r.try_get::<i64, _>("stdout_truncated").map_err(db_err)? != 0,
+        stderr_truncated: r.try_get::<i64, _>("stderr_truncated").map_err(db_err)? != 0,
+        duration_ms: r.try_get("duration_ms").map_err(db_err)?,
+        notify_status: r.try_get("notify_status").map_err(db_err)?,
+        created_at: r.try_get("created_at").map_err(db_err)?,
+        updated_at: r.try_get("updated_at").map_err(db_err)?,
+        finished_at: r.try_get("finished_at").map_err(db_err)?,
+    })
+}
+
 #[derive(Clone)]
 pub struct Factory {
     pool: SqlitePool,
@@ -895,5 +948,154 @@ impl Factory {
             "SELECT t.id FROM tasks t WHERE t.project_id=? AND t.status='Pending' AND EXISTS (SELECT 1 FROM task_checks c WHERE c.task_id=t.id AND c.kind='DoR') AND NOT EXISTS (SELECT 1 FROM task_checks c WHERE c.task_id=t.id AND c.kind='DoR' AND c.result<>'Pass') ORDER BY t.priority DESC, t.created_at ASC, t.id ASC LIMIT 1")
             .bind(project_id).fetch_optional(&self.pool).await.map_err(db_err)?;
         Ok(id)
+    }
+    /// Atomically claim a shell execution by requestId. Same ID +
+    /// same identity returns the existing record (never re-runs);
+    /// same ID + different identity is a conflict. Storage failure
+    /// fails closed before any spawn.
+    pub async fn claim_shell_execution(
+        &self,
+        request_id: &str,
+        project_id: &str,
+        argv: &[String],
+        timeout_secs: i64,
+        target: &str,
+    ) -> Result<ShellClaim, FactoryError> {
+        let argv_json = serde_json::to_string(argv)
+            .map_err(|e| FactoryError::Internal(e.to_string()))?;
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let now = now_tx(&mut tx).await?;
+        let inserted = sqlx::query(
+            "INSERT INTO shell_executions(request_id,project_id,argv_json,timeout_secs,target,status,created_at,updated_at) VALUES(?,?,?,?,?,'running',?,?) ON CONFLICT(request_id) DO NOTHING",
+        )
+        .bind(request_id)
+        .bind(project_id)
+        .bind(&argv_json)
+        .bind(timeout_secs)
+        .bind(target)
+        .bind(&now)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let row = sqlx::query(&format!(
+            "SELECT {SHELL_COLS} FROM shell_executions WHERE request_id=?"
+        ))
+        .bind(request_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        let existing = shell_from_row(&row)?;
+        if inserted.rows_affected() == 1 {
+            return Ok(ShellClaim::Claimed(existing));
+        }
+        if existing.project_id == project_id
+            && existing.argv == argv
+            && existing.timeout_secs == timeout_secs
+            && existing.target == target
+        {
+            Ok(ShellClaim::Existing(existing))
+        } else {
+            Ok(ShellClaim::Conflict)
+        }
+    }
+    pub async fn shell_execution(
+        &self,
+        request_id: &str,
+    ) -> Result<Option<ShellExecution>, FactoryError> {
+        let row = sqlx::query(&format!(
+            "SELECT {SHELL_COLS} FROM shell_executions WHERE request_id=?"
+        ))
+        .bind(request_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        row.as_ref().map(shell_from_row).transpose()
+    }
+    /// Persist the terminal result. Only a running row transitions;
+    /// a write failure is reported, never disguised as success.
+    pub async fn finish_shell_execution(
+        &self,
+        request_id: &str,
+        result: &crate::executor::ExecResult,
+    ) -> Result<(), FactoryError> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let now = now_tx(&mut tx).await?;
+        let r = sqlx::query(
+            "UPDATE shell_executions SET status=?,exit_code=?,signal=?,stdout=?,stderr=?,stdout_truncated=?,stderr_truncated=?,duration_ms=?,updated_at=?,finished_at=? WHERE request_id=? AND status='running'",
+        )
+        .bind(&result.status)
+        .bind(result.exit_code.map(|v| v as i64))
+        .bind(result.signal.map(|v| v as i64))
+        .bind(&result.stdout)
+        .bind(&result.stderr)
+        .bind(result.stdout_truncated as i64)
+        .bind(result.stderr_truncated as i64)
+        .bind(result.duration_ms as i64)
+        .bind(&now)
+        .bind(&now)
+        .bind(request_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if r.rows_affected() != 1 {
+            return Err(FactoryError::Conflict {
+                detail: format!("shell execution not running: {request_id}"),
+                current_revision: None,
+                conflicting_id: Some(request_id.into()),
+            });
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(())
+    }
+    pub async fn set_shell_notify(
+        &self,
+        request_id: &str,
+        notify_status: &str,
+    ) -> Result<(), FactoryError> {
+        sqlx::query(
+            "UPDATE shell_executions SET notify_status=?,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE request_id=?",
+        )
+        .bind(notify_status)
+        .bind(request_id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+    /// Restart recovery: executions left running by a previous
+    /// process become unknown and are never re-run automatically.
+    pub async fn recover_shell_executions(&self) -> Result<u64, FactoryError> {
+        let r = sqlx::query(
+            "UPDATE shell_executions SET status='unknown',notify_status='unavailable',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),finished_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE status='running'",
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(r.rows_affected())
+    }
+    /// (total, running, latest) for the factory snapshot.
+    pub async fn shell_snapshot(
+        &self,
+    ) -> Result<(i64, i64, Option<ShellExecution>), FactoryError> {
+        let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM shell_executions")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(db_err)?;
+        let running: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM shell_executions WHERE status='running'",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)?;
+        let row = sqlx::query(&format!(
+            "SELECT {SHELL_COLS} FROM shell_executions ORDER BY created_at DESC, request_id DESC LIMIT 1"
+        ))
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        let latest = row.as_ref().map(shell_from_row).transpose()?;
+        Ok((total, running, latest))
     }
 }

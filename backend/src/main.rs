@@ -56,15 +56,19 @@ async fn main() -> ExitCode {
     let hb = std::sync::Arc::new(h);
     // Task API: same backend, loopback only; failure is degraded,
     // communication runtime below stays independent.
+    let telemetry = bridge_backend::telemetry::Telemetry::new();
+    bridge_backend::telemetry::init(telemetry.clone());
     let factory =
         match tokio::time::timeout(Duration::from_secs(5), Factory::open(&c.data_dir)).await {
             Ok(Ok(f)) => Some(f),
-            Ok(Err(e)) => {
-                eprintln!("task api degraded: factory open failed: {e}");
+            Ok(Err(_)) => {
+                eprintln!("task api degraded: factory open failed");
+                telemetry.alert("degraded:factory", Some("factory_open_failed"));
                 None
             }
             Err(_) => {
                 eprintln!("task api degraded: factory open timed out");
+                telemetry.alert("degraded:factory", Some("factory_open_timeout"));
                 None
             }
         };
@@ -77,10 +81,9 @@ async fn main() -> ExitCode {
                 eprintln!("shell executions recovered as unknown: {n}")
             }
             Ok(_) => {}
-            Err(e) => {
-                // Fail closed: no new shell executions until the
-                // store is trustworthy again. GET stays available.
-                eprintln!("shell execution recovery failed, shell closed: {e}");
+            Err(_) => {
+                eprintln!("shell execution recovery failed, shell closed");
+                telemetry.alert("degraded:shell", Some("shell_recovery_failed"));
                 shell.close();
             }
         }
@@ -89,10 +92,8 @@ async fn main() -> ExitCode {
     let channel_slot: std::sync::Arc<
         std::sync::RwLock<Option<std::sync::Arc<Channel>>>,
     > = Default::default();
-    let telemetry = bridge_backend::telemetry::Telemetry::new();
-    bridge_backend::telemetry::init(telemetry.clone());
     let api_state = ApiState {
-        telemetry: Some(telemetry),
+        telemetry: Some(telemetry.clone()),
         heartbeat: Some(hb.clone()),
         heartbeat_secs: c.heartbeat_secs,
         system: Some(std::sync::Arc::new(
@@ -109,15 +110,24 @@ async fn main() -> ExitCode {
     };
     let api_token = runtime_token.clone();
     let api_port = c.api_port;
+    let api_telemetry = telemetry.clone();
     let api_handle = tokio::spawn(async move {
         match tokio::net::TcpListener::bind(("127.0.0.1", api_port)).await {
             Ok(listener) => {
                 eprintln!("task api listening 127.0.0.1:{api_port}");
-                let _ = axum::serve(listener, router(api_state))
+                if axum::serve(listener, router(api_state))
                     .with_graceful_shutdown(async move { api_token.cancelled().await })
-                    .await;
+                    .await
+                    .is_err()
+                {
+                    eprintln!("task api degraded: serve failed");
+                    api_telemetry.alert("degraded:api", Some("api_serve_failed"));
+                }
             }
-            Err(e) => eprintln!("task api degraded: bind {api_port} failed: {e}"),
+            Err(_) => {
+                eprintln!("task api degraded: bind failed");
+                api_telemetry.alert("degraded:api", Some("api_bind_failed"));
+            }
         }
     });
     let mut runtime_handle = None;
@@ -141,16 +151,19 @@ async fn main() -> ExitCode {
             Ok(t) if !t.trim().is_empty() => Some(t),
             _ => {
                 eprintln!("runtime degraded: nats credential missing or invalid; PM/Channel not started");
+                telemetry.alert("degraded:nats_credential", Some("credential_invalid"));
                 None
             }
         };
         let token = runtime_token.clone();
         let rt = runtime.clone();
         let slot = channel_slot.clone();
+        let rt_telemetry = telemetry.clone();
         if let Some(nats_token) = nats_token {
         runtime_handle = Some(tokio::spawn(async move {
             let gpt = std::sync::Arc::new(GptAdapter::from_env());
             let muse = std::sync::Arc::new(MuseAdapter::from_env());
+            let mut channel_alerted = false;
             loop {
                 let connected = tokio::select! {
                     _ = token.cancelled() => break,
@@ -158,14 +171,23 @@ async fn main() -> ExitCode {
                 };
                 match connected {
                     Ok(ch) => {
+                        if channel_alerted {
+                            rt_telemetry.alert("degraded:channel", None);
+                            channel_alerted = false;
+                        }
                         let ch = std::sync::Arc::new(ch);
                         *slot.write().expect("channel slot") = Some(ch.clone());
                         rt.run_ticks(&hb, &gpt, &muse, &ch, 0, heartbeat_ms, token, data_dir)
                             .await;
                         break;
                     }
-                    Err(e) => {
-                        eprintln!("runtime degraded: channel connect failed url={url} reason={e}");
+                    Err(_) => {
+                        if !channel_alerted {
+                            eprintln!("runtime degraded: channel connect failed");
+                            rt_telemetry
+                                .alert("degraded:channel", Some("channel_connect_failed"));
+                            channel_alerted = true;
+                        }
                         tokio::select! {
                             _ = token.cancelled() => break,
                             _ = tokio::time::sleep(Duration::from_millis(heartbeat_ms)) => {}
@@ -181,7 +203,11 @@ async fn main() -> ExitCode {
         signal = interrupt.recv() => signal.is_some(),
     };
     runtime_token.cancel();
-    let _ = tokio::time::timeout(Duration::from_secs(10), api_handle).await;
+    match tokio::time::timeout(Duration::from_secs(10), api_handle).await {
+        Err(_) => eprintln!("shutdown degraded: api join timed out"),
+        Ok(Err(_)) => eprintln!("shutdown degraded: api join failed"),
+        Ok(Ok(())) => {}
+    }
     // In-flight shell executions are killed via the shared token;
     // give them a bounded window to land results before DB close.
     shell.drain(Duration::from_secs(10)).await;
@@ -191,7 +217,11 @@ async fn main() -> ExitCode {
     if let Some(handle) = runtime_handle {
         // Cancel new ticks; run_ticks joins its four child tasks
         // after in-flight bounded sends actually exit.
-        let _ = tokio::time::timeout(Duration::from_secs(45), handle).await;
+        match tokio::time::timeout(Duration::from_secs(45), handle).await {
+            Err(_) => eprintln!("shutdown degraded: runtime join timed out"),
+            Ok(Err(_)) => eprintln!("shutdown degraded: runtime join failed"),
+            Ok(Ok(())) => {}
+        }
     }
     let shutdown = match std::sync::Arc::try_unwrap(hb) {
         Ok(mut h) => h.shutdown().await,

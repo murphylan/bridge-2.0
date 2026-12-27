@@ -288,3 +288,28 @@ Muse 报告 scanner 静态库存在，但没有 set_value/press 符号。核对1
 2.0 NativeAx::set_value(handle, body)：由现有 scanner snapshot_element(handle,0) 取编辑器，创建 CFString(AXValue)及CFString(body)，调用系统 AXUIElementSetAttributeValue 一次；任何 null/构造失败返回前置拒绝或按实际阶段不确定。NativeAx::press(handle)：从最后有效 snapshot 取 index1，创建 CFString(AXPress)，由 send_message 先标记已尝试再调用系统 AXUIElementPerformAction 一次。这里的 AXValue 写入和 AXPress 方法由2.0专用 Rust sender 实现；不复制1.0源码、不创建键盘事件、不抢焦点、不新增桥接层或导出符号。FFI声明受 macOS cfg 保护，保留前置安全校验、快照句柄和资源生命周期；用原初始 handle 检查同窗口及最后一次有效 handle 校验按键，防止使用过期元素。
 
 构建实施：既有已验证 scanner 静态库（通常 libbridge_ax_scan.a）作为本地 build 输入，cargo build.rs 在 macOS 且明确启用 native sender 构建时链接库及 Cocoa、ApplicationServices、CoreFoundation framework；保持本地构建输入明确、绝对、可复核，不把私有机器路径/1.0源码提交公开仓库。不要要求 scanner 提供 bridge_ax_set_value 或 bridge_ax_press。Rust 代码直接声明上述系统 ABI，不重编原生扫描器、不修改生产安装。先用 nm 核对 scanner 6组 ABI，验证系统链接和专用 sender 一次实际只读扫描（不得向生产会话写入）；构建或TCC仍失败时保留具体首条错误，GPT裁决。之后继续原同一 PR35，完成全量实现及隔离验证。这不是对未知消息重发或放松门禁的授权。
+
+## 3.9.7 BRIDGE-2-0107 完整产品验收及文档归档 — 方法级冻结（2026-12-27，GPT）
+
+### 3.9.7.1 基线及边界
+代码候选基线 `6280b17837a751b25b44aff44a8abf85870d028a`（PR48 已实际合并），复用 §3.9 M01–M05/N01–N03/G01–G05、Issue39 A01–A13/B/C、QUALITY、F02及 F01 §15。Muse 上报26项24完成、0106已结项、0018/0107未完成、GPT方向Unknown9、Web unmanaged/degraded；这不是对所有真实验收的独立证明。PR46部署与PR47/48实际现场版本分别回读，不将Git合并视为同一运行版本；PR48 I01–I04之前缺证，核对0106实际checks/已有证据，缺失时明确而非虚构PASS。0107不是新功能任务，不重复已完成Shell/UI/任务系统，不改main/1.0，不新增服务、测试框架、并行账本或复杂验收机制。24h延后按现有Murphy裁决保留未验证，正式发布/最终Tag另获授权；未完成必过项不能通过任务状态、旧版本截图或测试数量替代。
+
+### 3.9.7.2 五组最小对账与验收（复用既有方法，先只读）
+| 组 | 方法、权威证据、出口 |
+|---|---|
+| R01 BASELINE_AND_TASKS | 实际Git HEAD/tag/PR合并、运行Backend/NATS/Web及AX sender/scanner二进制和构建的身份/哈希、监听PID归属、正式CLI/config/环境完整性（含BRIDGE_MUSE_CLI_CMD与PM_PAUSE_FILE）、唯一发送锁、1.0未向当前会话发送；只读API/SQLite/NATS与Web对账，核对26项正式ID、当前0107、0018及0106证据、已完成任务对应真实PR/交付，缺DoR/DoD如实标识，不盲补PASS。不重复创建任务、伪造PID、暴露token或用ps-eww重建环境。证据按精确版本/范围标注，未部署代码不算生产已验收。 |
+| R02 COMMUNICATION_AND_ISSUES | 先只读拆分 GPT方向Unknown9 是当前进程累计尝试/终态隔离计数，还是尚未闭环的消息/在途阻塞；按实际target、correlationId/streamSeq、脱敏reason、持久状态、current pending/ackPending、最近正常Delivered+brokerACK、当前草稿占用及巡检结果对账，不把Unknown计作送达、不自动重发或清草稿/队列。Issue33已有PR35/36，不重做；先核对部署专用sender/实际hash、现有G01–G05与N01–N03证据；新一次唯一编号合法双向正常消息作为必要健康证据，只有确知安全窗口/无冲突时发送，不能用人工转发冒充自动通信。未知已隔离不必清零；未闭环且持续增长/队头阻塞/疑似丢失先定位真实首个断点。证据足以覆盖Issue33现行DoD才提关闭。旧历史Unknown不重复测试、不恢复1.0、不得裁撤安全等待。 |
+| R03 REQUIREMENTS_AND_0018 | 逐条核查Issue39：A01 PR38/47、A02 PR41、A03 PR43、A04/05 PR45、A08 PR48等已合并只补真实交付缺证，不重复开发；A06实际源码Patrol仍使用seen内存基线、Channel::publish_from未见稳定消息ID，A07实际launch_cmd NATS只loopback/JetStream、Config managed_nats_port未见鉴权，均保持待核查而非已修复。仅以既有冻结F02/架构及隔离证据确定实际缺口，真实阻塞/安全不符在现有任务下独立最小修复PR或用户裁决，不擅创新架构；A09保留F01 §15明确证据边界、A10/A11日志/错误脱敏及接口契约按原设计实读核查、A12是否开放间隔由用户裁决、A13查已完成说明，逐条记录已满足/确缺/明确延后/待裁决及证据。0018按M01–M05复用同口径历史证据，三项连续真实交付、N01积压恢复、实际跨会话/账号、独立Web恢复、数据回退、质量与稳定性缺什么只补什么；此前需要Murphy手工转发的场景不可登记为自动连续通过。未经授权不切换账号或进行破坏性故障注入。 |
+| R04 MANAGED_WEB_RECOVERY | 依§3.9.7.3受控窗口只恢复Web正式托管，保存现有Backend/NATS正常生产；完成后回读CLI三服务、端口、身份、构建版本、真实API/页面、同一存续Backend/NATS及双向通信；失败立即回退Web，明确degraded，不假造running。若两个通信服务无法证明CLI可识别健康状态，不执行该恢复路径，不自行扩大为整套重启，另报首个阻塞给Murphy。 |
+| R05 RELEASE_AND_ARCHIVE | 现有QUALITY正式发布全量cargo test、Web tsc/build、实际覆盖率/时长/有效用例数；覆盖率与必要测试阈值按原规范，缺工具/证据如实报告，不降低标准、不为数字新增冗余测试。利用原README、设计Markdown/SVG、正式设计说明汇总归档，标记被新裁决替代的旧设计，不修改已冻结事实、不恢复已取消需求；Word/PDF若原约定尚未交付，由GPT负责设计文档归档，Muse提供真实证据。Issue39逐项回填真实结论，Issue33及其他未闭环项按证据决定关闭或保留，PR2如仍为main旧分支则不要擅合。0107与0018分别更新真实DoR/DoD，必须项只在PASS或Murphy明确允许延期且记录限制时做相应裁决；24h保留明确延期，不声称已通过。最终发布版本/Tag经Murphy授权后才创建，绝不改main。 |
+
+### 3.9.7.3 生产Web恢复专用窗口（候选最长10分钟，须Murphy明确授权）
+实际实读 `backend/src/bin/bridge.rs`：start_inner 先preflight，逐个服务检查 state，已托管St::Running且ready则initial=false（不重启），St::Stopped才启动；unmanaged/unknown/degraded会拒绝。失败回滚仅本次started进程。stop_inner对unmanaged拒绝，restart执行全套stop/start。因此本次优先 **正式start补启动已停止的Web**，而非整套restart。以下步骤冻结为执行计划，不等于已获停服授权；预检、构建、证据检查在窗口外，无需停服务。
+
+- 窗口前：Muse实测目前Web实际PID、可执行文件/启动时间/父子进程/监听13200、当前候选build及启动入口、完整可信配置与回退命令；确定旧Web为本次自有预览/部署进程，非用户其他应用；确认Backend/NATS均由正式CLI识别Running且独立ready，并保存实际PID/启动时间和同一配置指纹，通信无新增持续阻塞；若仅有HTTP200不能代替CLI归属。确认新Web构建、Token/端口配置、旧Web可用回退产物可用；不打印密钥、不手造管理记录/锁、不覆盖状态目录。未满足任一项先报告，不申请冒险停服。
+- 0–2分钟：获准后复核身份不变、唯一实例，使用原已知Web启动/管理入口优雅停止且仅停止准确验证的自有Web（如无正式管理记录，仅按准确原进程身份执行受控SIGTERM，等待listener消失；不得使用pkill或按端口盲杀），核对原Backend/NATS PID和巡检不变。若无法证明进程归属或不能安全停止则退出并报告。
+- 2–7分钟：走统一正式 `bridge start`（不restart，不改环境参数，不创建第二个Backend/NATS）；验证仅补起Web，CLI三项Running且端口/身份/构建一致，13200实际页面、snapshot真实26项和当前0107、Settings可读、正常业务继续；以一组合法唯一双向消息和独立ACK验证或同窗口实际自然通信证据验证，Unknown历史不得因Web更换变化为虚假成功。若start拒绝、错误启动其他服务、原通信服务PID变化、Web页面配置/身份不匹配、出现新持续通信错误，立即停止进一步动作并进入回退。
+- 7–10分钟：预留至少3分钟回退或确认；失败则按原可信Web入口恢复原有效Web（保持原Backend/NATS与数据，必要时报仍为unmanaged），CLI如实显示管理状态。不得为追求全绿反复启动、清队列、删除状态、覆盖SQLite/NATS、重放或修改1.0。超时/不可安全恢复即报告唯一阻塞与实际状态，优先保持通信，不能保证必在10分钟完成。窗口结果回报精确开始/结束时间、前后PID/版本、CLI状态、HTTP及真实通信结果/回退情况；仅授权一次Web-only窗口，不含全套Backend/NATS重启、账号切换或Tag发布。
+- 通过后按原M05记录稳定性检查；30分钟/4小时/24小时若尚未实测，按原裁决逐项注明，不使用10分钟窗口冒充长期验证。其余真实跨账号/生产全栈切换如需另开授权窗口，由已确认需求和首个真实缺口决定，不擅自扩展。
+
+0107执行顺序：R01/R02只读预检与R03证据汇总（先做），具备条件再请求上述一次Web恢复授权；R04后R05收尾。现有已知漏洞/真实缺口优先解决，未获授权的必须项保留明确阻塞；Muse不自行关闭Issue或修改产品设计，GPT负责审查证据、正式归档及最终裁决。

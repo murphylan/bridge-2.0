@@ -102,6 +102,14 @@
 .factory .drawer label{display:flex;align-items:center;gap:8px;cursor:pointer}
 .factory .drawer .rt-TextAreaRoot{width:100%}
 .factory .drawer code{color:#7dd3fc}
+.factory .drawer .md{line-height:1.65;color:#c4d4e8;overflow-wrap:anywhere;font-weight:400}
+.factory .drawer .md p{white-space:normal;margin:.45em 0}
+.factory .drawer .md h4,.factory .drawer .md h5,.factory .drawer h4{font-weight:400;color:#e8f2fc;margin:1em 0 .4em}
+.factory .drawer .md ul,.factory .drawer .md ol{margin:.4em 0;padding-left:1.3em}
+.factory .drawer .md pre{background:#081426;border:1px solid var(--line);border-radius:8px;padding:.7em;overflow-x:auto;font-weight:400}
+.factory .drawer .md blockquote{border-left:3px solid var(--line);margin:.5em 0;padding-left:.8em;color:#aec1d9}
+.factory .drawer .md a{color:#7dd3fc;font-weight:400}
+.factory .drawer .md strong{font-weight:400;color:#e8f2fc}
 .factory .metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
 .factory .metric{display:flex;flex-direction:column;gap:2px;min-width:0;height:auto;align-items:flex-start;justify-content:flex-start;padding:5px;background:transparent;color:inherit;margin:0!important;text-align:left}
 .factory .metric>span:first-child{font-size:.84em;color:var(--m);white-space:normal}

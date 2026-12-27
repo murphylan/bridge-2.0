@@ -241,7 +241,7 @@ async fn serve_api(
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 #[derive(Default)]
 struct ProxyCtl {
-    mode: AtomicU8, // 0 off, 1 hold response, 2 drop delete
+    mode: AtomicU8, // 0 off, 1 hold, 2 drop delete, 3 reject delete (seq rewrite)
     hold: AtomicBool,
     delete_seen: AtomicBool,
 }
@@ -315,7 +315,25 @@ async fn start_proxy(upstream: std::net::SocketAddr, ctl: Arc<ProxyCtl>) -> u16 
                                 }
                             }
                             let drop = is_delete && ctl.mode.load(Ordering::SeqCst) == 2;
-                            let data: Vec<u8> = pending.drain(..frame).collect();
+                            let mut data: Vec<u8> = pending.drain(..frame).collect();
+                            if is_delete && ctl.mode.load(Ordering::SeqCst) == 3 {
+                                // Rewrite delete seq to a nonexistent
+                                // one: real broker answers success
+                                // false (explicit refusal).
+                                let text = String::from_utf8_lossy(&data).into_owned();
+                                let mut split = text.splitn(2, "\r\n");
+                                let head = split.next().unwrap_or("");
+                                let body = split.next().unwrap_or("");
+                                let hp: Vec<&str> = head.split_whitespace().collect();
+                                let payload = "{\"seq\":999999}";
+                                let new_head = if hp.len() >= 4 {
+                                    format!("{} {} {} {}", hp[0], hp[1], hp[2], payload.len())
+                                } else {
+                                    format!("{} {} {}", hp[0], hp[1], payload.len())
+                                };
+                                let _ = body;
+                                data = format!("{new_head}\r\n{payload}\r\n").into_bytes();
+                            }
                             if !drop && sw.write_all(&data).await.is_err() { return }
                         } else {
                             let data: Vec<u8> = pending.drain(..pos + 2).collect();
@@ -478,14 +496,10 @@ async fn clear_pending_g1_g2_isolated() {
     ctl.mode.store(0, Ordering::SeqCst);
     let rep = ch.clear_pending(hooks(rt.clone())).await;
     println!("G1c re-clear present {rep:?}");
-    assert!(matches!(rep.status.as_str(), "complete" | "complete_with_retained"), "{rep:?}");
+    assert_eq!(rep.status, "complete", "{rep:?}");
     assert_eq!(rep.cleared_total, 1);
+    assert_eq!(rep.retained_taken_total, 0, "cleared marker deducted from retained");
     assert!(rt.pending_clear_intents().unwrap().is_empty());
-    // Prove absence via direct native delete, then gate releases.
-    let js = async_nats::jetstream::new(async_nats::connect(&url).await.unwrap());
-    let mut stream = js.get_stream("AGENT_CLEAR_G1").await.unwrap();
-    let info = stream.info().await.unwrap().clone();
-    let mut start = info.state.first_sequence;
     println!("G1c PASS dropped-delete marker blocks send, re-confirm re-disposes");
 
     // Identity conflict: marker for rebuilt stream refuses.
@@ -541,7 +555,8 @@ async fn clear_pending_g1_g2_isolated() {
     assert_eq!(result, DeliverResult::Waiting);
     let rep = ch.clear_pending(hooks(rt.clone())).await;
     println!("F2 re-clear {rep:?}");
-    assert!(matches!(rep.status.as_str(), "complete" | "complete_with_retained"), "{rep:?}");
+    assert_eq!(rep.status, "complete", "{rep:?}");
+    assert_eq!(rep.retained_taken_total, 0, "cleared marker deducted from retained");
     assert!(rt.pending_clear_intents().unwrap().is_empty());
     println!("F2 PASS held fetch blocks marker resolution, zero Adapter send");
 
@@ -571,6 +586,57 @@ async fn clear_pending_g1_g2_isolated() {
     }
     assert!(rt.pending_clear_intents().unwrap().is_empty());
     println!("F3 PASS absent marker resolved without ordinary ACK");
+
+    // R1: first delete unresolved (dropped), second explicit
+    // re-confirm delete explicitly refused by broker: marker must
+    // be retained (first request may still land), zero Adapter
+    // send, other direction continues; later real success resolves.
+    ch.publish("gpt", "r1-candidate").await.unwrap();
+    ctl.mode.store(2, Ordering::SeqCst);
+    let rep = ch
+        .clear_pending_with(hooks(rt.clone()), Duration::from_millis(1200))
+        .await;
+    println!("R1 first unresolved {rep:?}");
+    assert_eq!(rep.status, "unknown");
+    assert_eq!(rt.pending_clear_intents().unwrap().len(), 1);
+    let snap = Arc::new(std::sync::Mutex::new(Snapshot::default()));
+    let result = rt.deliver_one(
+        &direct, "gpt",
+        &Arc::new(GptAdapter::from_env()),
+        &Arc::new(MuseAdapter::from_env()),
+        &snap, 5000,
+    ).await;
+    assert_eq!(result, DeliverResult::Waiting);
+    ctl.mode.store(3, Ordering::SeqCst);
+    let rep = ch.clear_pending(hooks(rt.clone())).await;
+    println!("R1 second refused {rep:?}");
+    assert_eq!(rep.status, "unknown", "{rep:?}");
+    assert_eq!(rep.reason.as_deref(), Some("clear_intent_delete_refused"));
+    assert_eq!(rt.pending_clear_intents().unwrap().len(), 1, "marker retained after refused re-delete");
+    // Other direction continues while marker retained.
+    direct.publish("muse", "r1-other").await.unwrap();
+    let (body, m) = direct.fetch_next("muse", &muse_direct).await.unwrap().expect("r1-other");
+    assert_eq!(body, "r1-other");
+    m.double_ack().await.unwrap();
+    // Still zero Adapter send on redelivery.
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    let result = rt.deliver_one(
+        &direct, "gpt",
+        &Arc::new(GptAdapter::from_env()),
+        &Arc::new(MuseAdapter::from_env()),
+        &snap, 5000,
+    ).await;
+    println!("R1 deliver after refusal {result:?}");
+    assert_eq!(result, DeliverResult::Waiting);
+    // Later explicit confirmation with real broker success resolves.
+    ctl.mode.store(0, Ordering::SeqCst);
+    let rep = ch.clear_pending(hooks(rt.clone())).await;
+    println!("R1 final re-clear {rep:?}");
+    assert_eq!(rep.status, "complete", "{rep:?}");
+    assert_eq!(rep.cleared_total, 1);
+    assert_eq!(rep.retained_taken_total, 0);
+    assert!(rt.pending_clear_intents().unwrap().is_empty());
+    println!("R1 PASS refused re-delete retains marker, zero send, later success resolves");
 
     // G2 strict broker contract: wrong ack policy refuses zero-delete.
     let js = async_nats::jetstream::new(async_nats::connect(&url).await.unwrap());

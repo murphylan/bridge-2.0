@@ -385,7 +385,9 @@ impl Channel {
         let created = info.created.unix_timestamp_nanos().to_string();
         // Existing unresolved marker first: at most one, exact
         // identity, single bounded readback, no automatic re-delete.
-        let mut marker_cleared: Option<&str> = None;
+        // (target, was_taken_at_snapshot): retained count is the
+        // start snapshot minus this item once it is proven cleared.
+        let mut marker_cleared: Option<(&str, bool)> = None;
         match (hooks.pending_intents)() {
             None => return Err(refused("local_state_unknown")),
             Some(list) if list.len() > 1 => {
@@ -427,7 +429,10 @@ impl Channel {
                         {
                             return Err(early("unknown", "clear_intent_resolve_failed"));
                         }
-                        marker_cleared = Some(if idx == 0 { "gpt" } else { "muse" });
+                        marker_cleared = Some((
+                            if idx == 0 { "gpt" } else { "muse" },
+                            *seq <= snap[idx].1,
+                        ));
                     }
                     Some(Ok(raw)) => {
                         // F1: this explicit re-confirmation may
@@ -451,16 +456,17 @@ impl Channel {
                                         "clear_intent_resolve_failed",
                                     ));
                                 }
-                                marker_cleared =
-                                    Some(if idx == 0 { "gpt" } else { "muse" });
+                                marker_cleared = Some((
+                                    if idx == 0 { "gpt" } else { "muse" },
+                                    *seq <= snap[idx].1,
+                                ));
                             }
                             Some(Ok(false)) => {
-                                let _ = (hooks.resolve_intent)(
-                                    target,
-                                    *seq,
-                                    stream_name,
-                                    marker_created,
-                                );
+                                // Second request refused proves only
+                                // that request ended; the first
+                                // unresolved request may still land.
+                                // Marker is retained; a later explicit
+                                // confirmation may re-dispose it.
                                 return Err(early(
                                     "unknown",
                                     "clear_intent_delete_refused",
@@ -472,12 +478,7 @@ impl Channel {
                                     DeleteMessageErrorKind::JetStream(_)
                                 ) =>
                             {
-                                let _ = (hooks.resolve_intent)(
-                                    target,
-                                    *seq,
-                                    stream_name,
-                                    marker_created,
-                                );
+                                // Same as Ok(false): retain marker.
                                 return Err(early(
                                     "unknown",
                                     "clear_intent_delete_refused",
@@ -641,8 +642,13 @@ impl Channel {
             readback_failed = true;
         }
         rep.finish();
-        if let Some(t) = marker_cleared {
-            rep.directions[if t == "gpt" { 0 } else { 1 }].cleared += 1;
+        if let Some((t, was_taken)) = marker_cleared {
+            let d = &mut rep.directions[if t == "gpt" { 0 } else { 1 }];
+            d.cleared += 1;
+            if was_taken && d.retained_taken > 0 {
+                d.retained_taken -= 1;
+            }
+            rep.finish();
         }
         // Absent proof for unresolved seq resolves its marker.
         if let Some(seq) = unresolved {

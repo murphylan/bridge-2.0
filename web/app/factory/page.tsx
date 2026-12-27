@@ -19,8 +19,8 @@ const metricDefs={
  completionRate:{label:'完成率',source:'taskMetrics',read:(s:Snapshot)=>s.taskMetrics?.completionRate==null?null:s.taskMetrics.completionRate*100,meaning:'已完成 / 非取消任务',format:fmt},
  completedToday:{label:'今日完成 UTC',source:'taskMetrics',read:(s:Snapshot)=>s.taskMetrics?.completedTodayUtc,meaning:'UTC 当天完成的任务数'},
  cancelled:{label:'取消',source:'taskMetrics',read:(s:Snapshot)=>s.taskMetrics?.cancelled,meaning:'已取消任务数'},
- dorPass:{label:'DoR 通过',source:'taskMetrics',read:(s:Snapshot)=>s.taskMetrics?.dor?.pass,meaning:'通过的 DoR 检查项数'},
- dodPass:{label:'DoD 通过',source:'taskMetrics',read:(s:Snapshot)=>s.taskMetrics?.dod?.pass,meaning:'通过的 DoD 检查项数'},
+ dorOk:{label:'DoR 通过',source:'taskMetrics',read:(s:Snapshot)=>s.taskMetrics?.dor?.pass,meaning:'通过的 DoR 检查项数'},
+ dodOk:{label:'DoD 通过',source:'taskMetrics',read:(s:Snapshot)=>s.taskMetrics?.dod?.pass,meaning:'通过的 DoD 检查项数'},
  dorReady:{label:'DoR 就绪',source:'taskMetrics',read:(s:Snapshot)=>s.taskMetrics?.dorReadyTasks,meaning:'已定义且全部通过 DoR 的任务数'},
  dorNotReady:{label:'DoR 未就绪',source:'taskMetrics',read:(s:Snapshot)=>s.taskMetrics?.dorNotReadyTasks,meaning:'已定义但未全部通过 DoR 的任务数'},
  dorUnspecified:{label:'DoR 未定义',source:'taskMetrics',read:(s:Snapshot)=>s.taskMetrics?.dorUnspecifiedTasks,meaning:'未定义 DoR 的任务数'},
@@ -97,7 +97,7 @@ function Tasks({onTask,offset,setOffset}:{onTask:(id:string)=>void;offset:number
  {tasks&&tasks.total>tasks.limit&&<div className="toolbar"><button disabled={offset===0} onClick={()=>setOffset(Math.max(0,offset-tasks.limit))}>上一页</button><span>{tasks.offset+1}–{tasks.offset+items.length} / {tasks.total}</span><button disabled={offset+tasks.limit>=tasks.total} onClick={()=>setOffset(offset+tasks.limit)}>下一页</button></div>}</section>
 }
 function Research(){
- return <section className="card"><h2>研发指标</h2><div className="metrics"><Metric id="completed"/><Metric id="inProgress"/><Metric id="pendingTasks"/><Metric id="completionRate"/><Metric id="completedToday"/><Metric id="cancelled"/><Metric id="dorPass"/><Metric id="dodPass"/><Metric id="dorReady"/><Metric id="dorNotReady"/><Metric id="dorUnspecified"/></div></section>
+ return <section className="card"><h2>研发指标</h2><div className="metrics"><Metric id="completed"/><Metric id="inProgress"/><Metric id="pendingTasks"/><Metric id="completionRate"/><Metric id="completedToday"/><Metric id="cancelled"/><Metric id="dorOk"/><Metric id="dodOk"/><Metric id="dorReady"/><Metric id="dorNotReady"/><Metric id="dorUnspecified"/></div></section>
 }
 const toX=(t?:string)=>t==='gpt'?100:520;
 function pulse(e:Event){
@@ -230,10 +230,49 @@ function PmSettings(){
   <p role="status">{pending?'处理中…':message||(!status?.available?'配置不可得或不可写。':'')}</p>
  </section>;
 }
+type ClearDirection={target:string;cleared:number;retainedTaken:number;remaining:number;newAfterCutoff:number};
+type ClearReport={status:'complete'|'complete_with_retained'|'partial'|'unknown'|'busy'|'refused';reason:string|null;cutoff:number;directions:ClearDirection[];clearedTotal:number;retainedTakenTotal:number;remainingTotal:number;newAfterCutoffTotal:number};
+function ClearPending(){
+ const [stage,setStage]=useState<'idle'|'confirm'|'pending'>('idle');
+ const [report,setReport]=useState<ClearReport|null>(null);
+ const [message,setMessage]=useState('');
+ async function run(){
+  if(stage!=='confirm')return;
+  setStage('pending');setReport(null);setMessage('');
+  try{
+   const r=await fetch('/api/factory/channel/clear-pending',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({confirm:true}),cache:'no-store'});
+   const data=await r.json().catch(()=>null);
+   if((r.status!==200&&r.status!==409)||!data||typeof data.status!=='string'||!Array.isArray(data.directions))throw Error(String(r.status));
+   setReport(data as ClearReport);
+  }catch{
+   setMessage('清空结果未确认，请查看待消费计数后再决定是否重试。');
+  }finally{setStage('idle');}
+ }
+ const name=(t:string)=>t==='gpt'?'发往 GPT':'发往 Muse';
+ const headline=!report?'':report.status==='complete_with_retained'
+  ?'未取出待处理已清空；已取出/在途消息保留，未宣称全部待处理清空。'
+  :report.status==='complete'?'待处理消息已全部清空。'
+  :report.status==='partial'?'部分清空，仍有未清除待处理消息。'
+  :report.status==='busy'?'正在处理中，本次未执行清空。'
+  :report.status==='refused'?'前置条件不满足，已拒绝且零删除。'
+  :'清空结果未知，请以待消费计数回读为准。';
+ return <section aria-label="消息队列"><h3>消息队列</h3>
+  <p className="muted">一次清空 GPT 与 Muse 两个方向尚未取出的待处理消息；已取出/在途、已送达历史与清空后新消息保留。不自动执行。</p>
+  {stage==='confirm'
+   ?<><p>确认清空两个方向的待处理消息？</p><div className="toolbar">
+     <button type="button" onClick={run}>确认清空</button>
+     <button type="button" onClick={()=>setStage('idle')}>取消</button></div></>
+   :<div className="toolbar"><button type="button" disabled={stage==='pending'} onClick={()=>{setReport(null);setMessage('');setStage('confirm');}}>全部清空</button></div>}
+  <p role="status">{stage==='pending'?'清空中…':message}</p>
+  {report&&<><p>{headline}</p>
+   {report.directions.map(d=><p key={d.target}>{name(d.target)}：已清除 {d.cleared} · 保留已取出/在途 {d.retainedTaken} · 剩余 {d.remaining} · 清空后新消息 {d.newAfterCutoff}</p>)}
+   <p>合计：已清除 {report.clearedTotal} · 保留 {report.retainedTakenTotal} · 剩余 {report.remainingTotal} · 新消息 {report.newAfterCutoffTotal}{report.reason?' · '+report.reason:''}</p></>}
+ </section>;
+}
 function Detail({type,task,project,close,selection}:{type:Drawer;task:string;project:string;close:()=>void;selection:Selection}){
  const snap=useFactoryStore(s=>s.snapshot),alerts=useFactoryStore(s=>s.snapshot?.alerts),recent=useFactoryStore(s=>s.snapshot?.recentCommunications),d=useFactoryStore(s=>s.snapshot?.currentTask),projects=useFactoryStore(s=>s.snapshot?.projects);
  if(!type)return null;const p=projects?.find(x=>x.id===project);
- return <aside className="drawer" role="dialog" aria-label="详细信息"><div className="toolbar"><h2>{{task:'任务详情',alerts:'告警',communication:'最近通信',settings:'设置',metric:'指标详情'}[type]}</h2><button onClick={close}>关闭</button></div><p className="muted">快照生成 {snap?new Date(snap.generatedAtMs).toLocaleString():"—"} · 本批事件 {snap?.events.length??"—"}</p> {type==='alerts'?(!alerts?<p>告警数据未取得</p>:alerts.length?alerts.map((a,i)=><p key={i}>{a}</p>):<p>当前无已记录告警</p>):type==='communication'?(!recent?<p>通信数据未取得</p>:recent.length?recent.map(r=><article key={r.id}><strong>{r.kind==='nudge'?'PM→'+r.target:(r.target==='gpt'?'Muse→GPT':'GPT→Muse')} · {state(r.state)}</strong><p>{r.preview}</p><small>{new Date(r.atMs).toLocaleString()} · {r.reasonCode??r.kind}</small></article>):<p>本运行实例暂无记录</p>):type==='metric'?<MetricDetail selection={selection}/>:type==='settings'?<><p>{p?.name??'未选择项目'}</p><p>{p?.repository}</p><PmSettings/>{['GPT','Muse'].map(role=><button key={role} onClick={()=>navigator.clipboard.writeText('INIT\n角色：'+role+'\n项目：'+(p?.name??'未知')+'（'+project+'）\n仓库：'+(p?.repository??'不可得，请向负责人确认')+'\n分支/root：快照无权威字段，请以仓库实际 checkout 为准，勿猜测。\n请获取正式 Skill：skills/bridge/SKILL.md，读取 bridge/KNOWLEDGE.md，执行 INIT 并回读当前任务、HEAD 与下一步验证。').then(()=>alert('已复制 '+role+' INIT 提示词')).catch(()=>alert('复制失败，请手动复制'))}>复制 {role} 初始化提示词</button>)}</>:d?.id===task?<><h3>{d.id} · {d.title}</h3><p>{d.description}</p><p>{state(d.status)} · {d.assignee??'未指派'} · revision {d.revision}</p><p>分支 {d.branch??'—'} · PR {d.prNumber??'—'}</p>{(d.checks??[]).map(c=><article key={c.id}>{c.kind} · {c.result}<p>{c.text}</p><small>{c.evidence}</small></article>)}</>:<p>等待任务数据</p>}</aside>
+ return <aside className="drawer" role="dialog" aria-label="详细信息"><div className="toolbar"><h2>{{task:'任务详情',alerts:'告警',communication:'最近通信',settings:'设置',metric:'指标详情'}[type]}</h2><button onClick={close}>关闭</button></div><p className="muted">快照生成 {snap?new Date(snap.generatedAtMs).toLocaleString():"—"} · 本批事件 {snap?.events.length??"—"}</p> {type==='alerts'?(!alerts?<p>告警数据未取得</p>:alerts.length?alerts.map((a,i)=><p key={i}>{a}</p>):<p>当前无已记录告警</p>):type==='communication'?(!recent?<p>通信数据未取得</p>:recent.length?recent.map(r=><article key={r.id}><strong>{r.kind==='nudge'?'PM→'+r.target:(r.target==='gpt'?'Muse→GPT':'GPT→Muse')} · {state(r.state)}</strong><p>{r.preview}</p><small>{new Date(r.atMs).toLocaleString()} · {r.reasonCode??r.kind}</small></article>):<p>本运行实例暂无记录</p>):type==='metric'?<MetricDetail selection={selection}/>:type==='settings'?<><p>{p?.name??'未选择项目'}</p><p>{p?.repository}</p><PmSettings/><ClearPending/>{['GPT','Muse'].map(role=><button key={role} onClick={()=>navigator.clipboard.writeText('INIT\n角色：'+role+'\n项目：'+(p?.name??'未知')+'（'+project+'）\n仓库：'+(p?.repository??'不可得，请向负责人确认')+'\n分支/root：快照无权威字段，请以仓库实际 checkout 为准，勿猜测。\n请获取正式 Skill：skills/bridge/SKILL.md，读取 bridge/KNOWLEDGE.md，执行 INIT 并回读当前任务、HEAD 与下一步验证。').then(()=>alert('已复制 '+role+' INIT 提示词')).catch(()=>alert('复制失败，请手动复制'))}>复制 {role} 初始化提示词</button>)}</>:d?.id===task?<><h3>{d.id} · {d.title}</h3><p>{d.description}</p><p>{state(d.status)} · {d.assignee??'未指派'} · revision {d.revision}</p><p>分支 {d.branch??'—'} · PR {d.prNumber??'—'}</p>{(d.checks??[]).map(c=><article key={c.id}>{c.kind} · {c.result}<p>{c.text}</p><small>{c.evidence}</small></article>)}</>:<p>等待任务数据</p>}</aside>
 }
 export default function Factory(){
  const [project,setProject]=useState(''),[task,setTask]=useState(''),[offset,setOffset]=useState(0),[drawer,setDrawer]=useState<Drawer>(null),[selection,setSelection]=useState<Selection>({kind:'overview'});

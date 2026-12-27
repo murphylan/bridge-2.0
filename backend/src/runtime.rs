@@ -1,4 +1,4 @@
-use crate::channel::{next_body, Channel};
+use crate::channel::{Channel, FETCH_BUSY};
 use crate::gpt_adapter::{confirm_delivery, GptAdapter, SendOutcome, Turn};
 use crate::heartbeat::{Heartbeat, Tick};
 use crate::muse_adapter::MuseAdapter;
@@ -36,6 +36,14 @@ enum State {
         reason: String,
     },
     Delivered,
+    /// Issue42 G1 frozen marker: a native delete for this exact
+    /// target:seq was authorized and may be unresolved. Independent
+    /// of delivery meaning; never Delivered/Parked, never ACKed as
+    /// delivered. Stream identity prevents reuse on a rebuilt stream.
+    ClearIntent {
+        stream: String,
+        created: String,
+    },
 }
 #[derive(Debug, PartialEq)]
 pub enum DeliverResult {
@@ -116,6 +124,8 @@ fn encode(state: &State) -> String {
             "ack_confirmed":ack_confirmed}),
         State::Failed { attempts, reason } => serde_json::json!({
             "v":2,"state":"failed","attempts":attempts,"reason":reason}),
+        State::ClearIntent { stream, created } => serde_json::json!({
+            "v":2,"state":"clear_intent","stream":stream,"created":created}),
     };
     v.to_string()
 }
@@ -160,6 +170,10 @@ fn decode(value: &str, now: u64) -> Option<State> {
             attempts: v["attempts"].as_u64().unwrap_or(0) as u32,
             reason: v["reason"].as_str().unwrap_or_default().into(),
         }),
+        "clear_intent" => Some(State::ClearIntent {
+            stream: v["stream"].as_str()?.into(),
+            created: v["created"].as_str()?.into(),
+        }),
         _ => None,
     }
 }
@@ -170,6 +184,7 @@ fn observation_state(state: &State) -> &'static str {
         State::Parked { .. } => "parked",
         State::Failed { .. } => "failed",
         State::Delivered => "delivered",
+        State::ClearIntent { .. } => "clear_intent",
     }
 }
 fn observe_delivery(id: &str, state: &str, reason: Option<&str>) {
@@ -694,6 +709,105 @@ impl Runtime {
         }
         ok
     }
+    /// Highest local delivery-state sequence for a target
+    /// (Attempting/Unknown/Failed/Delivered/Parked), for the
+    /// Issue42 broker-watermark conflict check. Nudge intents use
+    /// non-sequence ids and are excluded.
+    /// Outer None: state load failed, local state unknown (G2 fail
+    /// closed). Inner None: no local sequence for the target.
+    pub fn max_local_seq(&self, target: &str) -> Option<Option<u64>> {
+        if self.load_failed {
+            return None;
+        }
+        let prefix = format!("{target}:");
+        Some(
+            self.states
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, s)| !matches!(s, State::ClearIntent { .. }))
+                .filter_map(|(id, _)| id.strip_prefix(&prefix))
+                .filter_map(|seq| seq.parse::<u64>().ok())
+                .max(),
+        )
+    }
+    /// Persist clear-intent before native delete. Refuses to
+    /// overwrite any existing delivery state for the same id.
+    pub fn record_clear_intent(
+        &self,
+        target: &str,
+        seq: u64,
+        stream: &str,
+        created: &str,
+    ) -> bool {
+        if self.load_failed {
+            return false;
+        }
+        let id = format!("{target}:{seq}");
+        match self.state_of(&id) {
+            Some(State::ClearIntent { stream: s, created: c })
+                if s == stream && c == created =>
+            {
+                true
+            }
+            Some(_) => false,
+            None => self.commit(
+                &id,
+                Some(State::ClearIntent {
+                    stream: stream.into(),
+                    created: created.into(),
+                }),
+            ),
+        }
+    }
+    /// Remove marker only on exact identity match after typed
+    /// absent/confirmed delete. Other state is never touched.
+    pub fn resolve_clear_intent(
+        &self,
+        target: &str,
+        seq: u64,
+        stream: &str,
+        created: &str,
+    ) -> bool {
+        if self.load_failed {
+            return false;
+        }
+        let id = format!("{target}:{seq}");
+        match self.state_of(&id) {
+            Some(State::ClearIntent { stream: s, created: c })
+                if s == stream && c == created =>
+            {
+                self.commit(&id, None)
+            }
+            None => true,
+            Some(_) => false,
+        }
+    }
+    /// All pending markers; outer None = state unknown.
+    pub fn pending_clear_intents(
+        &self,
+    ) -> Option<Vec<(String, u64, String, String)>> {
+        if self.load_failed {
+            return None;
+        }
+        let mut out = Vec::new();
+        for (id, state) in self.states.lock().unwrap().iter() {
+            if let State::ClearIntent { stream, created } = state {
+                let (target, seq) = id.split_once(':')?;
+                out.push((
+                    target.to_string(),
+                    seq.parse().ok()?,
+                    stream.clone(),
+                    created.clone(),
+                ));
+            }
+        }
+        out.sort();
+        Some(out)
+    }
+    pub fn from_state_file(state_file: std::path::PathBuf) -> Self {
+        Self::load(state_file)
+    }
     pub async fn deliver_one(
         &self,
         ch: &Channel,
@@ -722,9 +836,18 @@ impl Runtime {
                 return DeliverResult::Error(e.to_string());
             }
         };
-        let (body, msg) = match next_body(&consumer).await {
+        // F2: hold fetch gate across pull + state decision below.
+        let fetch_guard = match ch.try_fetch_guard(target) {
+            Ok(g) => g,
+            Err(e) if e == FETCH_BUSY => return DeliverResult::Waiting,
+            Err(e) => return DeliverResult::Error(e),
+        };
+        let (body, msg) = match ch.fetch_next_held(target, &consumer, &fetch_guard).await {
             Ok(Some(pair)) => pair,
             Ok(None) => return DeliverResult::Idle,
+            // Issue42 clear holds the fetch gate: do not start a new
+            // pull; started sends/ACKs/publishes are unaffected.
+            Err(e) if e == FETCH_BUSY => return DeliverResult::Waiting,
             Err(e) => {
                 eprintln!("deliver fetch failed target={target} reason={e}");
                 return DeliverResult::Error(e);
@@ -735,7 +858,11 @@ impl Runtime {
         };
         let id = format!("{}:{}", target, info.stream_sequence);
         let seq = info.stream_sequence;
-        match self.state_of(&id) {
+        let state = self.state_of(&id);
+        // Protected decision captured under the fetch gate; a clear
+        // resolving this marker cannot interleave before this point.
+        drop(fetch_guard);
+        match state {
             Some(State::Delivered) => {
                 // Terminal redelivery:补 ACK only, never resend.
                 if Self::ack(&msg, target, &id).await {
@@ -831,6 +958,27 @@ impl Runtime {
                         DeliverResult::Waiting
                     }
                 } else {
+                    DeliverResult::Waiting
+                }
+            }
+            Some(State::ClearIntent { stream, created }) => {
+                // G1: never Adapter-send or mark Delivered. One
+                // bounded readback per heartbeat fetch; absent with
+                // matching stream identity resolves the marker and
+                // releases the head, present/unknown keeps waiting.
+                // The other direction, patrol and publish continue.
+                if ch.message_absent(seq, &stream, &created).await {
+                    if !self.resolve_clear_intent(target, seq, &stream, &created) {
+                        return DeliverResult::Error("persist_clear_intent_resolve".into());
+                    }
+                    eprintln!("deliver {target} seq={seq} clear-intent absent, marker resolved");
+                    // F3: absent needs no ordinary ACK and must not
+                    // count as ACK/Delivered; dropping the held
+                    // message safely releases the head.
+                    drop(msg);
+                    DeliverResult::Done
+                } else {
+                    eprintln!("deliver {target} seq={seq} clear-intent pending, send blocked");
                     DeliverResult::Waiting
                 }
             }

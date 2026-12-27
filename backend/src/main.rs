@@ -68,6 +68,10 @@ async fn main() -> ExitCode {
                 None
             }
         };
+    let runtime = std::sync::Arc::new(runtime::Runtime::new());
+    let channel_slot: std::sync::Arc<
+        std::sync::RwLock<Option<std::sync::Arc<Channel>>>,
+    > = Default::default();
     let telemetry = bridge_backend::telemetry::Telemetry::new();
     bridge_backend::telemetry::init(telemetry.clone());
     let api_state = ApiState {
@@ -79,6 +83,8 @@ async fn main() -> ExitCode {
         )),
 
         factory: factory.clone(),
+        channel: channel_slot.clone(),
+        runtime: Some(runtime.clone()),
         token: std::env::var("BRIDGE_API_TOKEN")
             .ok()
             .filter(|s| !s.is_empty()),
@@ -113,10 +119,11 @@ async fn main() -> ExitCode {
         let heartbeat_ms = c.heartbeat_secs * 1000;
         let url = c.nats_url.clone();
         let token = runtime_token.clone();
+        let rt = runtime.clone();
+        let slot = channel_slot.clone();
         runtime_handle = Some(tokio::spawn(async move {
             let gpt = std::sync::Arc::new(GptAdapter::from_env());
             let muse = std::sync::Arc::new(MuseAdapter::from_env());
-            let rt = std::sync::Arc::new(runtime::Runtime::new());
             loop {
                 let connected = tokio::select! {
                     _ = token.cancelled() => break,
@@ -125,6 +132,7 @@ async fn main() -> ExitCode {
                 match connected {
                     Ok(ch) => {
                         let ch = std::sync::Arc::new(ch);
+                        *slot.write().expect("channel slot") = Some(ch.clone());
                         rt.run_ticks(&hb, &gpt, &muse, &ch, 0, heartbeat_ms, token)
                             .await;
                         break;

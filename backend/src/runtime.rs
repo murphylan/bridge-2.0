@@ -596,6 +596,12 @@ impl Runtime {
                             _ => break,
                         }
                     }
+                    // §16 queue authority: consumer_info sample after
+                    // drain; channelAtMs marks the sampling boundary,
+                    // never claimed as per-event atomic state.
+                    if let Some(t) = crate::telemetry::global() {
+                        t.channel(target, ch.consumer_info(target).await);
+                    }
                     if idle && (target != "muse" || watch_wake) {
                         // Muse nudge only on watch-landed wake,
                         // after normal drain: single entry.
@@ -776,12 +782,22 @@ impl Runtime {
         }
     }
     async fn ack(msg: &async_nats::jetstream::Message, target: &str, id: &str) -> bool {
+        Self::ack_reason(msg, target, id, None).await
+    }
+    /// §16: supplement/isolation/reconciled ACKs share kind=ack but
+    /// carry a reasonCode so they never masquerade as normal ack.
+    async fn ack_reason(
+        msg: &async_nats::jetstream::Message,
+        target: &str,
+        id: &str,
+        reason: Option<&str>,
+    ) -> bool {
         let ok = tokio::time::timeout(Duration::from_secs(5), msg.double_ack())
             .await
             .map(|r| r.is_ok())
             .unwrap_or(false);
         if ok {
-            crate::telemetry::record("ack", "channel", Some(target), Some(id), None);
+            crate::telemetry::record("ack", "channel", Some(target), Some(id), reason);
         }
         ok
     }
@@ -935,13 +951,26 @@ impl Runtime {
         let id = format!("{}:{}", target, info.stream_sequence);
         let seq = info.stream_sequence;
         let state = self.state_of(&id);
+        // §16 fetched: real fetch success only; redelivery is not a
+        // new pending decrement. Recorded under the fetch gate.
+        crate::telemetry::record(
+            "fetched",
+            "channel",
+            Some(target),
+            Some(&id),
+            Some(if info.delivered > 1 {
+                "redelivery"
+            } else {
+                "first_fetch"
+            }),
+        );
         // Protected decision captured under the fetch gate; a clear
         // resolving this marker cannot interleave before this point.
         drop(fetch_guard);
         match state {
             Some(State::Delivered) => {
                 // Terminal redelivery:补 ACK only, never resend.
-                if Self::ack(&msg, target, &id).await {
+                if Self::ack_reason(&msg, target, &id, Some("supplement_ack")).await {
                     self.commit(&id, None);
                     DeliverResult::Done
                 } else {
@@ -954,7 +983,7 @@ impl Runtime {
                 reason,
                 ..
             }) => {
-                if Self::ack(&msg, target, &id).await {
+                if Self::ack_reason(&msg, target, &id, Some("supplement_ack")).await {
                     self.commit(
                         &id,
                         Some(State::Parked {
@@ -995,7 +1024,7 @@ impl Runtime {
                     if !is_shell_receipt(&body) {
                         self.note_delivered(target);
                     }
-                    if Self::ack(&msg, target, &id).await {
+                    if Self::ack_reason(&msg, target, &id, Some("reconciled_ack")).await {
                         self.commit(&id, None);
                         DeliverResult::Done
                     } else {
@@ -1013,7 +1042,7 @@ impl Runtime {
                         return DeliverResult::Error("persist_parked".into());
                     }
                     eprintln!("deliver {target} seq={seq} outcome Parked reason={reason}");
-                    if Self::ack(&msg, target, &id).await {
+                    if Self::ack_reason(&msg, target, &id, Some("isolation_ack")).await {
                         if let Some(State::Parked {
                             before,
                             first_unknown_ms,
@@ -1153,7 +1182,7 @@ impl Runtime {
                                     if !self.commit(&id, Some(parked)) {
                                         return DeliverResult::Error("persist_parked".into());
                                     }
-                                    if Self::ack(&msg, target, &id).await {
+                                    if Self::ack_reason(&msg, target, &id, Some("isolation_ack")).await {
                                         if let Some(State::Parked {
                                             before,
                                             first_unknown_ms,

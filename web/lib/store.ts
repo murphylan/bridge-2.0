@@ -4,7 +4,7 @@ export type Task={id:string;title:string;description:string;priority?:number;sta
 export type Check={id:string;kind:string;text:string;result:string;evidence?:string};
 // TaskDetail uses serde(flatten) in the existing REST contract.
 export type TaskDetail=Task & {checks:Check[]};
-export type Counts={published:number;attempts:number;delivered:number;failed:number;unknown:number;parked:number;ack:number;patrolRounds:number;patrolOk:number;patrolFail:number;publishFail:number;pending:number|null;ackPending:number|null;channelAtMs:number|null;channelOk?:boolean;agentValid?:boolean;lastObservedMs?:number;lastChangedMs?:number};
+export type Counts={published:number;fetched?:number;attempts:number;delivered:number;failed:number;unknown:number;parked:number;ack:number;patrolRounds:number;patrolOk:number;patrolFail:number;publishFail:number;pending:number|null;ackPending:number|null;channelAtMs:number|null;channelOk?:boolean;agentValid?:boolean;lastObservedMs?:number;lastChangedMs?:number};
 export type Sample<T>={state:'fresh'|'stale'|'off'|'unavailable';sampledAtMs:number|null;source:string;value:T|null};
 export type Event={seq:number;kind:string;source:string;target?:string;correlationId?:string;atMs:number;reasonCode?:string};
 type Metrics={total:number;pending:number;inProgress:number;completed:number;cancelled:number;completionRate:number|null;completedTodayUtc:number;dor:{total:number;pass:number;pending:number;fail:number};dod:{total:number;pass:number;pending:number;fail:number};dorReadyTasks:number;dorNotReadyTasks:number;dorUnspecifiedTasks:number};
@@ -16,7 +16,8 @@ export const useFactoryStore=create<FactoryState>((set,get)=>({
  apply:(next,reset)=>{
   const previous=get().snapshot;
   const baseline=reset||get().stale||!previous||previous.epoch!==next.epoch||next.cursorGap;
-  const pulses=baseline?[]:Array.from(new Map(next.events.filter(e=>e.seq>(previous?.eventCursor??0)).map(e=>[e.kind+':'+(e.target??''),e])).values()).slice(-16);
+  // §16: preserve each real event identity/order; cap is visual only.
+  const pulses=baseline?[]:next.events.filter(e=>e.seq>(previous?.eventCursor??0)).slice(-16);
   if(!baseline&&previous&&next.heartbeat?.state==='fresh'&&previous.heartbeat?.state==='fresh'&&next.heartbeat.value&&previous.heartbeat.value&&next.heartbeat.value.sequence>previous.heartbeat.value.sequence){
    pulses.push({seq:next.heartbeat.value.sequence,kind:'heartbeat',source:'heartbeat',atMs:next.generatedAtMs});
   }

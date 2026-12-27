@@ -34,6 +34,7 @@ pub struct Recent {
 #[serde(rename_all = "camelCase")]
 pub struct Counts {
     pub published: u64,
+    pub fetched: u64,
     pub attempts: u64,
     pub delivered: u64,
     pub failed: u64,
@@ -98,6 +99,7 @@ impl Telemetry {
                 let c = g.counts.entry(t.to_string()).or_default();
                 match kind {
                     "published" => c.published += 1,
+                    "fetched" => c.fetched += 1,
                     "attempt" => c.attempts += 1,
                     "delivered" => c.delivered += 1,
                     "failed" => c.failed += 1,

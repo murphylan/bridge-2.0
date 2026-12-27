@@ -836,7 +836,13 @@ impl Runtime {
                 return DeliverResult::Error(e.to_string());
             }
         };
-        let (body, msg) = match ch.fetch_next(target, &consumer).await {
+        // F2: hold fetch gate across pull + state decision below.
+        let fetch_guard = match ch.try_fetch_guard(target) {
+            Ok(g) => g,
+            Err(e) if e == FETCH_BUSY => return DeliverResult::Waiting,
+            Err(e) => return DeliverResult::Error(e),
+        };
+        let (body, msg) = match ch.fetch_next_held(target, &consumer, &fetch_guard).await {
             Ok(Some(pair)) => pair,
             Ok(None) => return DeliverResult::Idle,
             // Issue42 clear holds the fetch gate: do not start a new
@@ -852,7 +858,11 @@ impl Runtime {
         };
         let id = format!("{}:{}", target, info.stream_sequence);
         let seq = info.stream_sequence;
-        match self.state_of(&id) {
+        let state = self.state_of(&id);
+        // Protected decision captured under the fetch gate; a clear
+        // resolving this marker cannot interleave before this point.
+        drop(fetch_guard);
+        match state {
             Some(State::Delivered) => {
                 // Terminal redelivery:补 ACK only, never resend.
                 if Self::ack(&msg, target, &id).await {
@@ -962,11 +972,11 @@ impl Runtime {
                         return DeliverResult::Error("persist_clear_intent_resolve".into());
                     }
                     eprintln!("deliver {target} seq={seq} clear-intent absent, marker resolved");
-                    if Self::ack(&msg, target, &id).await {
-                        DeliverResult::Done
-                    } else {
-                        DeliverResult::Waiting
-                    }
+                    // F3: absent needs no ordinary ACK and must not
+                    // count as ACK/Delivered; dropping the held
+                    // message safely releases the head.
+                    drop(msg);
+                    DeliverResult::Done
                 } else {
                     eprintln!("deliver {target} seq={seq} clear-intent pending, send blocked");
                     DeliverResult::Waiting

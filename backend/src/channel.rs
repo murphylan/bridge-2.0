@@ -138,10 +138,28 @@ impl Channel {
         target: &str,
         c: &jetstream::consumer::PullConsumer,
     ) -> Result<Option<(String, jetstream::Message)>, String> {
-        let _guard = self
-            .gate(target)
-            .try_lock()
-            .map_err(|_| FETCH_BUSY.to_string())?;
+        let _guard = self.try_fetch_guard(target)?;
+        next_body(c).await
+    }
+    /// F2: caller holds the fetch gate across fetch + protected
+    /// state decision, so a clear cannot resolve a marker between
+    /// pull return and the deliver decision for the held message.
+    pub fn try_fetch_guard(
+        &self,
+        target: &str,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>, String> {
+        self.gate(target)
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| FETCH_BUSY.to_string())
+    }
+    pub async fn fetch_next_held(
+        &self,
+        target: &str,
+        c: &jetstream::consumer::PullConsumer,
+        _guard: &tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<Option<(String, jetstream::Message)>, String> {
+        let _ = target;
         next_body(c).await
     }
     pub async fn publish(
@@ -411,8 +429,64 @@ impl Channel {
                         }
                         marker_cleared = Some(if idx == 0 { "gpt" } else { "muse" });
                     }
-                    Some(Ok(_)) => {
-                        return Err(early("unknown", "clear_intent_pending"));
+                    Some(Ok(raw)) => {
+                        // F1: this explicit re-confirmation may
+                        // re-dispose the exact authorized marker
+                        // (identity already verified; subject must
+                        // match exactly). Not an automatic retry;
+                        // ordinary taken messages are untouched.
+                        if raw.subject.as_str() != format!("agent.{target}") {
+                            return Err(refused("clear_intent_subject_conflict"));
+                        }
+                        match bounded(deadline, stream.delete_message(*seq)).await {
+                            Some(Ok(true)) => {
+                                if !(hooks.resolve_intent)(
+                                    target,
+                                    *seq,
+                                    stream_name,
+                                    marker_created,
+                                ) {
+                                    return Err(early(
+                                        "unknown",
+                                        "clear_intent_resolve_failed",
+                                    ));
+                                }
+                                marker_cleared =
+                                    Some(if idx == 0 { "gpt" } else { "muse" });
+                            }
+                            Some(Ok(false)) => {
+                                let _ = (hooks.resolve_intent)(
+                                    target,
+                                    *seq,
+                                    stream_name,
+                                    marker_created,
+                                );
+                                return Err(early(
+                                    "unknown",
+                                    "clear_intent_delete_refused",
+                                ));
+                            }
+                            Some(Err(e))
+                                if matches!(
+                                    e.kind(),
+                                    DeleteMessageErrorKind::JetStream(_)
+                                ) =>
+                            {
+                                let _ = (hooks.resolve_intent)(
+                                    target,
+                                    *seq,
+                                    stream_name,
+                                    marker_created,
+                                );
+                                return Err(early(
+                                    "unknown",
+                                    "clear_intent_delete_refused",
+                                ));
+                            }
+                            _ => {
+                                return Err(early("unknown", "delete_unresolved"));
+                            }
+                        }
                     }
                     _ => {
                         return Err(early("unknown", "clear_intent_unproven"));

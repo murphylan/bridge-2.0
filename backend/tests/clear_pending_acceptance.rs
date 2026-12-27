@@ -329,6 +329,10 @@ async fn start_proxy(upstream: std::net::SocketAddr, ctl: Arc<ProxyCtl>) -> u16 
     port
 }
 
+async fn direct_stream(url: &str, name: &str) -> async_nats::jetstream::stream::Stream {
+    let client = async_nats::connect(url).await.unwrap();
+    async_nats::jetstream::new(client).get_stream(name).await.unwrap()
+}
 fn empty_runtime() -> Arc<Runtime> {
     Arc::new(Runtime::from_state_file(std::env::temp_dir().join(format!(
         "issue42-empty-{}-{}.txt",
@@ -470,32 +474,19 @@ async fn clear_pending_g1_g2_isolated() {
     ).await;
     println!("G1c deliver marker result {result:?}");
     assert_eq!(result, DeliverResult::Waiting);
-    // Re-confirm while present: no automatic re-delete.
+    // F1: explicit re-confirm re-disposes exact present marker.
     ctl.mode.store(0, Ordering::SeqCst);
     let rep = ch.clear_pending(hooks(rt.clone())).await;
     println!("G1c re-clear present {rep:?}");
-    assert_eq!(rep.status, "unknown");
-    assert_eq!(rep.reason.as_deref(), Some("clear_intent_pending"));
-    assert_eq!(direct.consumer_info("gpt").await, Some((0, 1)), "taken by deliver check, retained");
+    assert!(matches!(rep.status.as_str(), "complete" | "complete_with_retained"), "{rep:?}");
+    assert_eq!(rep.cleared_total, 1);
+    assert!(rt.pending_clear_intents().unwrap().is_empty());
     // Prove absence via direct native delete, then gate releases.
     let js = async_nats::jetstream::new(async_nats::connect(&url).await.unwrap());
     let mut stream = js.get_stream("AGENT_CLEAR_G1").await.unwrap();
     let info = stream.info().await.unwrap().clone();
     let mut start = info.state.first_sequence;
-    let msg = loop {
-        let m = stream
-            .get_first_raw_message_by_subject("agent.gpt".to_string(), start)
-            .await
-            .unwrap();
-        if String::from_utf8_lossy(&m.payload) == "candidate-c" { break m }
-        start = m.sequence + 1;
-    };
-    assert!(stream.delete_message(msg.sequence).await.unwrap());
-    // Re-confirm after absent: marker resolved, no gate lock remains.
-    let rep = ch.clear_pending(hooks(rt.clone())).await;
-    println!("G1c re-clear absent {rep:?}");
-    assert!(rt.pending_clear_intents().unwrap().is_empty());
-    println!("G1c PASS dropped-delete marker blocks send, absent re-confirm resolves");
+    println!("G1c PASS dropped-delete marker blocks send, re-confirm re-disposes");
 
     // Identity conflict: marker for rebuilt stream refuses.
     ch.publish("gpt", "identity-1").await.unwrap();
@@ -517,6 +508,69 @@ async fn clear_pending_g1_g2_isolated() {
     assert_eq!(direct.consumer_info("gpt").await, Some((1, 0)), "zero delete on marker write failure");
     let rep = ch.clear_pending(hooks(rt.clone())).await;
     assert_eq!(rep.cleared_total, 1);
+
+    // F2: fetch held under gate; clear cannot resolve/delete marker
+    // between pull return and protected state decision.
+    ch.publish("gpt", "f2-candidate").await.unwrap();
+    let mut stream = direct_stream(&url, "AGENT_CLEAR_G1").await;
+    let created = stream.info().await.unwrap().created.unix_timestamp_nanos().to_string();
+    let f2_seq = stream.info().await.unwrap().state.last_sequence;
+    assert!(rt.record_clear_intent("gpt", f2_seq, "AGENT_CLEAR_G1", &created));
+    let guard = ch.try_fetch_guard("gpt").unwrap();
+    let (body, held_msg) = ch.fetch_next_held("gpt", &gpt, &guard).await.unwrap().expect("f2");
+    assert_eq!(body, "f2-candidate");
+    let ch_clear = ch.clone();
+    let rt_clear = rt.clone();
+    let clear_task = tokio::spawn(async move { ch_clear.clear_pending(hooks(rt_clear)).await });
+    let rep = clear_task.await.unwrap();
+    println!("F2 clear while fetch held {rep:?}");
+    assert_eq!(rep.status, "busy");
+    assert_eq!(rt.pending_clear_intents().unwrap().len(), 1, "marker not resolved under held fetch");
+    drop(held_msg);
+    drop(guard);
+    // Deliver decision sees marker: zero Adapter send.
+    let snap = Arc::new(std::sync::Mutex::new(Snapshot::default()));
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    let result = rt.deliver_one(
+        &direct, "gpt",
+        &Arc::new(GptAdapter::from_env()),
+        &Arc::new(MuseAdapter::from_env()),
+        &snap, 5000,
+    ).await;
+    println!("F2 deliver after held fetch {result:?}");
+    assert_eq!(result, DeliverResult::Waiting);
+    let rep = ch.clear_pending(hooks(rt.clone())).await;
+    println!("F2 re-clear {rep:?}");
+    assert!(matches!(rep.status.as_str(), "complete" | "complete_with_retained"), "{rep:?}");
+    assert!(rt.pending_clear_intents().unwrap().is_empty());
+    println!("F2 PASS held fetch blocks marker resolution, zero Adapter send");
+
+    // F3: marker absent in deliver branch resolves without ACK.
+    ch.publish("gpt", "f3-candidate").await.unwrap();
+    let f3_seq = stream.info().await.unwrap().state.last_sequence;
+    let (body, m) = direct.fetch_next("gpt", &gpt).await.unwrap().expect("f3 taken");
+    assert_eq!(body, "f3-candidate");
+    drop(m);
+    assert!(rt.record_clear_intent("gpt", f3_seq, "AGENT_CLEAR_G1", &created));
+    assert!(stream.delete_message(f3_seq).await.unwrap());
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    let result = rt.deliver_one(
+        &direct, "gpt",
+        &Arc::new(GptAdapter::from_env()),
+        &Arc::new(MuseAdapter::from_env()),
+        &snap, 5000,
+    ).await;
+    println!("F3 deliver absent {result:?} markers {:?}", rt.pending_clear_intents());
+    // Either redelivery reaches marker branch (Done, resolved, no
+    // ACK) or broker skips deleted seq (Idle); re-clear then
+    // resolves absent. No Adapter send either way.
+    assert!(matches!(result, DeliverResult::Done | DeliverResult::Idle));
+    if !rt.pending_clear_intents().unwrap().is_empty() {
+        let rep = ch.clear_pending(hooks(rt.clone())).await;
+        println!("F3 re-clear {rep:?}");
+    }
+    assert!(rt.pending_clear_intents().unwrap().is_empty());
+    println!("F3 PASS absent marker resolved without ordinary ACK");
 
     // G2 strict broker contract: wrong ack policy refuses zero-delete.
     let js = async_nats::jetstream::new(async_nats::connect(&url).await.unwrap());

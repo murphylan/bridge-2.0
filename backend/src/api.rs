@@ -451,6 +451,7 @@ async fn factory_snapshot(
     let mut metrics = serde_json::Value::Null;
     let mut recommended = serde_json::Value::Null;
     let mut current = serde_json::Value::Null;
+    let mut active = serde_json::Value::Null;
     if let Some(pid) = &selected {
         if !projects.iter().any(|p| &p.id == pid) {
             return problem(
@@ -481,24 +482,41 @@ async fn factory_snapshot(
             Ok(id) => serde_json::json!(id),
             Err(e) => return map_err(e),
         };
-        let tid = match &q.task_id {
-            Some(id) => Some(id.clone()),
-            None => match f
-                .list(crate::factory::TaskQuery {
-                    project_id: pid.clone(),
-                    status: Some(crate::factory::TaskStatus::InProgress),
-                    milestone_id: None,
-                    limit: Some(1),
-                    offset: Some(0),
-                })
-                .await
-            {
-                Ok(p) => p.items.first().map(|t| t.id.clone()),
-                Err(e) => return map_err(e),
-            },
+        // activeTask: real InProgress projection, independent of taskId/pagination.
+        let active_id = match f
+            .list(crate::factory::TaskQuery {
+                project_id: pid.clone(),
+                status: Some(crate::factory::TaskStatus::InProgress),
+                milestone_id: None,
+                limit: Some(1),
+                offset: Some(0),
+            })
+            .await
+        {
+            Ok(p) => p.items.first().map(|t| t.id.clone()),
+            Err(e) => return map_err(e),
         };
-        if let Some(id) = tid {
-            match f.get(&id).await {
+        if let Some(id) = &active_id {
+            match f.get(id).await {
+                Ok(d) => {
+                    if &d.task.project_id != pid {
+                        return problem(
+                            StatusCode::NOT_FOUND,
+                            "not_found",
+                            format!("task {id}"),
+                            None,
+                        );
+                    }
+                    active = serde_json::to_value(d).unwrap_or_default();
+                }
+                Err(e) => return map_err(e),
+            }
+        }
+        // currentTask compat: selected detail, else activeTask; same ID reuses.
+        match &q.task_id {
+            None => current = active.clone(),
+            Some(id) if Some(id) == active_id.as_ref() => current = active.clone(),
+            Some(id) => match f.get(id).await {
                 Ok(d) => {
                     if &d.task.project_id != pid {
                         return problem(
@@ -511,7 +529,7 @@ async fn factory_snapshot(
                     current = serde_json::to_value(d).unwrap_or_default();
                 }
                 Err(e) => return map_err(e),
-            }
+            },
         }
     }
     let (epoch, started, cursor, gap, events, recent, counts, na, nd, alerts) = match &st.telemetry
@@ -585,7 +603,7 @@ async fn factory_snapshot(
     Json(serde_json::json!({
   "generatedAtMs":now,"epoch":epoch,"startedAtMs":started,"eventCursor":cursor,"cursorGap":gap,
   "projects":projects,"selectedProjectId":selected,"tasks":tasks,"taskMetrics":metrics,
-  "recommendedTaskId":recommended,"currentTask":current,"heartbeat":hb,
+  "recommendedTaskId":recommended,"currentTask":current,"activeTask":active,"heartbeat":hb,
   "agents":agents,
   "patrol":agents,
   "channel":channel,

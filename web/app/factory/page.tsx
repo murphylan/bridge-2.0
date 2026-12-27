@@ -163,8 +163,8 @@ function Scene(){
 }
 function Current({onOpen}:{onOpen:(id:string)=>void}){
  const detail=useFactoryStore(s=>s.snapshot?.currentTask),entries=useFactoryStore(s=>s.snapshot?.tasks?.items),generated=useFactoryStore(s=>s.snapshot?.generatedAtMs);
- const active=entries?.find(t=>t.status==='InProgress')??(detail?.status==='InProgress'?detail:undefined);
- const d=detail?.id===active?.id?detail:active;
+ const active=entries?.find(t=>t.status==='InProgress');
+ const d=detail??active;
  const checks=detail?.id===d?.id?detail?.checks:undefined;
  const counts=(kind:string)=>{const a=checks?.filter(c=>c.kind===kind);return a?.length?{yes:a.filter(c=>c.result==='Pass').length,total:a.length}:null;};
  const dor=counts('DoR'),dod=counts('DoD'),elapsed=d&&generated?Math.max(0,Math.floor((generated-Date.parse(d.createdAt))/1000)):NaN;

@@ -524,6 +524,19 @@ impl Runtime {
                             }
                         };
                         snap.lock().unwrap().observe_state(state, now_ms());
+                        // Nudge check with the just-landed state:
+                        // the deliver task ticks in phase with
+                        // mark_state_pending, so its check always
+                        // sees the pending window.
+                        rt.maybe_nudge(
+                            "muse",
+                            &ch,
+                            &gpt,
+                            &muse,
+                            &snap,
+                            heartbeat_ms,
+                        )
+                        .await;
                     }
                     if let Some(t) = crate::telemetry::global() {
                         let (valid, observed, changed) = {

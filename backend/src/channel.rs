@@ -842,3 +842,17 @@ mod tests {
         assert_eq!(rep.directions.len(), 2);
     }
 }
+
+#[cfg(test)]
+mod a06_tests {
+    use super::*;
+    #[tokio::test]
+    #[ignore]
+    async fn a06_duplicate_id_dedup() {
+        let ch = Channel::connect_stream("nats://127.0.0.1:14227", "AGENT_A06").await.unwrap();
+        let d1 = ch.publish_with_id("gpt", "a06-body", "muse", "a06-test-id-1").await.unwrap();
+        let d2 = ch.publish_with_id("gpt", "a06-body", "muse", "a06-test-id-1").await.unwrap();
+        assert!(!d1);
+        assert!(d2, "second publish same Nats-Msg-Id must be duplicate");
+    }
+}

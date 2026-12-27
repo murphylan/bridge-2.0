@@ -1,6 +1,6 @@
 import {create} from 'zustand';
 
-export type Task={id:string;title:string;description:string;status:string;assignee?:string;branch?:string;prNumber?:number;blocker?:string;revision:number;createdAt:string;completedAt?:string;updatedAt:string};
+export type Task={id:string;title:string;description:string;priority?:number;status:string;assignee?:string;branch?:string;prNumber?:number;blocker?:string;milestoneId?:string;resolutionNote?:string;revision:number;createdAt:string;completedAt?:string;updatedAt:string};
 export type Check={id:string;kind:string;text:string;result:string;evidence?:string};
 // TaskDetail uses serde(flatten) in the existing REST contract.
 export type TaskDetail=Task & {checks:Check[]};

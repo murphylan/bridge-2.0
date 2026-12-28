@@ -115,11 +115,18 @@ impl<B: AxBackend> Sender<B> {
         if s.session != p.session || s.editors != 1 { return Err(34); }
         if s.busy { return Err(12); }
         let draft = s.draft.as_deref().ok_or(33)?;
-        if !s.rows.ends_with(before)
-            || echo_count(&s.rows, message) != echo_count(before, message)
-            || !self.backend.current_window(&initial.handle) { return Err(34); }
+        if !self.backend.current_window(&initial.handle) { return Err(34); }
+        // Already empty: nothing to submit or clear, whatever the
+        // history drift/echo (delivered or manually sent). Caller
+        // Parks and releases the head; never press here.
         if strip(draft).is_empty() { return Ok("already_clear"); }
         if draft != message { return Err(34); }
+        // Exact own draft, but echo already in history beyond
+        // before: may be delivered, never clear. History suffix
+        // itself is not required (last-5 window slides).
+        if echo_count(&s.rows, message) > echo_count(before, message) {
+            return Err(34);
+        }
         if !self.pause.is_file() { return Err(17); }
         if !self.backend.set_value(&initial.handle, "") { return Err(16); }
         let next = self.backend.scan().map_err(|_| 16)?;
@@ -128,7 +135,7 @@ impl<B: AxBackend> Sender<B> {
             || n.session != p.session || n.busy || n.editors != 1
             || n.draft.as_deref().is_none_or(|d| !strip(d).is_empty())
             || user_texts(&n.rows) != user_texts(&s.rows)
-            || echo_count(&n.rows, message) != echo_count(before, message) {
+            || echo_count(&n.rows, message) != echo_count(&s.rows, message) {
             return Err(16);
         }
         Ok("cleared")
@@ -171,7 +178,16 @@ impl<B: AxBackend> Sender<B> {
         // including same-text (could be the user's own draft).
         // Same text alone never authorizes AXPress.
         if recover.is_none() && !strip(draft).is_empty() { return Err(34); }
-        if !s.rows.ends_with(before) || !self.backend.current_window(&initial.handle) {
+        // Recovery: proof+exact draft verified above is the
+        // authority; history may have drifted since the attempt
+        // (last-5 window), suffix check would deadlock forever.
+        // Echo already increased: may be delivered, never press.
+        if recover.is_some()
+            && echo_count(&s.rows, message) > echo_count(before, message) {
+            return Err(34);
+        }
+        if (recover.is_none() && !s.rows.ends_with(before))
+            || !self.backend.current_window(&initial.handle) {
             return Err(32);
         }
         if !self.pause.is_file() { return Err(17); }
@@ -731,6 +747,42 @@ mod tests {
             Ok(busy2)]),pause:p.0.clone()};
         assert_eq!(s.clear_own_draft("msg",&before,"gpt:7",Some(&proof)),Err(16));
         assert_eq!((s.backend.presses,s.backend.focuses),(0,0));
+    }
+    #[test]
+    fn g10_recovery_history_drift() {
+        let p=Pause::new(); let before=vec![row("hi")];
+        let proof=ProofIn{session:"s".into(),message_id:"gpt:7".into(),
+            fingerprint:body_fingerprint("msg")};
+        let drifted=vec![row("later"),row("reply")];
+        // Exact own draft + drifted history: recovery delivers.
+        let mut s=Sender{backend:Fake::new(vec![Ok(data("msg",drifted.clone())),
+            Ok(data("msg",drifted.clone())),
+            Ok(data("",vec![row("later"),row("reply"),row("msg")]))]),
+            pause:p.0.clone()};
+        assert!(s.send_inner("msg",&before,"gpt:7",Some(&proof)).is_ok());
+        assert_eq!((s.backend.sets,s.backend.presses),(0,1));
+        // Echo already present + exact draft: never press.
+        let echoed=vec![row("later"),row("msg")];
+        let mut s=Sender{backend:Fake::new(vec![Ok(data("msg",echoed))]),
+            pause:p.0.clone()};
+        assert_eq!(s.send_inner("msg",&before,"gpt:7",Some(&proof)),Err(34));
+        assert_eq!((s.backend.sets,s.backend.presses),(0,0));
+        // Normal send keeps suffix guard.
+        let mut s=Sender{backend:Fake::new(vec![Ok(data("",drifted.clone()))]),
+            pause:p.0.clone()};
+        assert_eq!(s.send_message("msg",&before),Err(32));
+        // Clear: empty draft + drift/echo = already_clear, zero touch.
+        let mut s=Sender{backend:Fake::new(vec![Ok(data("",drifted.clone()))]),
+            pause:p.0.clone()};
+        assert_eq!(s.clear_own_draft("msg",&before,"gpt:7",Some(&proof)),
+            Ok("already_clear"));
+        assert_eq!(s.backend.sets,0);
+        // Clear: exact draft + drift, no echo: cleared, zero press.
+        let mut s=Sender{backend:Fake::new(vec![Ok(data("msg",drifted.clone())),
+            Ok(data("",drifted))]),pause:p.0.clone()};
+        assert_eq!(s.clear_own_draft("msg",&before,"gpt:7",Some(&proof)),
+            Ok("cleared"));
+        assert_eq!((s.backend.sets,s.backend.presses),(1,0));
     }
     #[test]
     fn g06_proof_file() {

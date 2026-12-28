@@ -486,7 +486,12 @@ int main(int argc, const char *argv[]){
             if(![win isEqual:window(app)])return 23;
             return guard(rows,second,YES);
         }
-        NSData *json=[NSJSONSerialization dataWithJSONObject:rows options:0 error:NULL];
+        // Same snapshot contract as Sender FFI library_scan: session
+        // identity (AXWebArea title) + rows from this one walk, so
+        // parse_snapshot can bind Recoverable proof session. Bare
+        // rows made session always None and blocked the FIFO head.
+        NSDictionary *snapshot=@{@"session":sessionTitle?:@"", @"rows":rows};
+        NSData *json=[NSJSONSerialization dataWithJSONObject:snapshot options:0 error:NULL];
         [NSFileHandle.fileHandleWithStandardOutput writeData:json];
         return 0;
     }

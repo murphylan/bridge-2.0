@@ -321,3 +321,14 @@ Muse 报告 scanner 静态库存在，但没有 set_value/press 符号。核对1
 - REGISTER/UPDATE：对明确已授权新目标，先查项目及现有任务防重复；同目标维护原 ID，确认的新独立目标通过现有任务 API 登记完整描述及 DoR/DoD，不让用户另填清单。存在合法直连接口时 Agent 实际调用；否则由唯一 Muse 通过本机正式 API 执行，回传 ID、total、revision 与 checks 读回，区分请求与落地。普通咨询、无授权设计讨论、催办或返修不新建任务。
 - EXECUTE/REVIEW：按实际优先级、单主线及授权推进；责任交接和真实 PR/分支/阻塞/检查结果及时回写同一任务，完成以完整可验证 DoD 为准。跨会话 INIT/REFRESH 先读实际权威任务/API/PR 与设计，避免从旧计划重复派发、登记或假结项。
 - OBSERVE/RECORD：数字工厂从权威快照显示动态任务数、当前任务、真实 PR 与证据；通信有真实关联才显示，未知留空，不使通信依赖任务存在。以真实交付和经验沉淀持续进化，非程序自动决策。I02/I03/0018 验收仍须各自实际证据；新目标登记成功不代表全部综合验收通过。
+
+
+## 3.11 Shell Executor 独立运行与冷启动恢复（2026-12-28，既有设计执行补充）
+
+本节更新 §3.7.3–3.9 中早期“外部 Shell 接口尚待实现”的历史说明，不改变 Shell 执行架构。PR45 已合入 bridge2.0@659d0a0，冻结候选 b32b84e 源码实际提供 `POST /api/v1/shell/executions` 与 `GET /api/v1/shell/executions/{requestId}`。正式调用使用 loopback、受权 Bearer、登记项目及 `requestId/projectId/argv/timeoutSecs/target`，由 API 原子认领→`executor::agent_run_cancellable`→Factory 项目 root→现有 Rust argv 执行→SQLite 终态→现有 Channel 回执。202 不等于成功，GET 终态为执行权威；queued 不等于 Agent 已收到。重复同 ID 同意图不重复执行，未知先查、不重放。原白名单、并发、单次超时、进程组清理、受控 PATH/HOME、配置与安全约束不变；不新增 CLI 子命令、MCP、后台服务、请求目录或公网入口。
+
+**独立性约束**：Bridge 1.0 本机代码、进程、旧 worktree、工具执行器、请求结果目录和旧路径不得作为 2.0 执行前提。正式使用路径以更新的 `skills/bridge/SKILL.md` SHELL 段为准。GPT 没有真实 Mac loopback 路由时通过已有 SEND 交唯一 Muse；Muse 必须通过实际获准的 2.0 本地 API 路由，而非把 VM 自身 localhost、旧 watch executor 或直接 shell 当作 2.0 Shell。缺失访问路径应如实报告首个阻塞，必要变化由用户裁决，不能为恢复功能开放公网或擅增架构。旧1.0远程仓库及历史保持不变。
+
+**恢复验收**：在1.0零进程且旧路径不可用、2.0正式 stop/start 之后，验证当前2.0 Backend/配置/登记项目根及真实请求 ID，依次实际执行只读 pwd、git版本或HEAD、cargo/node/npm版本，回读每个终态和退出码；工具版本检查不等同于完整工程编译，后者独立记录。复用已通过 PR45 的幂等、超时、进程组及回执测试证据，只有实际缺口才最小修复；不要重放旧未知请求。独立检查回执到达、fresh_echo/ACK、PM与双向通信，实际构建输入也不指向被删除的1.0。启动配置、可执行路径、旧硬编码认证、符号链接及自动启动凭据均核对真实对象，不打印秘密。
+
+**当前报告与边界**：Murphy/Muse 报告1.0本地清除、四处依赖迁移、2.0 b32b84e冷启动后真实 Shell API 的 pwd、git b32b84e、cargo 1.100.1、node v24.18.0、npm 11.16.0 均 succeeded/exit0，requestId核对，Heartbeat/PM及双向Delivered恢复。此为用户回传的实机结果，GPT只核对源代码与既有PR45证据，并未独立运行Mac；完整编译、各回执明细及其余发行验收按现有0107/0018真实状态保留。0115的最小化复测另行验收，不将本轮Shell结果视作最小化PASS。

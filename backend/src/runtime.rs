@@ -374,6 +374,24 @@ fn observe_delivery(id: &str, state: &str, reason: Option<&str>) {
 fn is_shell_receipt(body: &str) -> bool {
     body.starts_with("[Bridge Shell Executor] requestId=")
 }
+
+/// §3.11 task-aware nudge: an InProgress task makes its assignee
+/// eligible even after a normal reply cleared awaiting_reply.
+/// Read-only SQLite lookup; any error means not eligible (fail
+/// closed, original gates unchanged).
+fn task_aware_nudge_target() -> Option<String> {
+    let db = std::env::var("BRIDGE_DB").ok()?;
+    let conn = rusqlite::Connection::open_with_flags(
+        &db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    let assignee: String = conn.query_row(
+        "SELECT assignee FROM tasks WHERE status='InProgress' AND assignee IS NOT NULL ORDER BY priority DESC LIMIT 1",
+        [], |r| r.get(0)).ok()?;
+    match assignee.to_ascii_lowercase().as_str() {
+        "gpt" => Some("gpt".into()),
+        "muse" => Some("muse".into()),
+        _ => None,
+    }
+}
 pub struct Runtime {
     states: Mutex<HashMap<String, State>>,
     state_file: PathBuf,
@@ -671,11 +689,8 @@ impl Runtime {
             })
     }
     fn nudge_eligible(&self, target: &str) -> bool {
-        self.awaiting_reply
-            .lock()
-            .expect("awaiting lock")
-            .as_deref()
-            == Some(target)
+        self.awaiting_reply.lock().expect("awaiting lock").as_deref() == Some(target)
+            || task_aware_nudge_target().as_deref() == Some(target)
     }
     fn send_still_running(&self, target: &str) -> bool {
         let mut pending = self.pending_sends.lock().expect("pending lock");

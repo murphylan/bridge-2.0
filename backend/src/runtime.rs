@@ -375,23 +375,6 @@ fn is_shell_receipt(body: &str) -> bool {
     body.starts_with("[Bridge Shell Executor] requestId=")
 }
 
-/// §3.11 task-aware nudge: an InProgress task makes its assignee
-/// eligible even after a normal reply cleared awaiting_reply.
-/// Read-only SQLite lookup; any error means not eligible (fail
-/// closed, original gates unchanged).
-fn task_aware_nudge_target() -> Option<String> {
-    let db = std::env::var("BRIDGE_DB").ok()?;
-    let conn = rusqlite::Connection::open_with_flags(
-        &db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
-    let assignee: String = conn.query_row(
-        "SELECT assignee FROM tasks WHERE status='InProgress' AND assignee IS NOT NULL ORDER BY priority DESC LIMIT 1",
-        [], |r| r.get(0)).ok()?;
-    match assignee.to_ascii_lowercase().as_str() {
-        "gpt" => Some("gpt".into()),
-        "muse" => Some("muse".into()),
-        _ => None,
-    }
-}
 pub struct Runtime {
     states: Mutex<HashMap<String, State>>,
     state_file: PathBuf,
@@ -403,6 +386,10 @@ pub struct Runtime {
     /// last nudge send time per target (timer reset, 1.6.5).
     awaiting_reply: Mutex<Option<String>>,
     last_nudge_ms: Mutex<HashMap<String, u64>>,
+    /// 3.11: existing Factory/SQLx handle (same instance as
+    /// task API); None = task eligibility unavailable, reply
+    /// nudge and all other modules unaffected.
+    factory: Mutex<Option<crate::factory::Factory>>,
 }
 impl Runtime {
     pub fn new() -> Self {
@@ -475,6 +462,7 @@ impl Runtime {
             pending_sends: Mutex::new(HashMap::new()),
             awaiting_reply: Mutex::new(None),
             last_nudge_ms: Mutex::new(HashMap::new()),
+            factory: Mutex::new(None),
         }
     }
     fn proof_file(&self, id: &str) -> PathBuf {
@@ -688,9 +676,29 @@ impl Runtime {
                 since.is_some_and(|t| !unknown_expired(t, now))
             })
     }
-    fn nudge_eligible(&self, target: &str) -> bool {
+    pub fn set_factory(&self, f: crate::factory::Factory) {
+        *self.factory.lock().expect("factory lock") = Some(f);
+    }
+    fn reply_eligible(&self, target: &str) -> bool {
         self.awaiting_reply.lock().expect("awaiting lock").as_deref() == Some(target)
-            || task_aware_nudge_target().as_deref() == Some(target)
+    }
+    /// 3.11 eligibility reason: "reply" | "task" | "none".
+    /// Task lookup is short bounded async via existing Factory;
+    /// any failure/timeout = no task eligibility only.
+    async fn nudge_eligibility(&self, target: &str) -> &'static str {
+        if self.reply_eligible(target) { return "reply"; }
+        let factory = self.factory.lock().expect("factory lock").clone();
+        if let Some(f) = factory {
+            let got = tokio::time::timeout(
+                Duration::from_secs(2), f.current_task_assignee()).await;
+            if let Ok(Some(a)) = got {
+                if a == target { return "task"; }
+            }
+        }
+        "none"
+    }
+    fn nudge_eligible(&self, target: &str) -> bool {
+        self.reply_eligible(target)
     }
     fn send_still_running(&self, target: &str) -> bool {
         let mut pending = self.pending_sends.lock().expect("pending lock");
@@ -1068,11 +1076,11 @@ impl Runtime {
             eprintln!("nudge {target} outcome Waiting reason=disabled");
             return;
         }
-        let eligible = self.nudge_eligible(target);
-        if !eligible {
+        let eligibility = self.nudge_eligibility(target).await;
+        if eligibility == "none" {
             let awaiting = self.awaiting_reply.lock()
                 .expect("awaiting lock").clone();
-            eprintln!("nudge {target} outcome Waiting reason=not_eligible awaiting={awaiting:?}");
+            eprintln!("nudge {target} outcome Waiting reason=not_eligible eligibility=none awaiting={awaiting:?}");
             return;
         }
         let pending = match ch.consumer_info(target).await {
@@ -1116,6 +1124,13 @@ impl Runtime {
                 now.saturating_sub(last_nudge));
             return;
         }
+        // 3.11: recheck current task/reply state after async
+        // waits, immediately before persisting/sending.
+        let eligibility = self.nudge_eligibility(target).await;
+        if eligibility == "none" {
+            eprintln!("nudge {target} outcome Waiting reason=eligibility_lost eligibility=none");
+            return;
+        }
         let before = snap.turns.clone();
         let id = format!("nudge:{target}:{now}");
         if !self.commit(
@@ -1139,7 +1154,7 @@ impl Runtime {
         let Some(outcome) = self.send_bounded(&id, target, "继续", &before, gpt, muse, None).await else {
             return;
         };
-        eprintln!("nudge {target} outcome={outcome:?}");
+        eprintln!("nudge {target} outcome={outcome:?} eligibility={eligibility}");
         match outcome {
             SendOutcome::Delivered(_) => {
                 if self.commit(&id, None) {
@@ -2328,6 +2343,29 @@ mod tests {
         assert!(rt.nudge_eligible("muse"));
         rt.note_legal_reply("muse");
         assert!(!rt.nudge_eligible("muse"));
+    }
+    #[test]
+    fn task_nudge_eligibility_rules() {
+        use crate::factory::{task_nudge_assignee, Task, TaskStatus};
+        let mk = |status: TaskStatus, assignee: Option<&str>, blocker: Option<&str>| Task {
+            id: "BRIDGE-2-0117".into(), project_id: "bridge-2".into(),
+            title: "t".into(), description: String::new(), priority: 1,
+            status, assignee: assignee.map(Into::into), branch: None,
+            pr_number: None, blocker: blocker.map(Into::into),
+            milestone_id: None, resolution_note: None,
+            created_at: String::new(), updated_at: String::new(),
+            completed_at: None, revision: 1,
+        };
+        let one = vec![mk(TaskStatus::InProgress, Some("Muse"), None)];
+        assert_eq!(task_nudge_assignee(&one, 1).as_deref(), Some("muse"));
+        assert_eq!(task_nudge_assignee(&[mk(TaskStatus::Completed, Some("muse"), None)], 1), None);
+        assert_eq!(task_nudge_assignee(&[mk(TaskStatus::InProgress, Some("muse"), Some("wait ruling"))], 1), None);
+        assert_eq!(task_nudge_assignee(&[], 0), None);
+        assert_eq!(task_nudge_assignee(&one, 2), None);
+        assert_eq!(task_nudge_assignee(&[mk(TaskStatus::InProgress, Some("murphy"), None)], 1), None);
+        assert_eq!(task_nudge_assignee(&[mk(TaskStatus::InProgress, None, None)], 1), None);
+        let g = vec![mk(TaskStatus::InProgress, Some("GPT"), Some("  "))];
+        assert_eq!(task_nudge_assignee(&g, 1).as_deref(), Some("gpt"));
     }
     #[test]
     fn nudge_unknown_expiry() {

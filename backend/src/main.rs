@@ -89,6 +89,9 @@ async fn main() -> ExitCode {
         }
     }
     let runtime = std::sync::Arc::new(runtime::Runtime::new());
+    if let Some(f) = &factory {
+        runtime.set_factory(f.clone());
+    }
     let channel_slot: std::sync::Arc<
         std::sync::RwLock<Option<std::sync::Arc<Channel>>>,
     > = Default::default();

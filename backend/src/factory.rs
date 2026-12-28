@@ -394,6 +394,21 @@ fn shell_from_row(r: &sqlx::sqlite::SqliteRow) -> Result<ShellExecution, Factory
     })
 }
 
+/// Pure 3.11 eligibility: exactly one InProgress task, no
+/// explicit blocker, assignee is a known agent.
+pub fn task_nudge_assignee(items: &[Task], total: i64) -> Option<String> {
+    if total != 1 || items.len() != 1 { return None; }
+    let t = &items[0];
+    if t.status != TaskStatus::InProgress { return None; }
+    if t.blocker.as_deref().is_some_and(|b| !b.trim().is_empty()) {
+        return None;
+    }
+    match t.assignee.as_deref().map(str::to_ascii_lowercase).as_deref() {
+        Some("gpt") => Some("gpt".into()),
+        Some("muse") => Some("muse".into()),
+        _ => None,
+    }
+}
 #[derive(Clone)]
 pub struct Factory {
     pool: SqlitePool,
@@ -558,6 +573,20 @@ impl Factory {
                 })
             })
             .collect()
+    }
+    /// 3.11: assignee of the unique current InProgress task.
+    /// Ambiguous (not exactly one project / not exactly one
+    /// InProgress), explicitly blocked, or unknown assignee
+    /// means no task-nudge eligibility (fail closed).
+    pub async fn current_task_assignee(&self) -> Option<String> {
+        let projects = self.projects().await.ok()?;
+        if projects.len() != 1 { return None; }
+        let page = self.list(TaskQuery {
+            project_id: projects[0].id.clone(),
+            status: Some(TaskStatus::InProgress),
+            milestone_id: None, limit: Some(2), offset: Some(0),
+        }).await.ok()?;
+        task_nudge_assignee(&page.items, page.total)
     }
     pub async fn project_count(&self) -> Result<u64, FactoryError> {
         let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM projects")

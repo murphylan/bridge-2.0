@@ -289,6 +289,8 @@ Muse 报告 scanner 静态库存在，但没有 set_value/press 符号。核对1
 
 构建实施：既有已验证 scanner 静态库（通常 libbridge_ax_scan.a）作为本地 build 输入，cargo build.rs 在 macOS 且明确启用 native sender 构建时链接库及 Cocoa、ApplicationServices、CoreFoundation framework；保持本地构建输入明确、绝对、可复核，不把私有机器路径/1.0源码提交公开仓库。不要要求 scanner 提供 bridge_ax_set_value 或 bridge_ax_press。Rust 代码直接声明上述系统 ABI，不重编原生扫描器、不修改生产安装。先用 nm 核对 scanner 6组 ABI，验证系统链接和专用 sender 一次实际只读扫描（不得向生产会话写入）；构建或TCC仍失败时保留具体首条错误，GPT裁决。之后继续原同一 PR35，完成全量实现及隔离验证。这不是对未知消息重发或放松门禁的授权。
 
+**2026-12-28 独立构建纠正（0115 发现的前置缺口，Murphy 要求内置完整 AX 源码）**：1.0 本地清理后迁移的静态库 `nm` 缺 `bridge_ax_current_window`，本地 ax.m 副本也缺该函数；该符号自 b32b84e 即为既有 ABI，非 PR68 新增。此处替换本小节早先“外部静态库作为本地构建输入/不重编原生扫描器”约定：将经核实的 `bridge-1.0-final:rust-pm/ax.m`（blob `f0b8480c4d9224982bd191e47c5b3ab90fdc2a7d`）完整、无逻辑改动迁为2.0自有 `backend/ax.m`，六组既有 ABI 全保留；不引入1.0运行代码其他模块、不修改1.0远端、不保留外部旧静态库依赖。`backend/build.rs` 在 macOS 使用系统 xcrun/clang/ar，从同一源生成 Cargo OUT_DIR 下 `libbridge_ax_scan.a` 及独立只读 `bridge-ax`，Rust Sender 链接该静态库；非 macOS 不执行 native 构建。旧 BRIDGE_AX_SCAN_LIB 不再作为构建输入。生产仍沿用 `ax_bin_dir` 的独立安装契约：Muse 在干净候选 target 以 `cargo build --release --message-format=json` 获取本包 build-script-executed 的实际 out_dir 及 Sender compiler-artifact executable，将二者核对哈希并复制到独立候选目录（不能覆盖运行产物），分别运行两项 reader 自检、nm 核对六组导出、cargo test/build及Mac授权只读读取，确认TCC/实际bundle/窗口身份；无1.0本地目录或外部库仍可重建。仅为独立构建及 ABI 修复，不改变AX读写、超时、安全防护与运行行为，不把构建通过视作最小化通过；独立PR审查与真实测试后另行裁决部署。PR68暂停且不合并。
+
 ## 3.9.7 BRIDGE-2-0107 完整产品验收及文档归档 — 方法级冻结（2026-12-27，GPT）
 
 ### 3.9.7.1 基线及边界

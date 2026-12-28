@@ -111,7 +111,7 @@ pub fn confirm_delivery(before: &[Turn], after: &[Turn], body: &str) -> bool {
 // session rows; send requires Idle, empty draft (enforced by sender),
 // receipt sent+echo_confirmed, then fresh_echo re-read confirmation.
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 #[derive(Debug, Clone)]
 pub struct GptAdapter {
@@ -206,6 +206,36 @@ pub fn body_fingerprint(body: &str) -> String {
     body.hash(&mut h);
     format!("{:016x}", h.finish())
 }
+/// 0115: sender-persisted ownership proof, written only after
+/// AXValue + same-session exact readback, before press. Valid only
+/// with wrote+readback, non-empty session, exact message id, and
+/// (when the caller knows it) exact body fingerprint. Runtime
+/// load() passes fingerprint=None (body not yet fetched); the
+/// adopted fingerprint is then bound against the real body in
+/// deliver_one before any press.
+pub fn read_proof_file(path: &Path, message_id: &str,
+                       fingerprint: Option<&str>) -> Option<RecoverProof> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    if v["wrote"].as_bool() != Some(true)
+        || v["readback"].as_bool() != Some(true) {
+        return None;
+    }
+    let session = v["session"].as_str().filter(|s| !s.is_empty())?;
+    if v["message_id"].as_str() != Some(message_id) {
+        return None;
+    }
+    let fp = v["fingerprint"].as_str().filter(|s| !s.is_empty())?;
+    if fingerprint.is_some_and(|f| f != fp) {
+        return None;
+    }
+    Some(RecoverProof {
+        session: session.into(),
+        message_id: message_id.into(),
+        fingerprint: fp.into(),
+        reason: "proof_file".into(),
+    })
+}
 /// Exit 35 is trusted only with a structured proof bound to this
 /// exact message id + body fingerprint + session. Anything else
 /// returns None (caller maps to Unknown, never Wait).
@@ -287,6 +317,19 @@ pub fn reconcile_confirm(proof_session: &str, scan: &(Option<String>, Vec<Turn>)
     scan.0.as_deref() == Some(proof_session)
         && confirm_delivery(before, &scan.1, body)
 }
+/// 0115 disposal receipt: only the sender's verified clear
+/// outcomes count; anything else is not disposal.
+/// 0115 (8137181285) disposal outcome. Retry = busy/read failure/
+/// foreign draft/worker error: caller retains intent+proof and
+/// retries next patrol; never press, never release the head.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ClearOutcome { Cleared, Delivered, Retry }
+pub fn parse_clear_receipt(raw: &str) -> bool {
+    let v: serde_json::Value = serde_json::from_str(raw).unwrap_or_default();
+    v["sent"].as_bool() == Some(true)
+        && matches!(v["ledger_echo_proof"].as_str(),
+                    Some("cleared" | "already_clear"))
+}
 pub fn classify(echo: bool, strong: bool, reread: bool, proof: String) -> SendOutcome {
     if echo && (strong || reread) {
         SendOutcome::Delivered(proof)
@@ -342,10 +385,59 @@ impl GptAdapter {
     }
     pub fn send_recover(&self, body: &str, before: &[Turn], message_id: &str,
                         recover_proof: Option<&RecoverProof>) -> SendOutcome {
+        self.send_recover_proof(body, before, message_id, recover_proof, None)
+    }
+    /// 0115 (8137092198) exhausted-retry disposal: ask the sender to clear a
+    /// proof-bound own draft (fresh exact-draft/history/echo
+    /// evidence inside the sender; foreign draft untouched).
+    /// Cleared only on verified cleared/already_clear receipt
+    /// with no delivery reread; Delivered if the reread confirms
+    /// fresh echo; every failure (busy Err12, scan/read failure,
+    /// foreign draft, bad receipt, worker error) is Retry.
+    pub fn clear_own_draft(&self, body: &str, before: &[Turn],
+                           message_id: &str, proof: &RecoverProof)
+                           -> ClearOutcome {
         let req = serde_json::json!({"send": body, "message_id": message_id,
+            "clear_own_draft": true,
+            "recover_proof": {"session": proof.session,
+                "message_id": proof.message_id,
+                "fingerprint": proof.fingerprint},
+            "before": before.iter().map(|t| serde_json::json!(
+                {"role": t.role, "text": t.text})).collect::<Vec<_>>()});
+        match run_worker(&self.sender_bin, &self.bundle_id, &req.to_string(), 22) {
+            Ok(raw) if parse_clear_receipt(&raw) => {
+                if self.reread_confirmed(before, body, Some(proof)) {
+                    ClearOutcome::Delivered
+                } else {
+                    ClearOutcome::Cleared
+                }
+            }
+            _ => ClearOutcome::Retry,
+        }
+    }
+    /// 0115 variant: proof_file is where the sender persists
+    /// ownership proof after write+readback, before press. On
+    /// Unknown outcomes (16 / unproven 35 / worker uncertain) after
+    /// a reread that does not confirm delivery, a valid proof file
+    /// converts the outcome to Recoverable, never blind Parked.
+    pub fn send_recover_proof(&self, body: &str, before: &[Turn],
+                              message_id: &str,
+                              recover_proof: Option<&RecoverProof>,
+                              proof_file: Option<&Path>) -> SendOutcome {
+        let req = serde_json::json!({"send": body, "message_id": message_id,
+            "proof_file": proof_file.map(|p| p.to_string_lossy().into_owned()),
             "recover_proof": recover_proof.map(|p| serde_json::json!({
                 "session": p.session, "message_id": p.message_id,
                 "fingerprint": p.fingerprint})), "before": before.iter().map(|t| serde_json::json!({"role": t.role, "text": t.text})).collect::<Vec<_>>()});
+        let proof_recoverable = || proof_file.and_then(|p|
+            read_proof_file(p, message_id, Some(&body_fingerprint(body))));
+        // 8137241898: bind proof session BEFORE any fresh_echo
+        // confirmation. A normal send has recover_proof=None, but
+        // the sender may have persisted proof (session+id+fp)
+        // during the worker run; reread must reconcile only in
+        // that session, never sessionless patrol/history confirm.
+        let bound_proof = || recover_proof.cloned()
+            .or_else(|| proof_recoverable());
         match run_worker(&self.sender_bin, &self.bundle_id, &req.to_string(), 22) {
             Ok(raw) => {
                 let receipt: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
@@ -355,20 +447,37 @@ impl GptAdapter {
                     .to_string();
                 let strong = receipt["ledger_fresh_echo"].as_bool() == Some(true)
                     && matches!(proof.as_str(), "full_history" | "unique_user_tail");
-                let reread = self.reread_confirmed(before, body, recover_proof);
-                classify(
+                let bound = bound_proof();
+                let reread = self.reread_confirmed(before, body, bound.as_ref());
+                let outcome = classify(
                     receipt["sent"].as_bool() == Some(true)
                         && receipt["echo_confirmed"].as_bool() == Some(true),
                     strong,
                     reread,
                     proof,
-                )
+                );
+                // 0115 runtime proof recovery: weak/no-echo receipt
+                // Unknown with a valid sender proof file and no
+                // reread confirmation -> Recoverable in-process,
+                // never Parked awaiting restart.
+                match outcome {
+                    SendOutcome::Unknown(_) if !reread => {
+                        match proof_recoverable() {
+                            Some(p) => SendOutcome::Recoverable(p),
+                            None => outcome,
+                        }
+                    }
+                    other => other,
+                }
             }
             Err(AdapterError::WorkerFailed(35, out)) => {
                 // No trusted proof -> Unknown (reconcile only), never Wait.
                 parse_35(&out, body, message_id).unwrap_or_else(|| {
-                    if self.reread_confirmed(before, body, recover_proof) {
+                    let bound = bound_proof();
+                    if self.reread_confirmed(before, body, bound.as_ref()) {
                         SendOutcome::Delivered("reread".into())
+                    } else if let Some(proof) = bound {
+                        SendOutcome::Recoverable(proof)
                     } else {
                         SendOutcome::Unknown("unproven_35".into())
                     }
@@ -380,8 +489,12 @@ impl GptAdapter {
                 SendOutcome::Failed(format!("prewrite_code={code}"))
             }
             Err(e) => {
-                if self.reread_confirmed(before, body, recover_proof) {
+                let bound = bound_proof();
+                if self.reread_confirmed(before, body, bound.as_ref()) {
                     SendOutcome::Delivered("reread".into())
+                } else if let Some(proof) = bound {
+                    // 16 / worker uncertain + valid proof file.
+                    SendOutcome::Recoverable(proof)
                 } else {
                     if let AdapterError::WorkerFailed(16, out) = e {
                         let v: serde_json::Value = serde_json::from_str(&out).unwrap_or_default();
@@ -449,6 +562,57 @@ mod tests {
         let taken_unproven = format!(r#"{{"kind":"submit_not_taken","draft_intact":true,"fresh":true,"presses":1,"session":"s","message_id":"gpt:7","fingerprint":"{fp}"}}"#);
         assert_eq!(parse_35(&taken_unproven, "msg", "gpt:7"),
             Some(SendOutcome::Failed("submit_not_taken".into())));
+        // 8137241898: draft_intact_unknown kind removed; even a
+        // fresh-marked intact observation is untrusted. Ownership
+        // comes only from the persisted proof file.
+        let intact = format!(r#"{{"kind":"draft_intact_unknown","draft_intact":true,"fresh":true,"presses":1,"wrote":true,"session":"s","message_id":"gpt:7","fingerprint":"{fp}"}}"#);
+        assert!(parse_35(&intact, "msg", "gpt:7").is_none());
+        let stale = format!(r#"{{"kind":"draft_intact_unknown","draft_intact":true,"fresh":false,"presses":1,"wrote":true,"session":"s","message_id":"gpt:7","fingerprint":"{fp}"}}"#);
+        assert!(parse_35(&stale, "msg", "gpt:7").is_none());
+        assert!(parse_35(&intact, "msg", "gpt:8").is_none());
+        let intact_zero = format!(r#"{{"kind":"draft_intact_unknown","draft_intact":true,"fresh":true,"presses":0,"wrote":true,"session":"s","message_id":"gpt:7","fingerprint":"{fp}"}}"#);
+        assert!(parse_35(&intact_zero, "msg", "gpt:7").is_none());
+    }
+    #[test]
+    fn clear_receipt_validation() {
+        assert!(parse_clear_receipt(
+            r#"{"sent":true,"ledger_echo_proof":"cleared"}"#));
+        assert!(parse_clear_receipt(
+            r#"{"sent":true,"ledger_echo_proof":"already_clear"}"#));
+        assert!(!parse_clear_receipt(
+            r#"{"sent":true,"ledger_echo_proof":"full_history"}"#));
+        assert!(!parse_clear_receipt(r#"{"sent":false}"#));
+        assert!(!parse_clear_receipt("garbage"));
+    }
+    #[test]
+    fn proof_file_validation() {
+        let fp = body_fingerprint("msg");
+        let path = std::env::temp_dir().join(format!(
+            "bridge2-proof-{}-adapter.json", std::process::id()));
+        let write = |session: &str, wrote: bool, readback: bool| {
+            std::fs::write(&path, format!(
+                r#"{{"session":"{session}","message_id":"gpt:7","fingerprint":"{fp}","wrote":{wrote},"readback":{readback}}}"#)
+            ).unwrap();
+        };
+        write("s", true, true);
+        let proof = read_proof_file(&path, "gpt:7", Some(&fp)).unwrap();
+        assert_eq!((proof.session.as_str(), proof.message_id.as_str(),
+                    proof.fingerprint.as_str()), ("s", "gpt:7", fp.as_str()));
+        // Fingerprint unknown at runtime load: adopted, bound later.
+        assert!(read_proof_file(&path, "gpt:7", None).is_some());
+        // Exact id + fingerprint binding.
+        assert!(read_proof_file(&path, "gpt:8", Some(&fp)).is_none());
+        assert!(read_proof_file(&path, "gpt:7",
+            Some(&body_fingerprint("other"))).is_none());
+        // wrote/readback/session are all required.
+        write("s", false, true);
+        assert!(read_proof_file(&path, "gpt:7", Some(&fp)).is_none());
+        write("s", true, false);
+        assert!(read_proof_file(&path, "gpt:7", Some(&fp)).is_none());
+        write("", true, true);
+        assert!(read_proof_file(&path, "gpt:7", Some(&fp)).is_none());
+        let _ = std::fs::remove_file(&path);
+        assert!(read_proof_file(&path, "gpt:7", Some(&fp)).is_none());
     }
     #[test]
     fn same_scan_session_and_history_no_cross_session_ack() {

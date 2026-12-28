@@ -24,6 +24,10 @@ trait AxBackend {
     fn set_value(&mut self, a: &Self::Handle, body: &str) -> bool;
     fn press(&mut self, a: &Self::Handle) -> bool;
     fn focus(&mut self, a: &Self::Handle) -> bool;
+    /// 0115: AXMinimized of the snapshot's own target window.
+    /// Some(true)=confirmed minimized, Some(false)=confirmed
+    /// normal, None=unknown (never press/focus on unknown).
+    fn minimized(&self, a: &Self::Handle) -> Option<bool>;
     fn now(&self) -> Instant { Instant::now() }
     fn wait(&mut self, d: Duration) { std::thread::sleep(d); }
 }
@@ -233,9 +237,27 @@ impl<B: AxBackend> Sender<B> {
         let mut fresh_intact_at: Option<Instant> = None;
         loop {
             if presses == 0 {
-                // AXFocused must succeed before any AXPress; no click on failure.
-                // Prepress scan just proved draft intact, so provably unsubmitted.
-                if !self.backend.focus(&next.handle) {
+                // 0115/PR68: only confirmed AXMinimized=true on this
+                // same target window bypasses AXFocused (direct
+                // AXPress, window stays minimized). Confirmed normal
+                // keeps the focus gate. Unknown: zero focus/press,
+                // Err35 wait (proof retained, retry next patrol).
+                // Prepress scan just proved draft intact, so provably
+                // unsubmitted in every non-press branch.
+                match self.backend.minimized(&next.handle) {
+                    Some(true) => {}
+                    Some(false) => {
+                        if !self.backend.focus(&next.handle) {
+                            return Err(submit_not_taken(0, eligible, &s.session, message_id, message));
+                        }
+                    }
+                    None => {
+                        return Err(submit_not_taken(0, eligible, &s.session, message_id, message));
+                    }
+                }
+                if !self.pause.is_file() { return Err(postwrite("pause_lost")); }
+                if !self.backend.current_window(&next.handle)
+                    || self.backend.now() >= echo_deadline {
                     return Err(submit_not_taken(0, eligible, &s.session, message_id, message));
                 }
                 pressed = self.backend.press(&next.handle);
@@ -282,8 +304,22 @@ impl<B: AxBackend> Sender<B> {
                 && presses < 3
                 && last_attempt.is_some_and(|t| self.backend.now() >= t + Duration::from_secs(1)) {
                 last_attempt = Some(self.backend.now());
-                // Focus failure: never click; keep observing for Err35/echo.
-                if self.backend.focus(&obs.handle) {
+                // Same minimized policy on re-press: confirmed
+                // minimized presses directly, confirmed normal must
+                // focus first, unknown/focus-failure never clicks;
+                // keep observing for Err35/echo (bounded wait).
+                let gate_ok = match self.backend.minimized(&obs.handle) {
+                    Some(true) => true,
+                    Some(false) => self.backend.focus(&obs.handle),
+                    None => false,
+                };
+                if gate_ok {
+                    if !self.pause.is_file() { return Err(postwrite("pause_lost")); }
+                    if !self.backend.current_window(&obs.handle)
+                        || self.backend.now() >= echo_deadline {
+                        fresh_intact_at = None;
+                        break;
+                    }
                     pressed = self.backend.press(&obs.handle) || pressed;
                     presses += 1;
                     last_press = Some(self.backend.now());
@@ -314,6 +350,12 @@ mod mac{
   fn CFRelease(v:*const c_void);
   fn AXUIElementSetAttributeValue(e:*mut c_void,attr:*const c_void,val:*const c_void)->i32;
   fn AXUIElementPerformAction(e:*mut c_void,action:*const c_void)->i32;
+  fn AXUIElementCopyAttributeValue(e:*mut c_void,attr:*const c_void,out:*mut *const c_void)->i32;
+  fn AXUIElementGetTypeID()->usize;
+  fn CFGetTypeID(v:*const c_void)->usize;
+  fn CFBooleanGetTypeID()->usize;
+  fn CFBooleanGetValue(v:*const c_void)->u8;
+  fn CFEqual(a:*const c_void,b:*const c_void)->u8;
   static kCFBooleanTrue:*const c_void;
  }
  pub struct Handle(*mut c_void);
@@ -321,6 +363,14 @@ mod mac{
  struct Cf(*const c_void);
  impl Cf{fn new(s:&str)->Option<Self>{let p=unsafe{CFStringCreateWithBytes(ptr::null(),s.as_ptr(),s.len() as isize,0x08000100,0)};if p.is_null(){None}else{Some(Self(p))}}}
  impl Drop for Cf{fn drop(&mut self){unsafe{CFRelease(self.0)}}}
+ impl Cf{
+  fn attr(element:*mut c_void,name:&str)->Option<Self>{
+   if element.is_null(){return None;}
+   let key=Self::new(name)?;let mut value=ptr::null();
+   let status=unsafe{AXUIElementCopyAttributeValue(element,key.0,&mut value)};
+   if status!=0||value.is_null(){None}else{Some(Self(value))}
+  }
+ }
  pub struct NativeAx;
  impl AxBackend for NativeAx{
   type Handle=Handle;
@@ -330,6 +380,26 @@ mod mac{
   fn set_value(&mut self,a:&Handle,body:&str)->bool{let (Some(k),Some(v))=(Cf::new("AXValue"),Cf::new(body)) else{return false};let e=unsafe{bridge_ax_snapshot_element(a.0,0)};!e.is_null()&&unsafe{AXUIElementSetAttributeValue(e,k.0,v.0)==0}}
   fn press(&mut self,a:&Handle)->bool{let Some(act)=Cf::new("AXPress") else{return false};let b=unsafe{bridge_ax_snapshot_element(a.0,1)};!b.is_null()&&unsafe{AXUIElementPerformAction(b,act.0)==0}}
   fn focus(&mut self,a:&Handle)->bool{let Some(k)=Cf::new("AXFocused") else{return false};let e=unsafe{bridge_ax_snapshot_element(a.0,0)};!e.is_null()&&unsafe{AXUIElementSetAttributeValue(e,k.0,kCFBooleanTrue)==0}}
+  fn minimized(&self,a:&Handle)->Option<bool>{
+   // Read AXMinimized only from this snapshot's own target window:
+   // snapshot window (which=2) must equal both the editor's and the
+   // send button's AXWindow. Any mismatch/missing/non-boolean is
+   // unknown (None). Never writes AXMinimized, never picks another
+   // window, never restores/raises/focuses anything.
+   let editor=unsafe{bridge_ax_snapshot_element(a.0,0)};
+   let button=unsafe{bridge_ax_snapshot_element(a.0,1)};
+   let window=unsafe{bridge_ax_snapshot_element(a.0,2)};
+   if editor.is_null()||button.is_null()||window.is_null(){return None;}
+   let (Some(ew),Some(bw))=(Cf::attr(editor,"AXWindow"),Cf::attr(button,"AXWindow")) else{return None;};
+   let ax_type=unsafe{AXUIElementGetTypeID()};
+   if unsafe{CFGetTypeID(ew.0)!=ax_type||CFGetTypeID(bw.0)!=ax_type
+       ||CFGetTypeID(window as *const c_void)!=ax_type
+       ||CFEqual(ew.0,window as *const c_void)==0
+       ||CFEqual(bw.0,window as *const c_void)==0}{return None;}
+   let v=Cf::attr(window,"AXMinimized")?;
+   if unsafe{CFGetTypeID(v.0)!=CFBooleanGetTypeID()}{return None;}
+   Some(unsafe{CFBooleanGetValue(v.0)!=0})
+  }
  }
 }
 fn main(){
@@ -359,11 +429,15 @@ mod tests {
     struct Fake {
         scans: VecDeque<(Duration, Result<Snapshot<u32>, i32>)>,
         clock: Instant, sets: usize, presses: usize, press_ok: bool, focuses: usize, focus_results: VecDeque<bool>,
+        minimized: Option<bool>, minimized_results: Vec<Option<bool>>,
+        minimized_calls: std::cell::Cell<usize>,
     }
     impl Fake {
         fn new(scans: Vec<Result<Snapshot<u32>, i32>>) -> Self {
             Self { scans: scans.into_iter().map(|s| (Duration::ZERO,s)).collect(),
-                clock: Instant::now(), sets: 0, presses: 0, press_ok: true, focuses: 0, focus_results: VecDeque::new() }
+                clock: Instant::now(), sets: 0, presses: 0, press_ok: true, focuses: 0, focus_results: VecDeque::new(),
+                minimized: Some(false), minimized_results: Vec::new(),
+                minimized_calls: std::cell::Cell::new(0) }
         }
     }
     fn row(t: &str) -> Row { Row { role: "user".into(), text: t.into() } }
@@ -382,6 +456,11 @@ mod tests {
         fn set_value(&mut self,_:&u32,_:&str)->bool { self.sets += 1; true }
         fn press(&mut self,_:&u32)->bool { self.presses += 1; self.press_ok }
         fn focus(&mut self,_:&u32)->bool { self.focuses += 1; self.focus_results.pop_front().unwrap_or(true) }
+        fn minimized(&self,_:&u32)->Option<bool> {
+            let i=self.minimized_calls.get();
+            self.minimized_calls.set(i+1);
+            self.minimized_results.get(i).copied().unwrap_or(self.minimized)
+        }
         fn now(&self)->Instant { self.clock }
         fn wait(&mut self,d:Duration) { self.clock += d; }
     }
@@ -493,6 +572,74 @@ mod tests {
         let mut s=Sender{backend:Fake::new(scans),pause:p.0.clone()};
         assert_eq!(s.send_message("msg",&before),Err(16));
         assert_eq!(s.backend.presses,1);
+    }
+    #[test]
+    fn g09_minimized_direct_press_unknown_waits() {
+        let p=Pause::new(); let before=vec![row("hi")];
+        let after=vec![row("hi"),row("msg")];
+        // Confirmed minimized: direct AXPress, zero focus even
+        // though focus would fail; echo still required.
+        let mut f=Fake::new(vec![Ok(data("",before.clone())),
+            Ok(data("msg",before.clone())),Ok(data("",after.clone()))]);
+        f.minimized=Some(true); f.focus_results=VecDeque::from([false]);
+        let mut s=Sender{backend:f,pause:p.0.clone()};
+        assert_eq!(s.send_message("msg",&before),Ok("full_history"));
+        assert_eq!((s.backend.sets,s.backend.focuses,s.backend.presses),(1,0,1));
+        // Minimized never touches a foreign draft.
+        let mut f=Fake::new(vec![Ok(data("foreign",before.clone()))]);
+        f.minimized=Some(true);
+        let mut s=Sender{backend:f,pause:p.0.clone()};
+        assert_eq!(s.send_message("msg",&before),Err(34));
+        assert_eq!((s.backend.sets,s.backend.focuses,s.backend.presses),(0,0,0));
+        // Minimized busy: Err12, zero touch (Busy unchanged).
+        let mut busy=data("",before.clone()); busy.data.busy=true;
+        let mut f=Fake::new(vec![Ok(busy)]); f.minimized=Some(true);
+        let mut s=Sender{backend:f,pause:p.0.clone()};
+        assert_eq!(s.send_message("msg",&before),Err(12));
+        assert_eq!((s.backend.sets,s.backend.focuses,s.backend.presses),(0,0,0));
+        // Minimized bounded re-press: max 3, zero focus, Err35.
+        let mut scans=vec![Ok(data("",before.clone()))];
+        scans.extend((0..30).map(|_|Ok(data("msg",before.clone()))));
+        let mut f=Fake::new(scans); f.minimized=Some(true);
+        f.focus_results=VecDeque::from([false]);
+        let mut s=Sender{backend:f,pause:p.0.clone()};
+        assert_eq!(s.send_message("msg",&before),Err(35));
+        assert_eq!((s.backend.sets,s.backend.focuses,s.backend.presses),(1,0,3));
+        // Minimized recovery with proof: zero AXValue, direct press.
+        let proof=ProofIn{session:"s".into(),message_id:"gpt:7".into(),
+            fingerprint:body_fingerprint("msg")};
+        let mut f=Fake::new(vec![Ok(data("msg",before.clone())),
+            Ok(data("msg",before.clone())),Ok(data("",after.clone()))]);
+        f.minimized=Some(true); f.focus_results=VecDeque::from([false]);
+        let mut s=Sender{backend:f,pause:p.0.clone()};
+        assert_eq!(s.send_inner("msg",&before,"gpt:7",Some(&proof)),Ok("full_history"));
+        assert_eq!((s.backend.sets,s.backend.focuses,s.backend.presses),(0,0,1));
+        // Unknown state, first press: wait. Zero focus/press, Err35
+        // (proof retained by caller; retry next patrol).
+        let mut f=Fake::new(vec![Ok(data("",before.clone())),
+            Ok(data("msg",before.clone()))]);
+        f.minimized=None;
+        let mut s=Sender{backend:f,pause:p.0.clone()};
+        assert_eq!(s.send_message("msg",&before),Err(35));
+        assert_eq!((s.backend.sets,s.backend.focuses,s.backend.presses),(1,0,0));
+        // Unknown on re-press: never re-clicks/focuses, fresh
+        // intact observation -> Err35, exactly the first press.
+        let mut scans=vec![Ok(data("",before.clone()))];
+        scans.extend((0..30).map(|_|Ok(data("msg",before.clone()))));
+        let mut f=Fake::new(scans);
+        f.minimized=None;
+        f.minimized_results=vec![Some(false)];
+        let mut s=Sender{backend:f,pause:p.0.clone()};
+        assert_eq!(s.send_message("msg",&before),Err(35));
+        assert_eq!((s.backend.focuses,s.backend.presses),(1,1));
+        // Confirmed normal + focus failure stays gated (g04 also
+        // covers); minimized flag must not leak into normal path.
+        let mut f=Fake::new(vec![Ok(data("",before.clone())),
+            Ok(data("msg",before.clone()))]);
+        f.minimized=Some(false); f.focus_results=VecDeque::from([false]);
+        let mut s=Sender{backend:f,pause:p.0.clone()};
+        assert_eq!(s.send_message("msg",&before),Err(35));
+        assert_eq!((s.backend.focuses,s.backend.presses),(1,0));
     }
     #[test]
     fn g04_focus_gate_and_fresh_err35() {

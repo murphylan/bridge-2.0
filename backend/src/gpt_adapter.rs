@@ -627,6 +627,11 @@ mod tests {
         let obj = parse_snapshot(r#"{"session":"s","rows":[{"role":"user","text":"hi"},{"role":"user","text":"msg"}]}"#).unwrap();
         assert!(reconcile_confirm("s", &obj, &before, "msg"));
         // No session / mixed sessions / garbage: fail closed.
+        // Reader cli_read contract: {"session":..,"rows":[..]} (ax.m).
+        // Empty session (title unreadable) stays fail-closed None.
+        let empty = parse_snapshot(r#"{"session":"","rows":[{"role":"user","text":"hi"}]}"#).unwrap();
+        assert_eq!(empty.0, None);
+        assert_eq!(empty.1.len(), 1);
         let none = parse_snapshot(r#"[{"role":"user","text":"hi"},{"role":"user","text":"msg"}]"#).unwrap();
         assert!(!reconcile_confirm("s", &none, &before, "msg"));
         let mixed = parse_snapshot(r#"[{"session":"s","role":"user","text":"hi"},{"session":"x","role":"user","text":"msg"}]"#).unwrap();

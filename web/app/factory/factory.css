@@ -142,8 +142,8 @@
 .factory .bottom .bottom-small{font-size:1em;font-weight:400;white-space:nowrap}
 .factory .bottom .alarm-yellow{color:#ffc06a}
 .factory .bottom .alarm-red{color:#FF0000}
-.factory .bottom .alarm-flash{color:#FF0000;animation:alarmflash 1s step-start infinite}
-.factory .bottom .alarm-threshold{color:#FF0000;animation:alarmflash 1s step-start infinite}
-@keyframes alarmflash{0%,60%{background:#FF0000;color:#fff}61%,100%{background:transparent;color:#FF0000}}
+.factory .bottom .alarm-flash{color:#FF0000;animation:alarmpulse 2.4s ease-in-out infinite}
+.factory .bottom .alarm-threshold{color:#FF0000;animation:alarmpulse 2.4s ease-in-out infinite}
+@keyframes alarmpulse{0%,100%{color:#FF0000;opacity:1}50%{color:#FF0000;opacity:.45}}
 .factory .alarm-badge{font-size:.72em;font-weight:400;margin-left:.5em;white-space:nowrap}
 @media(prefers-reduced-motion:reduce){.factory .flow-line,.factory .breathe,.factory .bottom .alarm-flash,.factory .bottom .alarm-threshold{animation:none}}

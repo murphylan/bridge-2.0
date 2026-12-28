@@ -782,17 +782,21 @@ impl Runtime {
                             // 0116: encode the classified outcome;
                             // tick_source treats any Err alike, so
                             // PM capture/send/gates are unchanged.
-                            Agent::Gpt => g.read_session().map_err(|e| {
-                                let o = crate::gpt_adapter::GptAdapter::read_outcome(&e);
-                                if o == "busy" { "read_busy".into() }
-                                else { format!("read_fail:{o}") }
-                            }),
+                            Agent::Gpt => g.read_session_classified()
+                                .map_err(|o| match o {
+                                    crate::gpt_adapter::ReadOutcome::Busy =>
+                                        "read_busy".into(),
+                                    crate::gpt_adapter::ReadOutcome::Failure(r) =>
+                                        format!("read_fail:{r}"),
+                                    crate::gpt_adapter::ReadOutcome::Unknown(r) =>
+                                        format!("read_unknown:{r}"),
+                                }),
                             Agent::Muse => m.history()
                                 .map_err(|e| format!("read_fail:history_{e}")),
                         });
                         match tokio::time::timeout(Duration::from_secs(5), &mut read_handle).await {
                             Ok(Ok(r)) => r,
-                            Ok(Err(e)) => Err(format!("read_fail:read_join:{e}")),
+                            Ok(Err(e)) => Err(format!("read_unknown:read_join:{e}")),
                             Err(_) => {
                                 let _ =
                                     tokio::time::timeout(Duration::from_secs(5), &mut read_handle)
@@ -801,7 +805,7 @@ impl Runtime {
                                     pending_read =
                                         Some((read_handle, std::time::Instant::now()));
                                 }
-                                Err("read_fail:read_timeout".into())
+                                Err("read_unknown:read_timeout".into())
                             }
                         }
                     };
@@ -887,6 +891,9 @@ impl Runtime {
                         } else {
                             match read_err_kind.as_str() {
                                 "read_busy" => ("patrol_busy", Some("busy")),
+                                s if s.starts_with("read_unknown:") =>
+                                    ("patrol_unknown",
+                                     Some(&s["read_unknown:".len()..])),
                                 s if s.starts_with("read_unknown") =>
                                     ("patrol_unknown", Some("read_pending")),
                                 s if s.starts_with("read_fail:") =>

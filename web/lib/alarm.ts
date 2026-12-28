@@ -15,6 +15,29 @@ export function pendingLevel(pending: number | null | undefined): PendingLevel |
 export const pendingLevelText = (level: PendingLevel | null): string =>
   level === null ? '不可得' : level === 0 ? '正常（0–2）' : level === 1 ? '正红（3–4）'
   : level === 2 ? '正红闪烁（5–10）' : '阈值超限（11+，自动处理未可用）';
+// Independent no-progress tracker for ONE queue (pending or
+// ackPending) in ONE direction. Stale/missing input resets timing
+// and yields null: old snapshots never keep accumulating.
+export type QueueTrack = {epoch: string; progress: number;
+  backlog: number; since: number | null} | null;
+export function trackQueue(prev: QueueTrack, epoch: string,
+  fresh: boolean, backlog: number | null | undefined,
+  progress: number, now: number):
+  {track: QueueTrack; backlog: number | null;
+   blockedMs: number | null; level: 0 | 1 | 2} {
+  if (!fresh || typeof backlog !== 'number' || !Number.isFinite(backlog))
+    return {track: null, backlog: null, blockedMs: null, level: 0};
+  let t = prev;
+  if (!t || t.epoch !== epoch)
+    t = {epoch, progress, backlog, since: backlog > 0 ? now : null};
+  else if (backlog <= 0) t = {...t, since: null, progress, backlog};
+  else if (t.since === null || progress > t.progress || backlog < t.backlog)
+    t = {epoch, progress, backlog, since: now};
+  else t = {...t, progress: Math.max(t.progress, progress), backlog};
+  const blockedMs = backlog > 0 && t.since !== null
+    ? Math.max(0, now - t.since) : backlog > 0 ? 0 : null;
+  return {track: t, backlog, blockedMs, level: durationLevel(blockedMs)};
+}
 // Separate no-progress duration alarm: 30s yellow, 60s red.
 export function durationLevel(blockedMs: number | null | undefined): 0 | 1 | 2 {
   if (typeof blockedMs !== 'number' || !Number.isFinite(blockedMs)) return 0;

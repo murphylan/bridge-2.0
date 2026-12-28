@@ -47,6 +47,11 @@ pub struct Counts {
     // read result. None until first classified result (unavailable,
     // never shown as 0); Busy/unknown leave it unchanged.
     pub consecutive_read_fail: Option<u64>,
+    // Current classified read state: ok|busy|unknown|failure.
+    // When unknown, consecutive count is retained, not incremented,
+    // and the drawer must say so.
+    pub last_read_state: Option<String>,
+    pub last_read_reason: Option<String>,
     pub last_read_fail_reason: Option<String>,
     pub last_read_fail_at_ms: Option<i64>,
     pub publish_fail: u64,
@@ -114,6 +119,8 @@ impl Telemetry {
                         c.patrol_rounds += 1;
                         c.patrol_ok += 1;
                         c.consecutive_read_fail = Some(0);
+                        c.last_read_state = Some("ok".into());
+                        c.last_read_reason = None;
                         c.last_observed_ms = Some(now_ms());
                         c.agent_valid = Some(true);
                     }
@@ -125,6 +132,8 @@ impl Telemetry {
                         c.last_read_fail_reason =
                             Some(reason.unwrap_or("read_failed").to_string());
                         c.last_read_fail_at_ms = Some(now_ms());
+                        c.last_read_state = Some("failure".into());
+                        c.last_read_reason = c.last_read_fail_reason.clone();
                         c.agent_valid = Some(false);
                     }
                     // Normal Busy / unclassified pending read: a real
@@ -133,6 +142,11 @@ impl Telemetry {
                     "patrol_busy" | "patrol_unknown" => {
                         c.patrol_rounds += 1;
                         c.agent_valid = Some(false);
+                        c.last_read_state = Some(
+                            if kind == "patrol_busy" { "busy" }
+                            else { "unknown" }.into());
+                        c.last_read_reason =
+                            reason.map(|r| r.to_string());
                     }
                     "publish_fail" => c.publish_fail += 1,
                     _ => {}

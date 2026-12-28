@@ -132,3 +132,18 @@
 .factory .bottom{padding:1.25vh 0}
 .factory .network-hit{cursor:pointer}
 .factory .network-hit:focus-visible{outline:2px solid #60b6ff;outline-offset:3px}
+/* 0116 decorative flow (teal/purple sides) + central breathing;
+   paused when heartbeat stale/stopped; no message-driven animation. */
+.factory .flow-line{animation:flowdash 2.4s linear infinite}
+@keyframes flowdash{to{stroke-dashoffset:-160}}
+.factory .breathe{animation:breathe 3.6s ease-in-out infinite;pointer-events:none}
+@keyframes breathe{0%,100%{opacity:.35}50%{opacity:.85}}
+.factory .flow-paused .flow-line,.factory .flow-paused .breathe{animation-play-state:paused}
+.factory .bottom .bottom-small{font-size:1em;font-weight:400;white-space:nowrap}
+.factory .bottom .alarm-yellow{color:#ffc06a}
+.factory .bottom .alarm-red{color:#FF0000}
+.factory .bottom .alarm-flash{color:#FF0000;animation:alarmpulse 2.4s ease-in-out infinite}
+.factory .bottom .alarm-threshold{color:#FF0000;animation:alarmpulse 2.4s ease-in-out infinite}
+@keyframes alarmpulse{0%,100%{color:#FF0000;opacity:1}50%{color:#FF0000;opacity:.45}}
+.factory .alarm-badge{font-size:.72em;font-weight:400;margin-left:.5em;white-space:nowrap}
+@media(prefers-reduced-motion:reduce){.factory .flow-line,.factory .breathe,.factory .bottom .alarm-flash,.factory .bottom .alarm-threshold{animation:none}}

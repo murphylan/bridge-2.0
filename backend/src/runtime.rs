@@ -648,6 +648,28 @@ impl Runtime {
             *awaiting = None;
         }
     }
+    fn nudge_unknown_blocking(&self, target: &str, now: u64) -> bool {
+        if self.send_still_running(target) {
+            return true;
+        }
+        self.states
+            .lock()
+            .expect("states lock")
+            .iter()
+            .any(|(id, s)| {
+                if !id.starts_with(&format!("{target}:")) {
+                    return false;
+                }
+                let since = match s {
+                    State::Unknown { first_unknown_ms, .. } =>
+                        Some(*first_unknown_ms),
+                    State::Attempting { started_ms, .. } =>
+                        Some(*started_ms),
+                    _ => None,
+                };
+                since.is_some_and(|t| !unknown_expired(t, now))
+            })
+    }
     fn nudge_eligible(&self, target: &str) -> bool {
         self.awaiting_reply
             .lock()
@@ -711,9 +733,10 @@ impl Runtime {
                     tokio::task::JoinHandle<Result<Vec<Turn>, String>>,
                     std::time::Instant,
                 )> = None;
-                let mut pending_watch: Option<
+                let mut pending_watch: Option<(
                     tokio::task::JoinHandle<crate::gpt_adapter::AdapterState>,
-                > = None;
+                    std::time::Instant,
+                )> = None;
                 let mut rx = hb.subscribe().expect("heartbeat");
                 let mut done = 0usize;
                 loop {
@@ -790,8 +813,20 @@ impl Runtime {
                         // Until it lands the old state is unusable.
                         let remaining = Duration::from_secs(5)
                             .saturating_sub(cycle_start.elapsed());
-                        if pending_watch.as_ref().is_some_and(|h| h.is_finished()) {
-                            pending_watch = None;
+                        if pending_watch.as_ref().is_some_and(|(h, started)| {
+                            h.is_finished()
+                                || pending_read_expired(
+                                    started.elapsed().as_millis() as u64)
+                        }) {
+                            if let Some((h, started)) = pending_watch.take() {
+                                if !h.is_finished() {
+                                    eprintln!(
+                                        "patrol watch abandoned source=muse age_ms={}",
+                                        started.elapsed().as_millis()
+                                    );
+                                    h.abort();
+                                }
+                            }
                         }
                         let state = if remaining < Duration::from_secs(1)
                             || pending_watch.is_some()
@@ -812,7 +847,10 @@ impl Runtime {
                                 Ok(Ok(s)) => s,
                                 _ => {
                                     if !watch_handle.is_finished() {
-                                        pending_watch = Some(watch_handle);
+                                        pending_watch = Some((
+                                            watch_handle,
+                                            std::time::Instant::now(),
+                                        ));
                                     }
                                     crate::gpt_adapter::AdapterState::Unknown
                                 }
@@ -831,7 +869,7 @@ impl Runtime {
                         t.record(if read_ok { "patrol_ok" } else { "patrol_fail" }, "patrol", Some(agent.subject()), None, if read_ok { None } else { Some("read_failed") });
                         t.agent_snapshot(agent.subject(), valid, observed, changed);
                     }
-                    if capture.confirmed {
+                    if capture.published > 0 {
                         rt.note_legal_reply(agent.subject());
                     }
                 }
@@ -971,10 +1009,14 @@ impl Runtime {
     ) {
         let enabled = std::env::var("BRIDGE_PM_NUDGE").as_deref() == Ok("1");
         if !enabled {
+            eprintln!("nudge {target} outcome Waiting reason=disabled");
             return;
         }
         let eligible = self.nudge_eligible(target);
         if !eligible {
+            let awaiting = self.awaiting_reply.lock()
+                .expect("awaiting lock").clone();
+            eprintln!("nudge {target} outcome Waiting reason=not_eligible awaiting={awaiting:?}");
             return;
         }
         let pending = match ch.consumer_info(target).await {
@@ -985,18 +1027,10 @@ impl Runtime {
         let snap = snapshot.lock().expect("snapshot lock").clone();
         let now = now_ms();
         if self.nudge_intent_blocking(target, &snap, heartbeat_ms) {
+            eprintln!("nudge {target} outcome Waiting reason=intent_blocking");
             return;
         }
-        let unknown = self.send_still_running(target)
-            || self
-                .states
-                .lock()
-                .expect("states lock")
-                .iter()
-                .any(|(id, s)| {
-                    id.starts_with(&format!("{target}:"))
-                        && matches!(s, State::Unknown { .. } | State::Attempting { .. })
-                });
+        let unknown = self.nudge_unknown_blocking(target, now);
         let last_nudge = self
             .last_nudge_ms
             .lock()
@@ -1018,6 +1052,12 @@ impl Runtime {
                         && now.saturating_sub(snap.state_observed_at_ms) <= heartbeat_ms),
             )
         {
+            eprintln!("nudge {target} outcome Waiting reason=gate valid={} fresh={} stable_ms={} pending={pending} unknown={unknown} agent_state={:?} state_age_ms={} since_last_nudge_ms={}",
+                snap.valid, snap.fresh(now, heartbeat_ms),
+                now.saturating_sub(snap.last_changed_at_ms),
+                snap.agent_state,
+                now.saturating_sub(snap.state_observed_at_ms),
+                now.saturating_sub(last_nudge));
             return;
         }
         let before = snap.turns.clone();
@@ -2232,6 +2272,31 @@ mod tests {
         assert!(rt.nudge_eligible("muse"));
         rt.note_legal_reply("muse");
         assert!(!rt.nudge_eligible("muse"));
+    }
+    #[test]
+    fn nudge_unknown_expiry() {
+        let rt = Runtime::load(tmp_state("nudge-unknown-expiry"));
+        let now = now_ms();
+        // Expired residual Unknown (cleared seq, never head again)
+        // must not block nudge forever.
+        assert!(rt.commit("gpt:1", Some(State::Unknown {
+            before: vec![], first_unknown_ms: now - 31_000,
+            reason: "x".into(), session: None, message_id: None,
+            fingerprint: None, attempts: 0 })));
+        assert!(!rt.nudge_unknown_blocking("gpt", now));
+        // Fresh Unknown still blocks; other target unaffected.
+        assert!(rt.commit("muse:1", Some(State::Unknown {
+            before: vec![], first_unknown_ms: now,
+            reason: "x".into(), session: None, message_id: None,
+            fingerprint: None, attempts: 0 })));
+        assert!(rt.nudge_unknown_blocking("muse", now));
+        assert!(!rt.nudge_unknown_blocking("gpt", now));
+        // Expired Attempting likewise; Parked never blocks.
+        assert!(rt.commit("gpt:2", Some(State::Attempting {
+            before: vec![], started_ms: now - 31_000,
+            session: None, message_id: None, fingerprint: None,
+            attempts: 0 })));
+        assert!(!rt.nudge_unknown_blocking("gpt", now));
     }
     #[test]
     fn proof_lifecycle_and_runtime_restore() {

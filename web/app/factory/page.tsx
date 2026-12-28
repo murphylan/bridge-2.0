@@ -8,6 +8,66 @@ type Drawer='task'|'tasks'|'alerts'|'settings'|'communication'|'message'|'metric
 const labels:Record<string,string>={fresh:'实时',stale:'过期',unavailable:'不可得',off:'关闭',Pending:'待办',InProgress:'进行中',Completed:'已完成',Cancelled:'已取消',Delivered:'已送达',Unknown:'未知',Parked:'已隔离',Failed:'发送失败',failed:'发送失败',delivered:'已送达',unknown:'未知',parked:'已隔离'};
 const state=(s?:string)=>s?labels[s]??s:'未知';
 const fmt=(v:number)=>v.toFixed(1)+'%';
+// 0116: metrics/alarm/bottom-bar derived only from the real snapshot.
+// No backend/PM change, no simulated heartbeat or business data.
+type Target='gpt'|'muse';
+const targetName=(t:Target)=>t==='gpt'?'GPT':'Muse';
+type PatrolTrack={epoch:string;ok:number;fail:number;consec:number};
+const patrolTrack:Record<Target,PatrolTrack|null>={gpt:null,muse:null};
+// Consecutive patrol read failures from real cumulative counters:
+// fail delta accumulates, any ok increase resets to 0. Epoch change
+// or counter rollback (restart) re-baselines at 0, never invents history.
+function trackPatrol(epoch:string,t:Target,ok?:number,fail?:number):number|null{
+ if(typeof ok!=='number'||typeof fail!=='number')return null;
+ const prev=patrolTrack[t];
+ if(!prev||prev.epoch!==epoch||ok<prev.ok||fail<prev.fail){patrolTrack[t]={epoch,ok,fail,consec:0};return 0;}
+ if(ok>prev.ok)prev.consec=0;
+ else if(fail>prev.fail)prev.consec+=fail-prev.fail;
+ prev.ok=ok;prev.fail=fail;
+ return prev.consec;
+}
+type BacklogTrack={epoch:string;progress:number;backlog:number;since:number|null};
+const backlogTrack:Record<Target,BacklogTrack|null>={gpt:null,muse:null};
+// Per-direction backlog alarm: pending+ackPending>0 with no progress
+// (delivered+ack not increasing and backlog not shrinking) for 30s is
+// yellow, 60s red, regardless of message count. The clock starts at
+// first observation on this page; earlier blockage is not fabricated.
+function trackBacklog(epoch:string,t:Target,pending:number|null|undefined,ackPending:number|null|undefined,delivered?:number,ackCount?:number,now=Date.now()):{backlog:number|null;blockedMs:number|null;level:0|1|2}{
+ if(typeof pending!=='number'||typeof ackPending!=='number')return{backlog:null,blockedMs:null,level:0};
+ const backlog=pending+ackPending,progress=(delivered??0)+(ackCount??0);
+ let prev=backlogTrack[t];
+ if(!prev||prev.epoch!==epoch){prev={epoch,progress,backlog,since:backlog>0?now:null};backlogTrack[t]=prev;}
+ else if(backlog<=0){prev.since=null;prev.progress=progress;prev.backlog=backlog;}
+ else if(prev.since===null||progress>prev.progress||backlog<prev.backlog){prev.since=now;prev.progress=progress;prev.backlog=backlog;}
+ else{prev.progress=Math.max(prev.progress,progress);prev.backlog=backlog;}
+ const blockedMs=backlog>0&&prev.since!==null?Math.max(0,now-prev.since):backlog>0?0:null;
+ return{backlog,blockedMs,level:blockedMs!==null&&blockedMs>=60000?2:blockedMs!==null&&blockedMs>=30000?1:0};
+}
+function backlogAlarm(snap:Snapshot|null,t:Target,now=Date.now()){
+ if(!snap)return{backlog:null,blockedMs:null,level:0 as const};
+ const q=snap.channel?.value?.[t],c=snap.communication?.value?.counts?.[t];
+ return trackBacklog(snap.epoch,t,q?.pending,q?.ackPending,c?.delivered,c?.ack,now);
+}
+function useNow(){
+ const [now,setNow]=useState(()=>Date.now());
+ useEffect(()=>{const tick=()=>setNow(Date.now());tick();const timer=setInterval(tick,1000);return()=>clearInterval(timer);},[]);
+ return now;
+}
+// Real heartbeat countdown anchored to sampledAtMs-lastTickAgoMs+period;
+// stale/off/unavailable/not-running yields null, never a simulated tick.
+function heartbeatCountdown(hb:Snapshot['heartbeat']|undefined,now:number):{secs:number|null;overdue:boolean}{
+ const v=hb?.value;
+ if(!hb||hb.state!=='fresh'||!v||!v.running||!(v.periodSecs>0)||typeof v.lastTickAgoMs!=='number'||typeof hb.sampledAtMs!=='number')return{secs:null,overdue:false};
+ const deadline=hb.sampledAtMs-v.lastTickAgoMs+v.periodSecs*1000,diff=deadline-now;
+ return{secs:Math.min(v.periodSecs,Math.max(0,Math.ceil(diff/1000))),overdue:diff<-v.periodSecs*1000};
+}
+const relText=(ms:number|null|undefined,now:number)=>{
+ if(typeof ms!=='number'||!Number.isFinite(ms))return'—';
+ const sec=Math.max(0,Math.floor((now-ms)/1000));
+ return sec<60?sec+' 秒前':sec<3600?Math.floor(sec/60)+' 分钟前':Math.floor(sec/3600)+' 小时前';
+};
+const blockedText=(ms:number|null)=>ms===null?'—':ms<60000?Math.floor(ms/1000)+' 秒':Math.floor(ms/60000)+' 分 '+Math.floor(ms%60000/1000)+' 秒';
+
 function Num({value,format,animate=true}:{value?:number|null;format?:(v:number)=>string;animate?:boolean}){
  const stale=useFactoryStore(s=>s.stale),reset=useFactoryStore(s=>s.epochReset);
  return <AnimatedNumber value={value} format={format} animate={animate&&!stale} reset={reset}/>;
@@ -41,6 +101,8 @@ const metricDefs={
  musePatrol:{label:'Muse 巡检',source:'patrol',read:(s:Snapshot)=>s.patrol?.value?.muse?.patrolRounds,meaning:'Muse 真实巡检完成轮数'},
  patrolOk:{label:'巡检成功',source:'patrol',read:(s:Snapshot)=>sum(s.patrol?.value??undefined,'patrolOk'),meaning:'双向巡检成功次数'},
  patrolFail:{label:'巡检失败',source:'patrol',read:(s:Snapshot)=>sum(s.patrol?.value??undefined,'patrolFail'),meaning:'双向巡检失败次数'},
+ gptConsecFail:{label:'GPT 连续读取失败',source:'patrol',read:(s:Snapshot)=>trackPatrol(s.epoch,'gpt',s.patrol?.value?.gpt?.patrolOk,s.patrol?.value?.gpt?.patrolFail),meaning:'由真实巡检成功/失败累计计数差分派生：失败增加累加，下次巡检成功立即归 0；页面打开或服务重启后重新基线。现有快照将 Busy（exit12 复合条件）与真实读取失败统一记为 read_failed，Busy 期间可能计入，详情见限制说明。'},
+ museConsecFail:{label:'Muse 连续读取失败',source:'patrol',read:(s:Snapshot)=>trackPatrol(s.epoch,'muse',s.patrol?.value?.muse?.patrolOk,s.patrol?.value?.muse?.patrolFail),meaning:'由真实巡检成功/失败累计计数差分派生：失败增加累加，下次巡检成功立即归 0；页面打开或服务重启后重新基线。'},
 } satisfies Record<string,MetricDefinition>;
 type MetricId=keyof typeof metricDefs;
 type SceneId='gpt'|'muse'|'channel'|'heartbeat'|'gpt-line'|'muse-line';
@@ -116,12 +178,21 @@ function Scene(){
  const keyboard=(id:SceneId)=>(e:KeyboardEvent<SVGElement>)=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();activate(id)();}};
  const hb=useFactoryStore(s=>s.snapshot?.heartbeat),chan=useFactoryStore(s=>s.snapshot?.channel),patrol=useFactoryStore(s=>s.snapshot?.patrol),stale=useFactoryStore(s=>s.stale);
  const hbState=eff(hb?.state,stale),chanState=eff(chan?.state,stale),patrolState=eff(patrol?.state,stale);
- const pending=useMetric('pending'),ack=useMetric('ackPending');
+ const ack=useMetric('ackPending');
+ const now=useNow(),snap=useFactoryStore(s=>s.snapshot);
+ const alarms={gpt:backlogAlarm(snap,'gpt',now),muse:backlogAlarm(snap,'muse',now)};
+ const alarmLevel=Math.max(alarms.gpt.level,alarms.muse.level);
+ const blockedMs=Math.max(alarms.gpt.blockedMs??0,alarms.muse.blockedMs??0);
+ const hbCount=heartbeatCountdown(stale?undefined:hb,now);
+ const flowPaused=stale||hbState!=='fresh'||hb?.value?.running!==true;
+ const lastPatrolMs=Math.min(...(['gpt','muse'] as const).map(t=>snap?.agents?.value?.[t]?.lastObservedMs??Infinity));
+ const patrolAgeMs=Number.isFinite(lastPatrolMs)?now-lastPatrolMs:null;
+ const patrolStale=stale||patrolState!=='fresh'||patrolAgeMs===null||patrolAgeMs>15000;
  const hit=(id:SceneId,name:string)=>({role:'button',tabIndex:0,'aria-label':name+'详情',onClick:activate(id),onKeyDown:keyboard(id),className:'network-hit'});
  const colors=['#39ebca','#54bbff','#ae8bff'];
  const robot=(n:number)=>{const c=colors[n];return <g transform={`scale(${n?-1:1} 1)`}><ellipse rx="37" ry="10" fill={c} filter="url(#gl)"/><rect x="-27" y="-52" width="54" height="46" rx="20" fill="url(#shell)"/><rect x="-41" y="-46" width="14" height="33" rx="7" fill="url(#shell)" transform="rotate(14 -41 -46)"/><rect x="29" y="-46" width="14" height="33" rx="7" fill="url(#shell)" transform="rotate(-20 29 -46)"/><rect x="-42" y="-109" width="84" height="66" rx="29" fill="url(#shell)"/><rect x="-29" y="-99" width="68" height="45" rx="20" fill="#071a35" stroke="#7391c2" strokeWidth="2"/><path d="M-8 -81V-72M19 -81V-72" stroke={c} strokeWidth="7" strokeLinecap="round"/><rect x="-46" y="-87" width="11" height="26" rx="5" fill={c}/><path d="M-11 -31H13" stroke={c} strokeWidth="6" strokeLinecap="round"/><path d="M-5 -108V-120" stroke="#c9e0ff" strokeWidth="4"/><circle cx="-5" cy="-123" r="6" fill={c}/></g>;};
  const cube=<g><path d="M-53 -67L0 -93L53 -67V-9L0 18L-53 -9Z" fill="#164890" stroke="#85dfff" strokeWidth="2"/><path d="M0 -41L53 -67V-9L0 18Z" fill="#0b3068"/><path d="M-53 -67L0 -93L53 -67L0 -41Z" fill="#368df4" stroke="#a1eaff" strokeWidth="2"/><path d="M-41 -67L0 -87L41 -67L0 -47Z" fill="#1558af" stroke="#a1eaff"/><path d="M0 -41V18M-53 -17L0 10L53 -17" stroke="#6edeff" fill="none"/><use href="#mark" transform="matrix(.85 .41 0 .94 -47 -59)"/><use href="#mark" transform="matrix(.85 -.41 0 .94 6 -39)"/>{Array.from({length:19},(_,j)=><rect key={j} x={(j*53)%143-72} y={-45-j*4} width="2" height={j%5+2} fill="#6ccaff" opacity=".68"/>)}</g>;
- return <section className="panel hero"><Name icon="net" title="协作网络" action="链路详情" onClick={activate('channel')}/><div className="scene">
+ return <section className={"panel hero"+(flowPaused?" flow-paused":"")}><Name icon="net" title="协作网络" action="链路详情" onClick={activate('channel')}/><div className="scene">
  <svg viewBox="0 0 700 320" id="network" role="group" aria-label="GPT、Bridge 消息通道与 Muse 协作网络">
  <defs><filter id="gl"><feGaussianBlur stdDeviation="4"/></filter><linearGradient id="shell" x2=".4" y2="1"><stop stopColor="#fff"/><stop offset=".55" stopColor="#cedfff"/><stop offset="1" stopColor="#7193ce"/></linearGradient>
  <linearGradient id="blue"><stop stopColor="#52edfa"/><stop offset="1" stopColor="#4077ff"/></linearGradient>
@@ -129,9 +200,10 @@ function Scene(){
  {colors.map((c,n)=><radialGradient key={n} id={'h'+n}><stop stopColor={c} stopOpacity=".36"/><stop offset="1" stopColor={c} stopOpacity="0"/></radialGradient>)}
  </defs>
  {colors.map((c,n)=><ellipse key={n} cx={[112,350,588][n]} cy="155" rx="129" ry="137" fill={`url(#h${n})`}/>)}
+ <ellipse className="breathe" cx="350" cy="155" rx="150" ry="125" fill="url(#h1)"/>
  {[0,2].map(i=>{const c=colors[i];return <g key={i} transform={i?'translate(700 0) scale(-1 1)':undefined}>
   {Array.from({length:9},(_,k)=>{const y=185+(k-4)*12;return <g key={k}><path d={`M0 ${y-30}H46L91 ${y}H185L236 ${y-36}H350`} stroke={c} fill="none" opacity=".14"/><circle cx="236" cy={y-36} r="2.4" fill={c} opacity=".4"/></g>;})}
-  {[-1,1].map(k=>{const d=`M154 ${182+k*8}H197L246 ${150+k*8}H294`;return <g key={k}><path d={d} fill="none" stroke={c} strokeWidth="8" filter="url(#gl)" opacity=".52"/><path d={d} fill="none" stroke={c} strokeWidth="2"/><path d={d} fill="none" stroke="white" strokeWidth="2.6" strokeDasharray="19 141" strokeDashoffset={k===1?-35:-87}/></g>;})}
+  {[-1,1].map(k=>{const d=`M154 ${182+k*8}H197L246 ${150+k*8}H294`;return <g key={k}><path d={d} fill="none" stroke={c} strokeWidth="8" filter="url(#gl)" opacity=".52"/><path d={d} fill="none" stroke={c} strokeWidth="2"/><path className="flow-line" d={d} fill="none" stroke="white" strokeWidth="2.6" strokeDasharray="19 141" strokeDashoffset={k===1?-35:-87}/></g>;})}
  </g>;})}
  <path d="M150 182H197L246 150H300" fill="none" stroke="transparent" strokeWidth="28" pointerEvents="stroke" {...hit('gpt-line','GPT侧通信线路')}/>
  <path d="M550 182H503L454 150H400" fill="none" stroke="transparent" strokeWidth="28" pointerEvents="stroke" {...hit('muse-line','Muse侧通信线路')}/>
@@ -146,7 +218,7 @@ function Scene(){
   <text x="588" y="272" fontSize="19">Muse</text><text x="588" y="292" fontSize="12" fill="#92a8c3">开发与测试</text>
  </g>
  </svg></div>
- <div className="bottom"><button onClick={activate('heartbeat')}><em>心跳周期</em><b><Num value={hb?.value?.periodSecs} format={n=>n+' s'}/></b></button><button onClick={()=>inspect({kind:'metric',id:'pending'})}><em>待消费</em><b><Num value={pending}/></b></button><button onClick={()=>inspect({kind:'metric',id:'ackPending'})}><em>未 ACK</em><b><Num value={ack}/></b></button><button onClick={()=>inspect({kind:'metric',id:'patrolOk'})}><em>巡检</em><b className={patrolState==='fresh'?'g':'a'}>{state(patrolState)}</b></button></div></section>;
+ <div className="bottom"><button onClick={activate('heartbeat')} title="真实 Heartbeat 下次触发倒计时"><em>心跳</em><b className={hbCount.overdue||hbCount.secs===null?'a':''}>{hbCount.secs===null?'—':hbCount.overdue?'过期':hbCount.secs+' s'}</b></button><button className={alarmLevel===2?'alarm-flash':alarmLevel===1?'alarm-yellow':''} onClick={()=>inspect({kind:'metric',id:'pending'})} title="分方向待消费与积压告警详情"><em>待消费</em><b className="bottom-small">GPT <Num value={chan?.value?.gpt?.pending}/> · Muse <Num value={chan?.value?.muse?.pending}/></b></button><button className={alarmLevel===2?'alarm-flash':alarmLevel===1?'alarm-yellow':''} onClick={()=>inspect({kind:'metric',id:'ackPending'})} title="未 ACK 与积压告警详情"><em>未 ACK</em><b><Num value={ack}/>{alarmLevel>0&&<span className="alarm-badge">{alarmLevel===2?'红色告警':'黄色告警'} {blockedText(blockedMs)}</span>}</b></button><button onClick={()=>inspect({kind:'metric',id:'patrolOk'})} title="最近巡检成功相对时间"><em>最近巡检</em><b className={patrolStale?'a':'g'}>{relText(Number.isFinite(lastPatrolMs)?lastPatrolMs:null,now)}</b></button></div></section>;
 }
 function Current({onOpen,selected}:{onOpen:(id:string)=>void;selected:string}){
  const activeTask=useFactoryStore(s=>s.snapshot?.activeTask),legacy=useFactoryStore(s=>s.snapshot?.currentTask),generated=useFactoryStore(s=>s.snapshot?.generatedAtMs),projects=useFactoryStore(s=>s.snapshot?.projects),projectId=useFactoryStore(s=>s.snapshot?.selectedProjectId);
@@ -162,14 +234,14 @@ function Communication({open}:{open:()=>void}){
  const comm=useFactoryStore(s=>s.snapshot?.communication),stale=useFactoryStore(s=>s.stale),delivered=useMetric('delivered'),nudge=useMetric('nudgeDelivered'),failed=useMetric('failed'),unknown=useMetric('unknown'),parked=useMetric('parked');
  const counts=comm?.state==='off'||comm?.state==='unavailable'?undefined:comm?.value?.counts;
  const inspect=useContext(OpenDetail);
- return <section className="panel communication-panel"><Name icon="wave" title="通信指标" action="本次运行" onClick={open}/><div className="spread"><div className="pair"><button className="main-delivered" onClick={()=>inspect({kind:'metric',id:'delivered'})}><small>已确认送达</small><span className="big"><Num value={delivered} format={n=>n.toLocaleString()}/></span></button><div className="mini-placeholder" title="当前快照不提供可靠历史时序"><small>历史趋势不可得</small></div></div><div className="pair direction-count"><span className="g dot">发往 GPT　<Num value={counts?.gpt?.delivered}/></span><span className="p dot">发往 Muse　<Num value={counts?.muse?.delivered}/></span></div><div className="row stats rule">{([{id:'nudgeDelivered',name:'催办送达',value:nudge},{id:'failed',name:'失败尝试',value:failed},{id:'unknown',name:'未知',value:unknown},{id:'parked',name:'隔离',value:parked}] as const).map(m=><button key={m.id} onClick={()=>inspect({kind:'metric',id:m.id})}><small>{m.name}</small><b className={m.id==='failed'&&m.value?'a':''}><Num value={m.value}/></b></button>)}</div>{stale&&<small className="a">数据过期</small>}</div></section>
+ return <section className="panel communication-panel"><Name icon="wave" title="通信指标" action="本次运行" onClick={open}/><div className="spread"><div className="pair"><button className="main-delivered" onClick={()=>inspect({kind:'metric',id:'delivered'})}><small>已确认送达</small><span className="big"><Num value={delivered} format={n=>n.toLocaleString()}/></span></button><div className="mini-placeholder" title="当前快照不提供可靠历史时序"><small>历史趋势不可得</small></div></div><div className="pair direction-count"><span className="g dot">发往 GPT　<Num value={counts?.gpt?.delivered}/></span><span className="p dot">发往 Muse　<Num value={counts?.muse?.delivered}/></span></div><div className="row stats rule">{([{id:'nudgeDelivered',name:'催办送达',value:nudge},{id:'failed',name:'转发失败',value:failed},{id:'unknown',name:'未知',value:unknown},{id:'parked',name:'隔离',value:parked}] as const).map(m=><button key={m.id} onClick={()=>inspect({kind:'metric',id:m.id})}><small>{m.name}</small><b className={m.id==='failed'&&m.value?'a':''}><Num value={m.value}/></b></button>)}</div>{stale&&<small className="a">数据过期</small>}</div></section>
 }
 function Runtime({open,openMode}:{open:()=>void;openMode:()=>void}){
  const sys=useFactoryStore(s=>s.snapshot?.system),ag=useFactoryStore(s=>s.snapshot?.agents),ch=useFactoryStore(s=>s.snapshot?.channel),stale=useFactoryStore(s=>s.stale);
- const cpu=useMetric('cpu'),mem=useMetric('memory'),inspect=useContext(OpenDetail);
+ const cpu=useMetric('cpu'),mem=useMetric('memory'),gptConsec=useMetric('gptConsecFail'),inspect=useContext(OpenDetail);
  const health=(a:{state:string;value:Record<string,Counts>|null}|undefined,key:'agentValid'|'channelOk')=>{const e=eff(a?.state,stale);if(e!=='fresh')return state(e);const g=a?.value?.gpt?.[key],m=a?.value?.muse?.[key];return g===false||m===false?'异常':g===true&&m===true?'正常':'未知';};
  const session=health(ag,'agentValid'),channel=health(ch,'channelOk');
- return <section className="panel runtime-panel"><Name icon="cpu" title="运行与系统" action="巡检详情" onClick={open}/><div className="spread">{([{id:'cpu',label:'CPU',value:cpu,c:'b'},{id:'memory',label:'内存',value:mem,c:'p'}] as const).map(x=><button key={x.id} className="meter" onClick={()=>inspect({kind:'metric',id:x.id})}><span>{x.label}</span><div className="track">{x.value!==null&&<i className={x.c} style={{width:percent(x.value)+'%'}}/>}</div><b><Num value={x.value} format={fmt} animate={sys?.state==='fresh'}/></b></button>)}<div className="pair rule"><em>会话巡检</em><span className={'dot '+(session==='正常'?'g':'a')}>{session}</span></div><div className="pair"><em>通道巡检</em><span className={'dot '+(channel==='正常'?'g':'a')}>{channel}</span></div><div className="pair"><em>巡检模式</em><button className="plain" onClick={openMode}>查看详情 ›</button></div></div></section>
+ return <section className="panel runtime-panel"><Name icon="cpu" title="运行与系统" action="巡检详情" onClick={open}/><div className="spread">{([{id:'cpu',label:'CPU',value:cpu,c:'b'},{id:'memory',label:'内存',value:mem,c:'p'}] as const).map(x=><button key={x.id} className="meter" onClick={()=>inspect({kind:'metric',id:x.id})}><span>{x.label}</span><div className="track">{x.value!==null&&<i className={x.c} style={{width:percent(x.value)+'%'}}/>}</div><b><Num value={x.value} format={fmt} animate={sys?.state==='fresh'}/></b></button>)}<div className="pair rule"><em>会话巡检</em><span className={'dot '+(session==='正常'?'g':'a')}>{session}</span></div><div className="pair"><em>通道巡检</em><span className={'dot '+(channel==='正常'?'g':'a')}>{channel}</span></div><div className="pair"><em>GPT 连续读取失败</em><button className="plain" onClick={()=>inspect({kind:'metric',id:'gptConsecFail'})}><span className={gptConsec?'a':''}><Num value={gptConsec}/></span> ›</button></div><div className="pair"><em>巡检模式</em><button className="plain" onClick={openMode}>查看详情 ›</button></div></div></section>
 }
 type Recent=Snapshot['recentCommunications'][number];
 type Filter='all'|'gpt-muse'|'muse-gpt'|'exception';
@@ -193,7 +265,7 @@ function eventMatches(e:Event,selection:Selection){
  if(selection.kind==='overview')return true;
  if(selection.kind==='metric'){
   const def:MetricDefinition=metricDefs[selection.id];
-  if(def.source==='patrol')return e.kind.startsWith('patrol_')&&(selection.id!=='gptPatrol'||e.target==='gpt')&&(selection.id!=='musePatrol'||e.target==='muse')&&(selection.id!=='patrolOk'||e.kind==='patrol_ok')&&(selection.id!=='patrolFail'||e.kind==='patrol_fail');
+  if(def.source==='patrol')return e.kind.startsWith('patrol_')&&(selection.id!=='gptPatrol'||e.target==='gpt')&&(selection.id!=='musePatrol'||e.target==='muse')&&(selection.id!=='patrolOk'||e.kind==='patrol_ok')&&(selection.id!=='patrolFail'||e.kind==='patrol_fail')&&(selection.id!=='gptConsecFail'||(e.target==='gpt'&&e.kind==='patrol_fail'))&&(selection.id!=='museConsecFail'||(e.target==='muse'&&e.kind==='patrol_fail'));
   if(def.source==='channel')return ['published','publish_fail','ack','channel_ok','channel_fail'].includes(e.kind);
   if(def.source==='communication')return e.kind===({published:'published',delivered:'delivered',ack:'ack',failed:'failed',unknown:'unknown',parked:'parked',nudgeDelivered:'nudge_delivered'} as Partial<Record<MetricId,string>>)[selection.id];
   return false;
@@ -215,12 +287,18 @@ function MetricDetail({selection}:{selection:Selection}){
   const sample=def.source==='taskMetrics'?{state:snap.taskMetrics?'fresh':'unavailable',source:'snapshot.taskMetrics · 项目任务投影',sampledAtMs:snap.taskMetrics?snap.generatedAtMs:null}:snap[def.source];
   const queue=(selection.id==='pending'||selection.id==='ackPending')?selection.id:null;
   const queueStale=queue&&(stale||sample?.state!=='fresh');
+  const alarmNow=Date.now();
+  const alarmFacts=(queue||selection.id==='failed'||selection.id==='gptConsecFail'||selection.id==='museConsecFail')?<>
+   {(['gpt','muse'] as const).map(t=>{const a=backlogAlarm(snap,t,alarmNow),c=snap.communication.value?.counts?.[t],ag=snap.agents.value?.[t],q=snap.channel.value?.[t];const lastEvent=[...snap.events].reverse().find(e=>e.target===t&&e.reasonCode);return <p key={t}>发往 {targetName(t)}：积压 {a.backlog??'—'} 条 · 本页观测无进展 {blockedText(a.blockedMs)} · 告警 {a.level===2?'红色（≥60秒）':a.level===1?'黄色（≥30秒）':'无'} · 队头 seq 快照不可得 · 转发失败 {shown(c?.failed)} · Unknown {shown(c?.unknown)} · Parked {shown(c?.parked)} · 最近原因 {lastEvent?.reasonCode??'—'} · 读取有效 {shown(ag?.agentValid)} · 通道正常 {shown(q?.channelOk)}</p>;})}
+   <p>人工处理指导：先确认目标窗口未最小化、输入框无人工草稿、目标 Agent 是否 Busy；Unknown 不盲目重发。历史积压先按目标汇总为一条摘要（注明起止时间、数量、关键事项）发送确认后，再经“设置 → 消息通道”受控清理确认批次，勿误清新增消息。仍阻塞时查 backend.log 的 deliver/nudge Waiting reason 与 ax_exit12 诊断；恢复服务只走正式入口，不清队列冒充恢复。</p>
+   {(selection.id==='gptConsecFail'||selection.id==='museConsecFail')&&<p className="a">限制：现有快照 patrolFail 将 Busy（exit12 复合条件）与真实读取失败统一记为 read_failed，前端差分无法区分，Busy 期间可能计入；需后端提供 busy 原因字段后才能严格不误计。下次巡检成功立即归 0。</p>}
+  </>:null;
   facts=<article><h3>{def.label}</h3><p className="num">{v==null?'—':def.format?def.format(v):v.toLocaleString()}</p><p>{def.meaning}</p>
   {queue&&<>{queueStale&&<p className="a">数据已过期，以下为最后采样值，不代表当前队列状态；当前队列状态不可知。</p>}
   {(['gpt','muse'] as const).map(t=>{const n=snap.channel.value?.[t]?.[queue];return <p key={t}>发往 {t==='gpt'?'GPT':'Muse'}：{typeof n==='number'?n+' 条'+(queueStale?'（最后采样）':''):'不可得'}</p>;})}
   <p>{v==null?(queueStale?'最后采样计数不可得，当前队列状态不可知，具体记录不可得。':'当前计数不可得，具体记录不可得。'):v===0?(queueStale?'最后采样为 0 条'+def.label+'，不代表当前队列为空。':'当前无'+def.label+'消息。'):(queueStale?'最后采样为 ':'有 ')+v+' 条'+def.label+'，具体记录不可得：现有快照仅提供分方向聚合计数，无可靠消息 ID、摘要、状态/原因、等待时长与任务/PR 关联，不以最近通信或任意消息冒充。'}</p>
   <p className="muted">只读查看：打开本抽屉不会 fetch、ACK、重发或改变队列。</p></>}
-  <SampleFact name="指标" sample={sample} stale={stale}/></article>;
+  {alarmFacts}<SampleFact name="指标" sample={sample} stale={stale}/></article>;
  }else if(selection.kind==='scene'){
   const id=selection.id;
   if(id==='heartbeat'){
@@ -236,7 +314,7 @@ function MetricDetail({selection}:{selection:Selection}){
    facts=<article><h3>{sceneNames[id]}</h3><p>{target==='gpt'?'GPT→Muse':'Muse→GPT'} · 向 Channel 发布 {shown(out?.published)}</p><p>{target==='gpt'?'Muse→GPT':'GPT→Muse'} · 从 Channel 送达 {shown(v?.delivered)} · ACK {shown(v?.ack)}</p><p>Unknown {shown(v?.unknown)} · Parked {shown(v?.parked)} · 待消费 {shown(q?.pending)} · 待 ACK {shown(q?.ackPending)}</p><SampleFact name="通信" sample={snap.communication} stale={stale}/><SampleFact name="消息通道" sample={snap.channel} stale={stale}/></article>;
   }
  }else{
-  facts=<><h3>通信指标</h3><div className="metrics">{(['published','delivered','ack','pending','ackPending','failed','unknown','parked','nudgeDelivered'] as const).map(id=><Metric key={id} id={id}/>)}</div><h3>巡检与资源</h3><div className="metrics">{(['cpu','memory','gptPatrol','musePatrol','patrolOk','patrolFail'] as const).map(id=><Metric key={id} id={id}/>)}</div>{(['heartbeat','agents','patrol','channel','communication','system','shell','skill','knowledge'] as const).map(k=><SampleFact key={k} name={k} sample={snap[k]} stale={stale}/>)}</>;
+  facts=<><h3>通信指标</h3><div className="metrics">{(['published','delivered','ack','pending','ackPending','failed','unknown','parked','nudgeDelivered'] as const).map(id=><Metric key={id} id={id}/>)}</div><h3>巡检与资源</h3><div className="metrics">{(['cpu','memory','gptPatrol','musePatrol','patrolOk','patrolFail','gptConsecFail','museConsecFail'] as const).map(id=><Metric key={id} id={id}/>)}</div>{(['heartbeat','agents','patrol','channel','communication','system','shell','skill','knowledge'] as const).map(k=><SampleFact key={k} name={k} sample={snap[k]} stale={stale}/>)}</>;
  }
  return <>{facts}<h3>本批相关增量事件</h3>{events.length?events.map(e=><article key={e.seq}><strong>{e.seq} · {e.kind}</strong><p>{e.source} → {e.target??'—'}</p><small>{timeText(e.atMs)} · {e.correlationId??'—'} · {e.reasonCode??'—'}</small></article>):<p>本批无相关增量事件</p>}{snap.cursorGap&&<p>事件游标断档，此处不是完整历史。</p>}</>;
 }

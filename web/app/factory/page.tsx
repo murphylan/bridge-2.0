@@ -4,6 +4,7 @@ import AnimatedNumber from '../../components/AnimatedNumber';
 import './factory.css';
 import {Badge,Button,RadioGroup,Select,Separator,Tabs,TextArea} from '@radix-ui/themes';
 import {useFactoryStore, type Snapshot, type Counts, type Event} from '../../lib/store';
+import {pendingLevel,pendingLevelText,durationLevel,heartbeatCountdown} from '../../lib/alarm';
 type Drawer='task'|'tasks'|'alerts'|'settings'|'communication'|'message'|'metric'|null;
 const labels:Record<string,string>={fresh:'实时',stale:'过期',unavailable:'不可得',off:'关闭',Pending:'待办',InProgress:'进行中',Completed:'已完成',Cancelled:'已取消',Delivered:'已送达',Unknown:'未知',Parked:'已隔离',Failed:'发送失败',failed:'发送失败',delivered:'已送达',unknown:'未知',parked:'已隔离'};
 const state=(s?:string)=>s?labels[s]??s:'未知';
@@ -12,54 +13,36 @@ const fmt=(v:number)=>v.toFixed(1)+'%';
 // No backend/PM change, no simulated heartbeat or business data.
 type Target='gpt'|'muse';
 const targetName=(t:Target)=>t==='gpt'?'GPT':'Muse';
-type PatrolTrack={epoch:string;ok:number;fail:number;consec:number};
-const patrolTrack:Record<Target,PatrolTrack|null>={gpt:null,muse:null};
-// Consecutive patrol read failures from real cumulative counters:
-// fail delta accumulates, any ok increase resets to 0. Epoch change
-// or counter rollback (restart) re-baselines at 0, never invents history.
-function trackPatrol(epoch:string,t:Target,ok?:number,fail?:number):number|null{
- if(typeof ok!=='number'||typeof fail!=='number')return null;
- const prev=patrolTrack[t];
- if(!prev||prev.epoch!==epoch||ok<prev.ok||fail<prev.fail){patrolTrack[t]={epoch,ok,fail,consec:0};return 0;}
- if(ok>prev.ok)prev.consec=0;
- else if(fail>prev.fail)prev.consec+=fail-prev.fail;
- prev.ok=ok;prev.fail=fail;
- return prev.consec;
-}
+// Consecutive read failures are maintained by backend telemetry on
+// each real read result (valid success 0, real failure +1, normal
+// Busy unchanged, unknown unavailable) and projected via snapshot;
+// the page never derives them from cumulative-counter deltas.
 type BacklogTrack={epoch:string;progress:number;backlog:number;since:number|null};
 const backlogTrack:Record<Target,BacklogTrack|null>={gpt:null,muse:null};
-// Per-direction backlog alarm: pending+ackPending>0 with no progress
-// (delivered+ack not increasing and backlog not shrinking) for 30s is
-// yellow, 60s red, regardless of message count. The clock starts at
-// first observation on this page; earlier blockage is not fabricated.
-function trackBacklog(epoch:string,t:Target,pending:number|null|undefined,ackPending:number|null|undefined,delivered?:number,ackCount?:number,now=Date.now()):{backlog:number|null;blockedMs:number|null;level:0|1|2}{
- if(typeof pending!=='number'||typeof ackPending!=='number')return{backlog:null,blockedMs:null,level:0};
- const backlog=pending+ackPending,progress=(delivered??0)+(ackCount??0);
+// Separate per-direction no-progress duration alarm on pending only
+// (ackPending is never mixed in): 30s yellow, 60s red. Count grading
+// is pendingLevel() in lib/alarm. Clock starts at first observation
+// on this page; earlier blockage is not fabricated.
+function trackBacklog(epoch:string,t:Target,pending:number|null|undefined,delivered?:number,ackCount?:number,now=Date.now()):{backlog:number|null;blockedMs:number|null;level:0|1|2}{
+ if(typeof pending!=='number')return{backlog:null,blockedMs:null,level:0};
+ const backlog=pending,progress=(delivered??0)+(ackCount??0);
  let prev=backlogTrack[t];
  if(!prev||prev.epoch!==epoch){prev={epoch,progress,backlog,since:backlog>0?now:null};backlogTrack[t]=prev;}
  else if(backlog<=0){prev.since=null;prev.progress=progress;prev.backlog=backlog;}
  else if(prev.since===null||progress>prev.progress||backlog<prev.backlog){prev.since=now;prev.progress=progress;prev.backlog=backlog;}
  else{prev.progress=Math.max(prev.progress,progress);prev.backlog=backlog;}
  const blockedMs=backlog>0&&prev.since!==null?Math.max(0,now-prev.since):backlog>0?0:null;
- return{backlog,blockedMs,level:blockedMs!==null&&blockedMs>=60000?2:blockedMs!==null&&blockedMs>=30000?1:0};
+ return{backlog,blockedMs,level:durationLevel(blockedMs)};
 }
 function backlogAlarm(snap:Snapshot|null,t:Target,now=Date.now()){
  if(!snap)return{backlog:null,blockedMs:null,level:0 as const};
  const q=snap.channel?.value?.[t],c=snap.communication?.value?.counts?.[t];
- return trackBacklog(snap.epoch,t,q?.pending,q?.ackPending,c?.delivered,c?.ack,now);
+ return trackBacklog(snap.epoch,t,q?.pending,c?.delivered,c?.ack,now);
 }
 function useNow(){
  const [now,setNow]=useState(()=>Date.now());
  useEffect(()=>{const tick=()=>setNow(Date.now());tick();const timer=setInterval(tick,1000);return()=>clearInterval(timer);},[]);
  return now;
-}
-// Real heartbeat countdown anchored to sampledAtMs-lastTickAgoMs+period;
-// stale/off/unavailable/not-running yields null, never a simulated tick.
-function heartbeatCountdown(hb:Snapshot['heartbeat']|undefined,now:number):{secs:number|null;overdue:boolean}{
- const v=hb?.value;
- if(!hb||hb.state!=='fresh'||!v||!v.running||!(v.periodSecs>0)||typeof v.lastTickAgoMs!=='number'||typeof hb.sampledAtMs!=='number')return{secs:null,overdue:false};
- const deadline=hb.sampledAtMs-v.lastTickAgoMs+v.periodSecs*1000,diff=deadline-now;
- return{secs:Math.min(v.periodSecs,Math.max(0,Math.ceil(diff/1000))),overdue:diff<-v.periodSecs*1000};
 }
 const relText=(ms:number|null|undefined,now:number)=>{
  if(typeof ms!=='number'||!Number.isFinite(ms))return'—';
@@ -101,8 +84,8 @@ const metricDefs={
  musePatrol:{label:'Muse 巡检',source:'patrol',read:(s:Snapshot)=>s.patrol?.value?.muse?.patrolRounds,meaning:'Muse 真实巡检完成轮数'},
  patrolOk:{label:'巡检成功',source:'patrol',read:(s:Snapshot)=>sum(s.patrol?.value??undefined,'patrolOk'),meaning:'双向巡检成功次数'},
  patrolFail:{label:'巡检失败',source:'patrol',read:(s:Snapshot)=>sum(s.patrol?.value??undefined,'patrolFail'),meaning:'双向巡检失败次数'},
- gptConsecFail:{label:'GPT 连续读取失败',source:'patrol',read:(s:Snapshot)=>trackPatrol(s.epoch,'gpt',s.patrol?.value?.gpt?.patrolOk,s.patrol?.value?.gpt?.patrolFail),meaning:'由真实巡检成功/失败累计计数差分派生：失败增加累加，下次巡检成功立即归 0；页面打开或服务重启后重新基线。现有快照将 Busy（exit12 复合条件）与真实读取失败统一记为 read_failed，Busy 期间可能计入，详情见限制说明。'},
- museConsecFail:{label:'Muse 连续读取失败',source:'patrol',read:(s:Snapshot)=>trackPatrol(s.epoch,'muse',s.patrol?.value?.muse?.patrolOk,s.patrol?.value?.muse?.patrolFail),meaning:'由真实巡检成功/失败累计计数差分派生：失败增加累加，下次巡检成功立即归 0；页面打开或服务重启后重新基线。'},
+ gptConsecFail:{label:'GPT 连续读取失败',source:'patrol',read:(s:Snapshot)=>s.patrol?.value?.gpt?.consecutiveReadFail??null,meaning:'后端在每次真实读取结果上维护：有效成功清 0，真实失败 +1，正常 Busy 不变；未知时显示不可得，不以 0 冒充。刷新页面不重置。'},
+ museConsecFail:{label:'Muse 连续读取失败',source:'patrol',read:(s:Snapshot)=>s.patrol?.value?.muse?.consecutiveReadFail??null,meaning:'后端在每次真实读取结果上维护：有效成功清 0，真实失败 +1，正常 Busy 不变；未知时显示不可得，不以 0 冒充。刷新页面不重置。'},
 } satisfies Record<string,MetricDefinition>;
 type MetricId=keyof typeof metricDefs;
 type SceneId='gpt'|'muse'|'channel'|'heartbeat'|'gpt-line'|'muse-line';
@@ -181,13 +164,17 @@ function Scene(){
  const ack=useMetric('ackPending');
  const now=useNow(),snap=useFactoryStore(s=>s.snapshot);
  const alarms={gpt:backlogAlarm(snap,'gpt',now),muse:backlogAlarm(snap,'muse',now)};
- const alarmLevel=Math.max(alarms.gpt.level,alarms.muse.level);
+ const chanFresh=!stale&&chanState==='fresh';
+ const pLevels={gpt:chanFresh?pendingLevel(chan?.value?.gpt?.pending):null,muse:chanFresh?pendingLevel(chan?.value?.muse?.pending):null};
+ const durLevel=Math.max(alarms.gpt.level,alarms.muse.level);
  const blockedMs=Math.max(alarms.gpt.blockedMs??0,alarms.muse.blockedMs??0);
  const hbCount=heartbeatCountdown(stale?undefined:hb,now);
- const flowPaused=stale||hbState!=='fresh'||hb?.value?.running!==true;
- const lastPatrolMs=Math.min(...(['gpt','muse'] as const).map(t=>snap?.agents?.value?.[t]?.lastObservedMs??Infinity));
- const patrolAgeMs=Number.isFinite(lastPatrolMs)?now-lastPatrolMs:null;
- const patrolStale=stale||patrolState!=='fresh'||patrolAgeMs===null||patrolAgeMs>15000;
+ const flowPaused=stale||hbState!=='fresh'||hb?.value?.running!==true||hbCount.overdue;
+ const patrolMs={gpt:snap?.agents?.value?.gpt?.lastObservedMs??null,muse:snap?.agents?.value?.muse?.lastObservedMs??null};
+ const patrolMissing=patrolMs.gpt===null||patrolMs.muse===null;
+ const lastPatrolMs=patrolMissing?null:Math.min(patrolMs.gpt!,patrolMs.muse!);
+ const patrolAgeMs=lastPatrolMs===null?null:now-lastPatrolMs;
+ const patrolStale=stale||patrolState!=='fresh'||patrolMissing||patrolAgeMs===null||patrolAgeMs>15000;
  const hit=(id:SceneId,name:string)=>({role:'button',tabIndex:0,'aria-label':name+'详情',onClick:activate(id),onKeyDown:keyboard(id),className:'network-hit'});
  const colors=['#39ebca','#54bbff','#ae8bff'];
  const robot=(n:number)=>{const c=colors[n];return <g transform={`scale(${n?-1:1} 1)`}><ellipse rx="37" ry="10" fill={c} filter="url(#gl)"/><rect x="-27" y="-52" width="54" height="46" rx="20" fill="url(#shell)"/><rect x="-41" y="-46" width="14" height="33" rx="7" fill="url(#shell)" transform="rotate(14 -41 -46)"/><rect x="29" y="-46" width="14" height="33" rx="7" fill="url(#shell)" transform="rotate(-20 29 -46)"/><rect x="-42" y="-109" width="84" height="66" rx="29" fill="url(#shell)"/><rect x="-29" y="-99" width="68" height="45" rx="20" fill="#071a35" stroke="#7391c2" strokeWidth="2"/><path d="M-8 -81V-72M19 -81V-72" stroke={c} strokeWidth="7" strokeLinecap="round"/><rect x="-46" y="-87" width="11" height="26" rx="5" fill={c}/><path d="M-11 -31H13" stroke={c} strokeWidth="6" strokeLinecap="round"/><path d="M-5 -108V-120" stroke="#c9e0ff" strokeWidth="4"/><circle cx="-5" cy="-123" r="6" fill={c}/></g>;};
@@ -218,7 +205,7 @@ function Scene(){
   <text x="588" y="272" fontSize="19">Muse</text><text x="588" y="292" fontSize="12" fill="#92a8c3">开发与测试</text>
  </g>
  </svg></div>
- <div className="bottom"><button onClick={activate('heartbeat')} title="真实 Heartbeat 下次触发倒计时"><em>心跳</em><b className={hbCount.overdue||hbCount.secs===null?'a':''}>{hbCount.secs===null?'—':hbCount.overdue?'过期':hbCount.secs+' s'}</b></button><button className={alarmLevel===2?'alarm-flash':alarmLevel===1?'alarm-yellow':''} onClick={()=>inspect({kind:'metric',id:'pending'})} title="分方向待消费与积压告警详情"><em>待消费</em><b className="bottom-small">GPT <Num value={chan?.value?.gpt?.pending}/> · Muse <Num value={chan?.value?.muse?.pending}/></b></button><button className={alarmLevel===2?'alarm-flash':alarmLevel===1?'alarm-yellow':''} onClick={()=>inspect({kind:'metric',id:'ackPending'})} title="未 ACK 与积压告警详情"><em>未 ACK</em><b><Num value={ack}/>{alarmLevel>0&&<span className="alarm-badge">{alarmLevel===2?'红色告警':'黄色告警'} {blockedText(blockedMs)}</span>}</b></button><button onClick={()=>inspect({kind:'metric',id:'patrolOk'})} title="最近巡检成功相对时间"><em>最近巡检</em><b className={patrolStale?'a':'g'}>{relText(Number.isFinite(lastPatrolMs)?lastPatrolMs:null,now)}</b></button></div></section>;
+ <div className="bottom"><button onClick={activate('heartbeat')} title="真实 Heartbeat 下次触发倒计时"><em>心跳</em><b className={hbCount.overdue||hbCount.secs===null?'a':''}>{hbCount.secs===null?'—':hbCount.overdue?'过期':hbCount.secs+' s'}</b></button><button onClick={()=>inspect({kind:'metric',id:'pending'})} title="分方向待消费独立分级：0–2 正常、3–4 正红、5–10 正红闪烁、11+ 阈值超限"><em>待消费</em><b className="bottom-small"><span className={pLevels.gpt===3?'alarm-threshold':pLevels.gpt===2?'alarm-flash':pLevels.gpt===1?'alarm-red':''}>GPT <Num value={chan?.value?.gpt?.pending}/>{pLevels.gpt===3?' 超限':''}</span> · <span className={pLevels.muse===3?'alarm-threshold':pLevels.muse===2?'alarm-flash':pLevels.muse===1?'alarm-red':''}>Muse <Num value={chan?.value?.muse?.pending}/>{pLevels.muse===3?' 超限':''}</span>{!chanFresh&&<span className="alarm-badge">过期/不可得</span>}</b></button><button onClick={()=>inspect({kind:'metric',id:'ackPending'})} title="未 ACK 独立展示；时长告警与待消费分级分离"><em>未 ACK</em><b><Num value={ack}/>{durLevel>0&&<span className="alarm-badge">{durLevel===2?'时长红色':'时长黄色'} {blockedText(blockedMs)}</span>}</b></button><button onClick={()=>inspect({kind:'metric',id:'patrolOk'})} title="最近巡检成功相对时间（任一方向缺失即不可得）"><em>最近巡检</em><b className={patrolStale?'a':'g'}>{patrolMissing?'不可得':relText(lastPatrolMs,now)}</b></button></div></section>;
 }
 function Current({onOpen,selected}:{onOpen:(id:string)=>void;selected:string}){
  const activeTask=useFactoryStore(s=>s.snapshot?.activeTask),legacy=useFactoryStore(s=>s.snapshot?.currentTask),generated=useFactoryStore(s=>s.snapshot?.generatedAtMs),projects=useFactoryStore(s=>s.snapshot?.projects),projectId=useFactoryStore(s=>s.snapshot?.selectedProjectId);
@@ -289,9 +276,8 @@ function MetricDetail({selection}:{selection:Selection}){
   const queueStale=queue&&(stale||sample?.state!=='fresh');
   const alarmNow=Date.now();
   const alarmFacts=(queue||selection.id==='failed'||selection.id==='gptConsecFail'||selection.id==='museConsecFail')?<>
-   {(['gpt','muse'] as const).map(t=>{const a=backlogAlarm(snap,t,alarmNow),c=snap.communication.value?.counts?.[t],ag=snap.agents.value?.[t],q=snap.channel.value?.[t];const lastEvent=[...snap.events].reverse().find(e=>e.target===t&&e.reasonCode);return <p key={t}>发往 {targetName(t)}：积压 {a.backlog??'—'} 条 · 本页观测无进展 {blockedText(a.blockedMs)} · 告警 {a.level===2?'红色（≥60秒）':a.level===1?'黄色（≥30秒）':'无'} · 队头 seq 快照不可得 · 转发失败 {shown(c?.failed)} · Unknown {shown(c?.unknown)} · Parked {shown(c?.parked)} · 最近原因 {lastEvent?.reasonCode??'—'} · 读取有效 {shown(ag?.agentValid)} · 通道正常 {shown(q?.channelOk)}</p>;})}
-   <p>人工处理指导：先确认目标窗口未最小化、输入框无人工草稿、目标 Agent 是否 Busy；Unknown 不盲目重发。历史积压先按目标汇总为一条摘要（注明起止时间、数量、关键事项）发送确认后，再经“设置 → 消息通道”受控清理确认批次，勿误清新增消息。仍阻塞时查 backend.log 的 deliver/nudge Waiting reason 与 ax_exit12 诊断；恢复服务只走正式入口，不清队列冒充恢复。</p>
-   {(selection.id==='gptConsecFail'||selection.id==='museConsecFail')&&<p className="a">限制：现有快照 patrolFail 将 Busy（exit12 复合条件）与真实读取失败统一记为 read_failed，前端差分无法区分，Busy 期间可能计入；需后端提供 busy 原因字段后才能严格不误计。下次巡检成功立即归 0。</p>}
+   {(['gpt','muse'] as const).map(t=>{const a=backlogAlarm(snap,t,alarmNow),c=snap.communication.value?.counts?.[t],ag=snap.agents.value?.[t],q=snap.channel.value?.[t],p=snap.patrol.value?.[t];return <p key={t}>发往 {targetName(t)}：待消费 {q?.pending??'不可得'} 条 · 分级 {pendingLevelText(pendingLevel(q?.pending))} · 未 ACK {q?.ackPending??'不可得'} 条（独立） · 本页观测无进展 {blockedText(a.blockedMs)} · 时长告警 {a.level===2?'红色（≥60秒）':a.level===1?'黄色（≥30秒）':'无'} · 连续读取失败 {p?.consecutiveReadFail??'不可得'} · 最近读取失败 {p?.lastReadFailReason??'—'}{p?.lastReadFailAtMs?'（'+relText(p.lastReadFailAtMs,alarmNow)+'）':''} · 最近巡检成功 {ag?.lastObservedMs?relText(ag.lastObservedMs,alarmNow):'不可得'} · 队头 seq 快照不可得 · 转发失败 {shown(c?.failed)} · Unknown {shown(c?.unknown)} · Parked {shown(c?.parked)} · 读取有效 {shown(ag?.agentValid)} · 通道正常 {shown(q?.channelOk)}</p>;})}
+   <p>批量恢复指导：确认通信已恢复后，一次性全批受控消费并归档确认的历史积压批次（勿误清新增消息、勿逐条重放过期指令），再按每个目标发送一条汇总（注明积压起止时间、数量、关键事项，由 Agent 自行判断有效性）。11+ 阈值超限时自动处理未可用（0117 未实现），按此人工流程处理。未 ACK 独立应对：等待 broker ACK/对账，Unknown 不盲目重发，不与待消费批次混清。仍阻塞时查 backend.log 的 deliver/nudge Waiting reason 与 ax_exit12 诊断；恢复服务只走正式入口。</p>
   </>:null;
   facts=<article><h3>{def.label}</h3><p className="num">{v==null?'—':def.format?def.format(v):v.toLocaleString()}</p><p>{def.meaning}</p>
   {queue&&<>{queueStale&&<p className="a">数据已过期，以下为最后采样值，不代表当前队列状态；当前队列状态不可知。</p>}

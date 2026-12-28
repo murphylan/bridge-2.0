@@ -138,6 +138,7 @@ fn run_worker(
         )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .process_group(0)
         .spawn()
         .map_err(|_| AdapterError::Unknown)?;
@@ -154,6 +155,15 @@ fn run_worker(
         let mut buf = String::new();
         let _ = stdout.read_to_string(&mut buf);
         let _ = tx.send(buf);
+    });
+    // 0116: capture stderr (ax_exit12 diagnostic) so exit12 can be
+    // classified busy-only vs real failure; re-emitted to the log.
+    let mut stderr = child.stderr.take().ok_or(AdapterError::Unknown)?;
+    let (etx, erx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = String::new();
+        let _ = stderr.read_to_string(&mut buf);
+        let _ = etx.send(buf);
     });
     let status = loop {
         match child.try_wait() {
@@ -181,10 +191,14 @@ fn run_worker(
     if remaining.is_zero() { return Err(AdapterError::Unknown); }
     let text = rx.recv_timeout(remaining).map_err(|_| AdapterError::Unknown)?;
     if std::time::Instant::now() >= deadline { return Err(AdapterError::Unknown); }
+    let err_text = erx.recv_timeout(remaining).unwrap_or_default();
+    if !err_text.is_empty() {
+        eprint!("{err_text}");
+    }
     if !status.success() {
         return Err(AdapterError::WorkerFailed(
             status.code().unwrap_or(-1),
-            text,
+            format!("{text}\n{err_text}"),
         ));
     }
     Ok(text)
@@ -376,6 +390,45 @@ impl GptAdapter {
     }
     pub fn read_session(&self) -> Result<Vec<Turn>, AdapterError> {
         Ok(self.read_snapshot()?.1)
+    }
+    /// 0116 observation-only classification of a patrol read result:
+    /// "busy" only when exit12's diagnostic reasons are exactly
+    /// ["busy"]; every other failure carries its real reason code.
+    /// Never treats composite exit12 as Busy by default.
+    pub fn read_outcome(err: &AdapterError) -> String {
+        match err {
+            AdapterError::Busy => "busy".into(),
+            AdapterError::WorkerFailed(12, text) => {
+                let reasons = text
+                    .lines()
+                    .find_map(|l| l.strip_prefix("ax_exit12 "))
+                    .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
+                    .and_then(|v| {
+                        v["reasons"].as_array().map(|a| {
+                            a.iter()
+                                .filter_map(|r| r.as_str().map(str::to_string))
+                                .collect::<Vec<_>>()
+                        })
+                    });
+                match reasons.as_deref() {
+                    Some([r]) if r == "busy" => "busy".into(),
+                    Some(rs) if !rs.is_empty() => format!("read_{}", rs.join("_")),
+                    _ => "read_exit12_unknown".into(),
+                }
+            }
+            AdapterError::WorkerFailed(code, _) => match code {
+                10 => "ax_unauthorized".into(),
+                11 => "no_window".into(),
+                13 => "rows_empty".into(),
+                17 => "invalid_request".into(),
+                18 => "no_app".into(),
+                19 => "app_not_unique".into(),
+                23 => "window_changed".into(),
+                c => format!("worker_failed_{c}"),
+            },
+            AdapterError::Unknown => "read_unknown".into(),
+            other => format!("read_{other}").replace(' ', "_"),
+        }
     }
     /// before is the persisted intent snapshot from Runtime; a
     /// historical same body neither blocks a legal new send nor

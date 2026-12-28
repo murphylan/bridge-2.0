@@ -773,17 +773,26 @@ impl Runtime {
                         }
                     }
                     let read = if pending_read.is_some() {
-                        // Previous read still running: do not start another.
-                        Err("read_pending".into())
+                        // Previous read still running: do not start
+                        // another; not a real read result (unknown).
+                        Err("read_unknown:read_pending".into())
                     } else {
                         let (g, m) = (gpt.clone(), muse.clone());
                         let mut read_handle = tokio::task::spawn_blocking(move || match agent {
-                            Agent::Gpt => g.read_session().map_err(|e| e.to_string()),
-                            Agent::Muse => m.history(),
+                            // 0116: encode the classified outcome;
+                            // tick_source treats any Err alike, so
+                            // PM capture/send/gates are unchanged.
+                            Agent::Gpt => g.read_session().map_err(|e| {
+                                let o = crate::gpt_adapter::GptAdapter::read_outcome(&e);
+                                if o == "busy" { "read_busy".into() }
+                                else { format!("read_fail:{o}") }
+                            }),
+                            Agent::Muse => m.history()
+                                .map_err(|e| format!("read_fail:history_{e}")),
                         });
                         match tokio::time::timeout(Duration::from_secs(5), &mut read_handle).await {
                             Ok(Ok(r)) => r,
-                            Ok(Err(e)) => Err(format!("read_join:{e}")),
+                            Ok(Err(e)) => Err(format!("read_fail:read_join:{e}")),
                             Err(_) => {
                                 let _ =
                                     tokio::time::timeout(Duration::from_secs(5), &mut read_handle)
@@ -792,7 +801,7 @@ impl Runtime {
                                     pending_read =
                                         Some((read_handle, std::time::Instant::now()));
                                 }
-                                Err("read_timeout".into())
+                                Err("read_fail:read_timeout".into())
                             }
                         }
                     };
@@ -804,6 +813,10 @@ impl Runtime {
                         eprintln!("channel degraded target={}", agent.other().subject());
                     }
                     let read_ok = read.as_ref().is_ok_and(|turns| !turns.is_empty());
+                    let read_err_kind = match &read {
+                        Err(e) => e.clone(),
+                        Ok(_) => String::new(),
+                    };
                     let source_session = if agent == Agent::Muse { Some(muse.session_id.as_str()) } else { None };
                     let capture = patrol.tick_source(agent, source_session, read, &ch, &snap).await;
                     if agent == Agent::Muse && read_ok {
@@ -866,7 +879,22 @@ impl Runtime {
                             let s = snap.lock().unwrap();
                             (s.valid, s.observed_at_ms, s.last_changed_at_ms)
                         };
-                        t.record(if read_ok { "patrol_ok" } else { "patrol_fail" }, "patrol", Some(agent.subject()), None, if read_ok { None } else { Some("read_failed") });
+                        // 0116: record the classified real result.
+                        // Busy/unknown leave consecutive_read_fail
+                        // unchanged; empty history is a real failure.
+                        let (kind, reason) = if read_ok {
+                            ("patrol_ok", None)
+                        } else {
+                            match read_err_kind.as_str() {
+                                "read_busy" => ("patrol_busy", Some("busy")),
+                                s if s.starts_with("read_unknown") =>
+                                    ("patrol_unknown", Some("read_pending")),
+                                s if s.starts_with("read_fail:") =>
+                                    ("patrol_fail", Some(&s["read_fail:".len()..])),
+                                _ => ("patrol_fail", Some("empty_history")),
+                            }
+                        };
+                        t.record(kind, "patrol", Some(agent.subject()), None, reason);
                         t.agent_snapshot(agent.subject(), valid, observed, changed);
                     }
                     if capture.published > 0 {

@@ -4,7 +4,7 @@ export type Task={id:string;title:string;description:string;priority?:number;sta
 export type Check={id:string;kind:string;text:string;result:string;evidence?:string};
 // TaskDetail uses serde(flatten) in the existing REST contract.
 export type TaskDetail=Task & {checks:Check[]};
-export type Counts={published:number;attempts:number;delivered:number;failed:number;unknown:number;parked:number;ack:number;patrolRounds:number;patrolOk:number;patrolFail:number;publishFail:number;pending:number|null;ackPending:number|null;channelAtMs:number|null;channelOk?:boolean;agentValid?:boolean;lastObservedMs?:number;lastChangedMs?:number};
+export type Counts={published:number;attempts:number;delivered:number;failed:number;unknown:number;parked:number;ack:number;patrolRounds:number;patrolOk:number;patrolFail:number;consecutiveReadFail?:number|null;lastReadFailReason?:string|null;lastReadFailAtMs?:number|null;publishFail:number;pending:number|null;ackPending:number|null;channelAtMs:number|null;channelOk?:boolean;agentValid?:boolean;lastObservedMs?:number;lastChangedMs?:number};
 export type Sample<T>={state:'fresh'|'stale'|'off'|'unavailable';sampledAtMs:number|null;source:string;value:T|null};
 export type Event={seq:number;kind:string;source:string;target?:string;correlationId?:string;atMs:number;reasonCode?:string};
 type Metrics={total:number;pending:number;inProgress:number;completed:number;cancelled:number;completionRate:number|null;completedTodayUtc:number;dor:{total:number;pass:number;pending:number;fail:number};dod:{total:number;pass:number;pending:number;fail:number};dorReadyTasks:number;dorNotReadyTasks:number;dorUnspecifiedTasks:number};

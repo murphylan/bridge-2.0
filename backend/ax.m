@@ -27,11 +27,12 @@ static NSString *sessionTitle;
 static int regions, editors, sends;
 static NSUInteger cleanedRows, cleanedParts;
 static BOOL busy, broken;
+static NSUInteger brokenDepthCount, brokenRoleCount;
 
 static void walk(id e, BOOL inside, int depth) {
-    if(depth>120){broken=YES;return;}
+    if(depth>120){broken=YES;brokenDepthCount++;return;}
     NSString *role=attr(e,@"AXRole");
-    if(!role){broken=YES;return;}
+    if(!role){broken=YES;brokenRoleCount++;return;}
     NSString *label=attr(e,@"AXTitle");
     if([role isEqual:@"AXButton"] && !label.length) label=attr(e,@"AXDescription");
     if([role isEqual:@"AXWebArea"] && label.length)sessionTitle=label;
@@ -366,6 +367,9 @@ void bridge_ax_release(void *handle){
     if(handle)CFRelease(handle);
 }
 #else
+static id boolOrNull(id v){
+    return v && CFGetTypeID((__bridge CFTypeRef)v)==CFBooleanGetTypeID() ? v : NSNull.null;
+}
 int main(int argc, const char *argv[]){
     @autoreleasepool {
         if(argc==2 && [[NSString stringWithUTF8String:argv[1]] isEqual:@"--self-test-editor"])
@@ -377,6 +381,8 @@ int main(int argc, const char *argv[]){
 
         if(![req isKindOfClass:NSDictionary.class])return 17;
         BOOL probe=[req[@"probe"] isEqual:@YES];
+        BOOL diagnostic=[req[@"diagnostic"] isEqual:@YES];
+        if(diagnostic && probe)return 17;
         BOOL readOnly=probe || [req[@"trace"] isEqual:@YES];
         // This CLI is read-only. The single Rust ChatGPTAdapter owns sending.
         if(req[@"send"])return 17;
@@ -389,7 +395,29 @@ int main(int argc, const char *argv[]){
         if(!readOnly) AXUIElementSetAttributeValue(AX(app),CFSTR("AXEnhancedUserInterface"),kCFBooleanTrue);
         id win=window(app);
         if(!win)return 11;
+        id minBefore=diagnostic?boolOrNull(attr(win,@"AXMinimized")):nil;
+        id winsBefore=diagnostic?attr(app,@"AXWindows"):nil;
+        BOOL focusedBefore=diagnostic && attr(app,@"AXFocusedWindow")!=nil;
         turns=[NSMutableArray array];walk(win,NO,0);
+        // Temporary isolated diagnostic: emit only structural counts and flags,
+        // keeping the ordinary Reader condition and exit code unchanged.
+        if(diagnostic){
+            BOOL expanded=[req[@"expanded"] isEqual:@YES];
+            BOOL rejected=broken || busy || regions!=1 || !turns.count;
+            NSArray *rows=rejected?nil:(expanded?collectRows(0,NO):collect());
+            BOOL same=[win isEqual:window(app)];
+            int code=rejected?12:!rows.count?13:!same?23:0;
+            NSDictionary *stats=@{@"exit_code":@(code), @"trace":@(readOnly),
+                @"minimized_before":minBefore, @"minimized_after":boolOrNull(attr(win,@"AXMinimized")),
+                @"window_count":[winsBefore isKindOfClass:NSArray.class]?@([winsBefore count]):NSNull.null,
+                @"focused_window_present":@(focusedBefore), @"same_window_after":@(same),
+                @"broken":@(broken), @"broken_depth_count":@(brokenDepthCount), @"broken_role_count":@(brokenRoleCount),
+                @"busy":@(busy), @"regions":@(regions), @"turns":@(turns.count),
+                @"editors":@(editors), @"sends":@(sends), @"rows":rows?@(rows.count):NSNull.null};
+            NSData *json=[NSJSONSerialization dataWithJSONObject:stats options:0 error:NULL];
+            if(json)[NSFileHandle.fileHandleWithStandardOutput writeData:json];
+            return code;
+        }
         if(broken || busy || regions!=1 || !turns.count)return 12;
         BOOL expanded=[req[@"expanded"] isEqual:@YES] && !probe;
         NSArray *rows=expanded?collectRows(0,NO):collect();

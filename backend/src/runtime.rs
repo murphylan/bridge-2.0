@@ -1058,6 +1058,35 @@ impl Runtime {
         }
         blocking
     }
+    /// Synchronous final nudge gate. The caller must clone the
+    /// latest Snapshot and read `now` AFTER every await (final
+    /// eligibility recheck and consumer query); this decision
+    /// and the subsequent intent persist must not be separated
+    /// by an await, or Busy/new content/staleness arising during
+    /// the wait would be decided on expired data.
+    fn nudge_gate_allows(
+        target: &str,
+        snap: &Snapshot,
+        now: u64,
+        heartbeat_ms: u64,
+        pending: bool,
+        unknown: bool,
+        last_nudge: u64,
+    ) -> bool {
+        now.saturating_sub(last_nudge) >= 30_000
+            && crate::nudge::should_nudge(
+                true,
+                snap.valid,
+                snap.fresh(now, heartbeat_ms),
+                now,
+                snap.last_changed_at_ms,
+                pending,
+                unknown,
+                target != "muse"
+                    || (snap.agent_state == crate::gpt_adapter::AdapterState::Idle
+                        && now.saturating_sub(snap.state_observed_at_ms) <= heartbeat_ms),
+            )
+    }
     /// 0006 nudge (1.6.2/1.6.3): receiver of last delivered normal
     /// communication, plus GPT independent advancement. Direct send
     /// in the target's own deliver task, shared send mechanism,
@@ -1083,11 +1112,30 @@ impl Runtime {
             eprintln!("nudge {target} outcome Waiting reason=not_eligible eligibility=none awaiting={awaiting:?}");
             return;
         }
+        // Consumer network query first; its pending value is
+        // refreshed after the eligibility wait below and only
+        // the refreshed value reaches the gates.
+        let _pending_before_eligibility = match ch.consumer_info(target).await {
+            Some((p, a)) => p + a > 0,
+            None => true,
+        };
+        // 3.11 final eligibility recheck: after the consumer
+        // network query, but BEFORE the latest snapshot/now and
+        // every safety gate. This bounded await must never be
+        // followed by a decision on a snapshot taken before it.
+        let eligibility = self.nudge_eligibility(target).await;
+        if eligibility == "none" {
+            eprintln!("nudge {target} outcome Waiting reason=eligibility_lost eligibility=none");
+            return;
+        }
+        // Normal priority is re-read after the eligibility wait
+        // so pending is not expired data either.
         let pending = match ch.consumer_info(target).await {
             Some((p, a)) => p + a > 0,
             None => true,
         };
-        // Fresh snapshot and time after the network query.
+        // Latest snapshot and time, after ALL awaits. From here
+        // to persisting the intent there is no await.
         let snap = snapshot.lock().expect("snapshot lock").clone();
         let now = now_ms();
         if self.nudge_intent_blocking(target, &snap, heartbeat_ms) {
@@ -1102,20 +1150,9 @@ impl Runtime {
             .get(target)
             .copied()
             .unwrap_or(0);
-        if now.saturating_sub(last_nudge) < 30_000
-            || !crate::nudge::should_nudge(
-                true,
-                snap.valid,
-                snap.fresh(now, heartbeat_ms),
-                now,
-                snap.last_changed_at_ms,
-                pending,
-                unknown,
-                target != "muse"
-                    || (snap.agent_state == crate::gpt_adapter::AdapterState::Idle
-                        && now.saturating_sub(snap.state_observed_at_ms) <= heartbeat_ms),
-            )
-        {
+        if !Self::nudge_gate_allows(
+            target, &snap, now, heartbeat_ms, pending, unknown, last_nudge,
+        ) {
             eprintln!("nudge {target} outcome Waiting reason=gate valid={} fresh={} stable_ms={} pending={pending} unknown={unknown} agent_state={:?} state_age_ms={} since_last_nudge_ms={}",
                 snap.valid, snap.fresh(now, heartbeat_ms),
                 now.saturating_sub(snap.last_changed_at_ms),
@@ -1124,13 +1161,8 @@ impl Runtime {
                 now.saturating_sub(last_nudge));
             return;
         }
-        // 3.11: recheck current task/reply state after async
-        // waits, immediately before persisting/sending.
-        let eligibility = self.nudge_eligibility(target).await;
-        if eligibility == "none" {
-            eprintln!("nudge {target} outcome Waiting reason=eligibility_lost eligibility=none");
-            return;
-        }
+        // No await since the latest snapshot/gates above:
+        // persist the intent on exactly the state just checked.
         let before = snap.turns.clone();
         let id = format!("nudge:{target}:{now}");
         if !self.commit(
@@ -2343,6 +2375,74 @@ mod tests {
         assert!(rt.nudge_eligible("muse"));
         rt.note_legal_reply("muse");
         assert!(!rt.nudge_eligible("muse"));
+    }
+    #[tokio::test]
+    async fn nudge_delayed_eligibility_uses_fresh_snapshot() {
+        // Snapshot valid/idle when the (simulated bounded)
+        // eligibility query starts, invalidated during the
+        // wait. maybe_nudge clones the snapshot only after
+        // that await, so the gate must close: zero sends.
+        let start = now_ms();
+        let snapshot = Arc::new(Mutex::new(Snapshot {
+            turns: vec![],
+            observed_at_ms: start,
+            last_changed_at_ms: start - 60_000,
+            valid: true,
+            ..Default::default()
+        }));
+        let during = snapshot.clone();
+        let invalidator = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            during.lock().unwrap().invalidate();
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        invalidator.await.unwrap();
+        let eligibility = "task";
+        let snap = snapshot.lock().unwrap().clone();
+        let now = now_ms();
+        let mut sends = 0;
+        if eligibility != "none"
+            && Runtime::nudge_gate_allows("gpt", &snap, now, 5_000, false, false, 0)
+        {
+            sends += 1;
+        }
+        assert_eq!(sends, 0);
+        // Stale (not fresh) snapshot after the wait: zero sends.
+        let stale = Snapshot {
+            turns: vec![],
+            observed_at_ms: now - 10_000,
+            last_changed_at_ms: now - 60_000,
+            valid: true,
+            ..Default::default()
+        };
+        assert!(!Runtime::nudge_gate_allows(
+            "gpt", &stale, now, 5_000, false, false, 0
+        ));
+        // Positive control: fresh, valid, idle 30s allows.
+        let fresh = Snapshot {
+            turns: vec![],
+            observed_at_ms: now,
+            last_changed_at_ms: now - 60_000,
+            valid: true,
+            ..Default::default()
+        };
+        assert!(Runtime::nudge_gate_allows(
+            "gpt", &fresh, now, 5_000, false, false, 0
+        ));
+        // Original gates unchanged: Muse not Idle, pending,
+        // unknown, and <30s since last nudge all stay closed.
+        assert!(!Runtime::nudge_gate_allows(
+            "muse", &fresh, now, 5_000, false, false, 0
+        ));
+        assert!(!Runtime::nudge_gate_allows(
+            "gpt", &fresh, now, 5_000, true, false, 0
+        ));
+        assert!(!Runtime::nudge_gate_allows(
+            "gpt", &fresh, now, 5_000, false, true, 0
+        ));
+        assert!(!Runtime::nudge_gate_allows(
+            "gpt", &fresh, now, 5_000, false, false, now - 1_000
+        ));
     }
     #[test]
     fn task_nudge_eligibility_rules() {

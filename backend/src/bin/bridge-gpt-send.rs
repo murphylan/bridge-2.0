@@ -2,13 +2,15 @@
 use bridge_backend::gpt_adapter::{body_fingerprint, confirm_delivery, Turn as Row};
 use serde::Deserialize;
 use serde_json::json;
-use std::{io::{self, Read}, path::PathBuf, time::{Duration, Instant}};
+use std::{fs, io::{self, Read, Write}, path::{Path, PathBuf}, time::{Duration, Instant}};
 const STEP: Duration = Duration::from_millis(500);
 
 #[derive(Deserialize)]
 struct Request { send: String, before: Vec<Row>,
     #[serde(default)] message_id: String,
-    #[serde(default)] recover_proof: Option<ProofIn> }
+    #[serde(default)] recover_proof: Option<ProofIn>,
+    #[serde(default)] proof_file: Option<String>,
+    #[serde(default)] clear_own_draft: bool }
 #[derive(Clone, Deserialize)]
 struct ProofIn { session: String, message_id: String, fingerprint: String }
 #[derive(Clone, Deserialize)]
@@ -58,6 +60,27 @@ fn prepress_recoverable(reason: &str, eligible: bool, session: &str,
         35
     } else { postwrite(reason) }
 }
+/// 0115: atomically persist ownership proof (tmp + rename). Called
+/// ONLY after own AXValue (or verified recover draft) and the
+/// prepress loop break: same session/window, exact draft readback,
+/// history unchanged, editors=sends=1, not busy. Never before write.
+fn write_proof_file(path: &Path, session: &str, message_id: &str,
+                    message: &str) -> bool {
+    let tmp = PathBuf::from(format!("{}.tmp", path.display()));
+    let body = json!({"session":session,"message_id":message_id,
+        "fingerprint":body_fingerprint(message),
+        "wrote":true,"readback":true}).to_string();
+    let ok = (|| -> io::Result<()> {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(body.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })().is_ok();
+    if !ok { let _ = fs::remove_file(&tmp); }
+    ok
+}
 fn submit_not_taken(presses: usize, wrote: bool, session: &str, message_id: &str,
                     message: &str) -> i32 {
     println!("{}", json!({"kind":"submit_not_taken","draft_intact":true,
@@ -67,11 +90,56 @@ fn submit_not_taken(presses: usize, wrote: bool, session: &str, message_id: &str
 }
 struct Sender<B> { backend: B, pause: PathBuf }
 impl<B: AxBackend> Sender<B> {
+    /// 0115 (8137092198) exhausted-retry disposal: clear ONLY a draft proven
+    /// ours by persisted proof (session+id+fingerprint) with fresh
+    /// scan evidence: exact draft, history ends with before, echo
+    /// unchanged, not busy, editors=1, current window. Already-empty
+    /// draft with matching proof/history is safe (next message can
+    /// send). Foreign/edited/busy draft: Err34/12, zero touch.
+    /// After AXValue("") a fresh rescan must prove draft empty,
+    /// same session/window, history+echo unchanged; else Err16.
+    /// Never focus/press: disposal can never submit anything.
+    fn clear_own_draft(&mut self, message: &str, before: &[Row],
+                       message_id: &str, recover: Option<&ProofIn>)
+                       -> Result<&'static str, i32> {
+        let Some(p) = recover else { return Err(34); };
+        if !self.pause.is_absolute() || !self.pause.is_file() { return Err(17); }
+        if p.message_id != message_id
+            || p.fingerprint != body_fingerprint(message) { return Err(34); }
+        let initial = self.backend.scan()?;
+        let s = &initial.data;
+        if s.session != p.session || s.editors != 1 { return Err(34); }
+        if s.busy { return Err(12); }
+        let draft = s.draft.as_deref().ok_or(33)?;
+        if !s.rows.ends_with(before)
+            || echo_count(&s.rows, message) != echo_count(before, message)
+            || !self.backend.current_window(&initial.handle) { return Err(34); }
+        if strip(draft).is_empty() { return Ok("already_clear"); }
+        if draft != message { return Err(34); }
+        if !self.pause.is_file() { return Err(17); }
+        if !self.backend.set_value(&initial.handle, "") { return Err(16); }
+        let next = self.backend.scan().map_err(|_| 16)?;
+        let n = &next.data;
+        if !self.backend.same_window(&initial.handle, &next.handle)
+            || n.session != p.session || n.busy || n.editors != 1
+            || n.draft.as_deref().is_none_or(|d| !strip(d).is_empty())
+            || user_texts(&n.rows) != user_texts(&s.rows)
+            || echo_count(&n.rows, message) != echo_count(before, message) {
+            return Err(16);
+        }
+        Ok("cleared")
+    }
     fn send_message(&mut self, message: &str, before: &[Row]) -> Result<&'static str, i32> {
         self.send_inner(message, before, "test:1", None)
     }
     fn send_inner(&mut self, message: &str, before: &[Row], message_id: &str,
                   recover: Option<&ProofIn>) -> Result<&'static str, i32> {
+        self.send_inner_proof(message, before, message_id, recover, None)
+    }
+    fn send_inner_proof(&mut self, message: &str, before: &[Row],
+                        message_id: &str, recover: Option<&ProofIn>,
+                        proof_file: Option<&Path>)
+                        -> Result<&'static str, i32> {
         let total = self.backend.now() + Duration::from_secs(22);
         if strip(message).is_empty() || before.is_empty()
             || before.iter().any(|r| !matches!(r.role.as_str(), "user" | "assistant") || strip(&r.text).is_empty()) {
@@ -139,6 +207,17 @@ impl<B: AxBackend> Sender<B> {
                 break next;
             }
         };
+        // 0115: readback proven above; persist proof BEFORE any
+        // focus/press. Persist failure: zero press, Err35
+        // submit_not_taken (fresh intact draft, provably unsubmitted).
+        if eligible {
+            if let Some(path) = proof_file {
+                if !write_proof_file(path, &s.session, message_id, message) {
+                    return Err(submit_not_taken(0, eligible, &s.session,
+                                                message_id, message));
+                }
+            }
+        }
         if !self.pause.is_file() { return Err(postwrite("pause_lost")); }
         if !self.backend.current_window(&next.handle) { return Err(prepress_recoverable("window_changed", eligible, &s.session, message_id, message)); }
         if self.backend.now() >= prepress_deadline { return Err(prepress_recoverable("prepress_timeout", eligible, &s.session, message_id, message)); }
@@ -259,7 +338,7 @@ fn main(){
  if raw.len()>4_194_304{std::process::exit(17);}
  let req:Request=match serde_json::from_slice(&raw){Ok(r)=>r,Err(_)=>std::process::exit(17)};
  #[cfg(target_os="macos")]
- {let mut s=Sender{backend:mac::NativeAx,pause};match s.send_inner(&req.send,&req.before,&req.message_id,req.recover_proof.as_ref()){Ok(proof)=>println!("{}",json!({"sent":true,"echo_confirmed":true,"ledger_fresh_echo":true,"ledger_echo_proof":proof})),Err(c)=>std::process::exit(c)}}
+ {let mut s=Sender{backend:mac::NativeAx,pause};match if req.clear_own_draft { s.clear_own_draft(&req.send,&req.before,&req.message_id,req.recover_proof.as_ref()) } else { s.send_inner_proof(&req.send,&req.before,&req.message_id,req.recover_proof.as_ref(),req.proof_file.as_deref().map(|p| Path::new(p))) }{Ok(proof)=>println!("{}",json!({"sent":true,"echo_confirmed":true,"ledger_fresh_echo":true,"ledger_echo_proof":proof})),Err(c)=>std::process::exit(c)}}
  #[cfg(not(target_os="macos"))]
  {let _=(req,pause);std::process::exit(17);}
 }
@@ -444,5 +523,106 @@ mod tests {
         for _ in 0..30 { let mut x=data("msg",before.clone()); x.handle=2; scans.push(Ok(x)); }
         let mut s=Sender{backend:Fake::new(scans),pause:p.0.clone()};
         assert_eq!(s.send_message("msg",&before),Err(16));
+    }
+    #[test]
+    fn g07_clear_own_draft_then_next_sends() {
+        let p=Pause::new(); let before=vec![row("hi")];
+        let proof=ProofIn{session:"s".into(),message_id:"gpt:7".into(),
+            fingerprint:body_fingerprint("msg")};
+        // Exhausted own draft: cleared, zero press/focus.
+        let mut s=Sender{backend:Fake::new(vec![Ok(data("msg",before.clone())),
+            Ok(data("",before.clone()))]),pause:p.0.clone()};
+        assert_eq!(s.clear_own_draft("msg",&before,"gpt:7",Some(&proof)),Ok("cleared"));
+        assert_eq!((s.backend.sets,s.backend.presses,s.backend.focuses),(1,0,0));
+        // Next message then sends normally on the empty draft.
+        let mut s=Sender{backend:Fake::new(vec![Ok(data("",before.clone())),
+            Ok(data("next",before.clone())),
+            Ok(data("",vec![row("hi"),row("next")]))]),pause:p.0.clone()};
+        assert_eq!(s.send_inner("next",&before,"gpt:8",None),Ok("full_history"));
+        // Already empty + proof: safe, zero touch.
+        let mut s=Sender{backend:Fake::new(vec![Ok(data("",before.clone()))]),
+            pause:p.0.clone()};
+        assert_eq!(s.clear_own_draft("msg",&before,"gpt:7",Some(&proof)),Ok("already_clear"));
+        assert_eq!(s.backend.sets,0);
+        // Foreign/edited draft or no proof: protected, zero touch.
+        let mut s=Sender{backend:Fake::new(vec![Ok(data("user text",before.clone()))]),
+            pause:p.0.clone()};
+        assert_eq!(s.clear_own_draft("msg",&before,"gpt:7",Some(&proof)),Err(34));
+        assert_eq!(s.backend.sets,0);
+        let mut s=Sender{backend:Fake::new(vec![Ok(data("msg",before.clone()))]),
+            pause:p.0.clone()};
+        assert_eq!(s.clear_own_draft("msg",&before,"gpt:7",None),Err(34));
+        assert_eq!(s.backend.sets,0);
+        // Echo already in history: never clear (may be delivered).
+        let echoed=vec![row("hi"),row("msg")];
+        let mut s=Sender{backend:Fake::new(vec![Ok(data("msg",echoed))]),
+            pause:p.0.clone()};
+        assert_eq!(s.clear_own_draft("msg",&before,"gpt:7",Some(&proof)),Err(34));
+        assert_eq!(s.backend.sets,0);
+    }
+    #[test]
+    fn g08_clear_busy_or_read_failure_zero_touch() {
+        let p=Pause::new(); let before=vec![row("hi")];
+        let proof=ProofIn{session:"s".into(),message_id:"gpt:7".into(),
+            fingerprint:body_fingerprint("msg")};
+        // Busy: Err12, draft untouched, zero set/focus/press;
+        // caller retains intent+proof and retries next patrol.
+        let mut busy=data("msg",before.clone()); busy.data.busy=true;
+        let mut s=Sender{backend:Fake::new(vec![Ok(busy)]),
+            pause:p.0.clone()};
+        assert_eq!(s.clear_own_draft("msg",&before,"gpt:7",Some(&proof)),Err(12));
+        assert_eq!((s.backend.sets,s.backend.presses,s.backend.focuses),(0,0,0));
+        // Read failure: scan error propagates, zero touch.
+        let mut s=Sender{backend:Fake::new(vec![Err(12)]),
+            pause:p.0.clone()};
+        assert_eq!(s.clear_own_draft("msg",&before,"gpt:7",Some(&proof)),Err(12));
+        assert_eq!((s.backend.sets,s.backend.presses,s.backend.focuses),(0,0,0));
+        // Busy on rescan after clear: Err16, still zero press;
+        // adapter maps to Retry, next patrol reconciles first.
+        let mut busy2=data("",before.clone()); busy2.data.busy=true;
+        let mut s=Sender{backend:Fake::new(vec![Ok(data("msg",before.clone())),
+            Ok(busy2)]),pause:p.0.clone()};
+        assert_eq!(s.clear_own_draft("msg",&before,"gpt:7",Some(&proof)),Err(16));
+        assert_eq!((s.backend.presses,s.backend.focuses),(0,0));
+    }
+    #[test]
+    fn g06_proof_file() {
+        let p=Pause::new(); let before=vec![row("hi")];
+        let proof_path=PathBuf::from(format!("{}.proof",p.0.display()));
+        let _=fs::remove_file(&proof_path);
+        // Foreign draft: protected 34, proof file never written.
+        let mut s=Sender{backend:Fake::new(vec![Ok(data("foreign",before.clone()))]),pause:p.0.clone()};
+        assert_eq!(s.send_inner_proof("msg",&before,"gpt:7",None,Some(&proof_path)),Err(34));
+        assert!(!proof_path.exists());
+        // Readback mismatch after AXValue: no proof (not pre-written).
+        let mut s=Sender{backend:Fake::new(vec![Ok(data("",before.clone())),Ok(data("edited",before.clone()))]),pause:p.0.clone()};
+        assert_eq!(s.send_inner_proof("msg",&before,"gpt:7",None,Some(&proof_path)),Err(16));
+        assert!(!proof_path.exists());
+        // Own write + exact readback: proof persisted, then delivered.
+        let mut s=Sender{backend:Fake::new(vec![Ok(data("",before.clone())),Ok(data("msg",before.clone())),Ok(data("",vec![row("hi"),row("msg")]))]),pause:p.0.clone()};
+        assert_eq!(s.send_inner_proof("msg",&before,"gpt:7",None,Some(&proof_path)),Ok("full_history"));
+        let raw=fs::read_to_string(&proof_path).unwrap();
+        assert!(raw.contains("\"session\":\"s\""));
+        assert!(raw.contains("\"message_id\":\"gpt:7\""));
+        assert!(raw.contains(&body_fingerprint("msg")));
+        assert!(raw.contains("\"wrote\":true"));
+        assert!(raw.contains("\"readback\":true"));
+        let _=fs::remove_file(&proof_path);
+        // Persist failure (missing dir): zero press, Err35.
+        let bad=PathBuf::from(format!("{}.no-dir/proof.json",p.0.display()));
+        let mut s=Sender{backend:Fake::new(vec![Ok(data("",before.clone())),Ok(data("msg",before.clone()))]),pause:p.0.clone()};
+        assert_eq!(s.send_inner_proof("msg",&before,"gpt:7",None,Some(&bad)),Err(35));
+        assert_eq!((s.backend.sets,s.backend.presses,s.backend.focuses),(1,0,0));
+        // 8137241898: intact obs after presses + busy errors is
+        // NOT re-marked fresh: Err16 Unknown; ownership comes
+        // only from the persisted proof file (adapter/runtime).
+        let mut scans=vec![Ok(data("",before.clone())),Ok(data("msg",before.clone()))];
+        scans.extend((0..4).map(|_|Ok(data("msg",before.clone()))));
+        scans.extend((0..13).map(|_|Err(12)));
+        scans.push(Ok(data("msg",before.clone())));
+        scans.extend((0..3).map(|_|Err(12)));
+        let mut s=Sender{backend:Fake::new(scans),pause:p.0.clone()};
+        assert_eq!(s.send_message("msg",&before),Err(16));
+        assert_eq!(s.backend.presses,3);
     }
 }

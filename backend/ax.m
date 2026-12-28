@@ -27,11 +27,25 @@ static NSString *sessionTitle;
 static int regions, editors, sends;
 static NSUInteger cleanedRows, cleanedParts;
 static BOOL busy, broken;
+// exit12 diagnostic counters: structural only, no AX text.
+static int stopButtons, stopInside, stopOutside, stopEnabled, stopDepth;
+static NSString *stopKind; // one of the fixed busy labels below
+static int brokenCount, brokenRoleCount, brokenDepthCount;
+static int firstBrokenDepth, maxDepth;
 
 static void walk(id e, BOOL inside, int depth) {
-    if(depth>120){broken=YES;return;}
+    if(depth>maxDepth)maxDepth=depth;
+    if(depth>120){
+        broken=YES;brokenCount++;brokenDepthCount++;
+        if(firstBrokenDepth<0)firstBrokenDepth=depth;
+        return;
+    }
     NSString *role=attr(e,@"AXRole");
-    if(!role){broken=YES;return;}
+    if(!role){
+        broken=YES;brokenCount++;brokenRoleCount++;
+        if(firstBrokenDepth<0)firstBrokenDepth=depth;
+        return;
+    }
     NSString *label=attr(e,@"AXTitle");
     if([role isEqual:@"AXButton"] && !label.length) label=attr(e,@"AXDescription");
     if([role isEqual:@"AXWebArea"] && label.length)sessionTitle=label;
@@ -50,7 +64,13 @@ static void walk(id e, BOOL inside, int depth) {
         return;
     }
     if([role isEqual:@"AXButton"]){
-        if(label && [@[@"Stop",@"Stop generating",@"Stop streaming"] containsObject:label]) busy=YES;
+        if(label && [@[@"Stop",@"Stop generating",@"Stop streaming"] containsObject:label]){
+            busy=YES;stopButtons++;
+            if(inside)stopInside++;else stopOutside++;
+            if(!stopKind){stopKind=label;stopDepth=depth;}
+            id enabled=attr(e,@"AXEnabled");
+            if([enabled isKindOfClass:NSNumber.class] && [enabled boolValue])stopEnabled++;
+        }
         if([label isEqual:@"Send"]){sendButton=e;sends++;}
         return;
     }
@@ -62,6 +82,55 @@ static void walk(id e, BOOL inside, int depth) {
         return;
     }
     for(id child in attr(e,@"AXChildren")) walk(child,inside,depth+1);
+}
+// --- exit12 diagnostic (desensitized, structural only) ---
+// Reset every scan global before each walk so counters from a
+// previous scan (probe second walk / library reuse) never leak
+// into the next diagnostic or gate decision.
+static void resetScan(void){
+    turns=[NSMutableArray array];regions=editors=sends=0;
+    editor=sendButton=nil;sessionTitle=nil;broken=busy=NO;
+    stopButtons=stopInside=stopOutside=stopEnabled=0;
+    stopKind=nil;stopDepth=-1;
+    brokenCount=brokenRoleCount=brokenDepthCount=0;
+    firstBrokenDepth=-1;maxDepth=0;
+}
+// One JSON line to stderr, then the caller returns 12 unchanged.
+// busyGates=NO for the library scan: busy alone never triggers
+// its exit12, so busy must not be reported as a reason there.
+static void exit12Diagnostic(NSString *site, id win, BOOL busyGates){
+    NSMutableArray *reasons=[NSMutableArray array];
+    if(broken)[reasons addObject:@"broken"];
+    if(busyGates && busy)[reasons addObject:@"busy"];
+    if(regions!=1)[reasons addObject:@"regions_ne_1"];
+    if(!turns.count)[reasons addObject:@"turns_empty"];
+    id min=win?attr(win,@"AXMinimized"):nil;
+    BOOL minKnown=[min isKindOfClass:NSNumber.class] &&
+        CFGetTypeID((__bridge CFTypeRef)min)==CFBooleanGetTypeID();
+    NSDictionary *diag=@{
+        @"exit_code":@12,@"site":site,
+        @"ts_ms":@((long long)(NSDate.date.timeIntervalSince1970*1000)),
+        @"busy":@(busy),@"broken":@(broken),@"regions":@(regions),
+        @"turns":@(turns.count),@"editors":@(editors),@"sends":@(sends),
+        @"minimized":minKnown?@([min boolValue]):NSNull.null,
+        @"reason":reasons.firstObject?:@"none",@"reasons":reasons,
+        @"stop_buttons":@(stopButtons),
+        @"stop_kind":stopKind?:NSNull.null,
+        @"stop_inside_region":@(stopInside),
+        @"stop_outside_region":@(stopOutside),
+        @"stop_enabled":@(stopEnabled),@"stop_depth":@(stopDepth),
+        @"broken_count":@(brokenCount),
+        @"broken_missing_role":@(brokenRoleCount),
+        @"broken_depth_exceeded":@(brokenDepthCount),
+        @"first_broken_depth":@(firstBrokenDepth),
+        @"max_depth":@(maxDepth)};
+    NSData *json=[NSJSONSerialization dataWithJSONObject:diag options:0 error:NULL];
+    if(json){
+        fprintf(stderr,"ax_exit12 ");
+        fwrite(json.bytes,1,json.length,stderr);
+        fputc('\n',stderr);
+        fflush(stderr);
+    }
 }
 // Port the Python adapter's AX-node cleanup, not a global string replace.
 // Preserve literal text within V3 bodies and do not trim real message text.
@@ -319,11 +388,13 @@ void *bridge_ax_scan(int *status){
         id win=window(app);
         *status=11;
         if(!win)return NULL;
-        turns=[NSMutableArray array];regions=editors=sends=0;editor=sendButton=nil;
-        sessionTitle=nil;broken=busy=NO;
+        resetScan();
         walk(win,NO,0);
         *status=12;
-        if(broken || regions!=1 || !turns.count)return NULL;
+        if(broken || regions!=1 || !turns.count){
+            exit12Diagnostic(@"library_scan",win,NO);
+            return NULL;
+        }
         NSArray *rows=collectRows(0,busy);
         *status=13;
         if(!rows.count)return NULL;
@@ -391,8 +462,11 @@ int main(int argc, const char *argv[]){
         if(!readOnly) AXUIElementSetAttributeValue(AX(app),CFSTR("AXEnhancedUserInterface"),kCFBooleanTrue);
         id win=window(app);
         if(!win)return 11;
-        turns=[NSMutableArray array];walk(win,NO,0);
-        if(broken || busy || regions!=1 || !turns.count)return 12;
+        resetScan();walk(win,NO,0);
+        if(broken || busy || regions!=1 || !turns.count){
+            exit12Diagnostic(@"cli_read",win,YES);
+            return 12;
+        }
         BOOL expanded=[req[@"expanded"] isEqual:@YES] && !probe;
         NSArray *rows=expanded?collectRows(0,NO):collect();
         if(!rows.count)return 13;
@@ -401,9 +475,12 @@ int main(int argc, const char *argv[]){
             // Simulate the gap between the reader and the sender, read only.
             usleep(1800000);
             if(![win isEqual:window(app)])return 23;
-            [turns removeAllObjects];regions=editors=sends=0;editor=sendButton=nil;
+            resetScan();
             walk(win,NO,0);
-            if(broken || busy || regions!=1 || !turns.count)return 12;
+            if(broken || busy || regions!=1 || !turns.count){
+                exit12Diagnostic(@"cli_probe",win,YES);
+                return 12;
+            }
             NSArray *second=collect();
             if(!second.count)return 13;
             if(![win isEqual:window(app)])return 23;

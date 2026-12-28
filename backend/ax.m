@@ -349,8 +349,10 @@ const void *bridge_ax_snapshot_json(void *handle, size_t *length){
 }
 void *bridge_ax_snapshot_element(void *handle,int which){
     NSDictionary *s=(__bridge NSDictionary *)handle;
-    id el=s[which==0?@"editor":@"send"];
-    return el==NSNull.null?NULL:(__bridge void *)el;
+    // which: 0=editor, 1=send button, 2=snapshot target window
+    // (0115: sender reads AXMinimized from this exact window only).
+    id el=which==0?s[@"editor"]:which==1?s[@"send"]:which==2?s[@"window"]:nil;
+    return (!el || el==NSNull.null)?NULL:(__bridge void *)el;
 }
 int bridge_ax_same_window(void *first,void *second){
     NSDictionary *a=(__bridge NSDictionary *)first,*b=(__bridge NSDictionary *)second;

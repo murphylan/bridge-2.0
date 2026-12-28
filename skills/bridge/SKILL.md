@@ -84,13 +84,44 @@ Every tool claim needs a real receipt: source, command/project, exit code or
 key output, version. Distinguish local execution, GitHub reading, simulation,
 manual copy. Report unsupported capability as unavailable; never make the
 user repeatedly run tools that already work; never fabricate paths, request
-formats, or success receipts. Note: `agent_run` in backend executor is a Rust
-internal entry bound to a registered project root with argv execution and a
-controlled PATH (allowlist echo/git/cargo/node/pwd/ls/sleep/npm); the CLI has
-only start/stop/restart/status/version, no shell subcommand. Source existing
-does not mean an external Agent transport interface is callable. Never invent
-curl/MCP, request-file paths, or CLI shell interfaces; never expose secrets
-or bypass allowlists/permissions.
+formats, or success receipts. The formal Bridge 2.0 Shell entry is the authenticated loopback REST API
+implemented in PR45 (Issue44). It invokes the existing Rust `agent_run_cancellable`
+through the registered project root. It does not use Bridge 1.0, its request/result
+files, or a separate watch executor. The CLI has only
+start/stop/restart/status/version, no shell subcommand.
+
+### SHELL — independent 2.0 execution and recovery
+Only an Agent with an actually authorized route to the Mac's loopback API may
+submit directly. Read the actual address and Bearer credential from trusted
+local configuration (not a chat frame or repo); GET `/api/v1/projects` to verify
+project ID/root. Use `POST /api/v1/shell/executions` with
+`{requestId,projectId,argv,timeoutSecs,target}` (unique requestId per new intent,
+argv array, timeoutSecs 1..600, target `gpt` or `muse`). Example shape, not a
+claim of a running endpoint: `{"requestId":"<unique-id>","projectId":"<registered-id>","argv":["pwd"],"timeoutSecs":10,"target":"muse"}`.
+Read `GET /api/v1/shell/executions/{requestId}` for the authoritative result;
+202 means accepted, not success. Read stdout/stderr, status, exitCode, durationMs
+and notifyStatus; notification queued is not Agent delivery. A successful shell
+result must not depend on a notification arriving in chat. On timeout or a lost
+response, GET the same ID first; never blindly make a second request or replay
+unknown work. A duplicate ID with identical input is idempotent; a conflicting
+payload is rejected. Use the existing allowance (echo/git/cargo/node/pwd/ls/sleep/npm),
+controlled argv/PATH and registered cwd; do not bypass validation, add an
+arbitrary shell wrapper or expose credentials. A trusted project is not an OS sandbox.
+
+GPT without actual Mac loopback access sends the work to the single Muse via SEND;
+Muse must use a real independent 2.0 route, not Bridge 1.0's executor, and return
+requestId, terminal status, exitCode, relevant output and evidence of the 2.0
+process/registered root (redact sensitive paths). A VM's own localhost is not the
+Mac. If Muse cannot reach the actual local API through an authorized existing route,
+report the first transport blocker; do not pretend a direct shell or old executor
+call is formal 2.0 execution, invent request files/MCP/CLI, open the API publicly,
+or restart/replay the 1.0 executor. Resolve any missing access route by explicit
+user-approved design; do not silently add another service or permission.
+After a cold start or migration, prove this route with a fresh read-only pwd
+request against the real 2.0 Backend and a terminal GET; check the current
+registered root, no 1.0 runtime/tool dependency, and actual receipt delivery
+separately. Then verify git/cargo/node/npm as needed. Record a failed or unavailable
+route honestly, not as PASS.
 
 ## NEXT — choose and advance real work
 Pick one executable task by explicit user/project priority, real state, DoR

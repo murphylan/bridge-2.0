@@ -1189,11 +1189,14 @@ impl Runtime {
             return DeliverResult::Error("state_load_failed".into());
         }
         if self.send_still_running(target) {
+            eprintln!("deliver {target} seq=none outcome Waiting reason=send_still_running");
             return DeliverResult::Waiting;
         }
         {
             let snap = snapshot.lock().expect("snapshot lock").clone();
             if self.nudge_intent_blocking(target, &snap, heartbeat_ms) {
+                eprintln!("deliver {target} seq=none outcome Waiting reason=nudge_intent_blocking valid={} fresh={} stable_ms={}",
+                    snap.valid, snap.fresh(now_ms(), heartbeat_ms), now_ms().saturating_sub(snap.last_changed_at_ms));
                 return DeliverResult::Waiting;
             }
         }
@@ -1207,7 +1210,10 @@ impl Runtime {
         // F2: hold fetch gate across pull + state decision below.
         let fetch_guard = match ch.try_fetch_guard(target) {
             Ok(g) => g,
-            Err(e) if e == FETCH_BUSY => return DeliverResult::Waiting,
+            Err(e) if e == FETCH_BUSY => {
+                eprintln!("deliver {target} seq=none outcome Waiting reason=fetch_guard_busy");
+                return DeliverResult::Waiting;
+            }
             Err(e) => return DeliverResult::Error(e),
         };
         let (body, msg) = match ch.fetch_next_held(target, &consumer, &fetch_guard).await {
@@ -1215,7 +1221,10 @@ impl Runtime {
             Ok(None) => return DeliverResult::Idle,
             // Issue42 clear holds the fetch gate: do not start a new
             // pull; started sends/ACKs/publishes are unaffected.
-            Err(e) if e == FETCH_BUSY => return DeliverResult::Waiting,
+            Err(e) if e == FETCH_BUSY => {
+                eprintln!("deliver {target} seq=none outcome Waiting reason=fetch_busy");
+                return DeliverResult::Waiting;
+            }
             Err(e) => {
                 eprintln!("deliver fetch failed target={target} reason={e}");
                 return DeliverResult::Error(e);
@@ -1237,6 +1246,7 @@ impl Runtime {
                     self.commit(&id, None);
                     DeliverResult::Done
                 } else {
+                    eprintln!("deliver {target} seq={seq} outcome Waiting reason=ack_failed state=delivered");
                     DeliverResult::Waiting
                 }
             }
@@ -1266,6 +1276,7 @@ impl Runtime {
                     );
                     DeliverResult::Done
                 } else {
+                    eprintln!("deliver {target} seq={seq} outcome Waiting reason=ack_failed state=parked");
                     DeliverResult::Waiting
                 }
             }
@@ -1335,6 +1346,7 @@ impl Runtime {
                         self.commit(&id, None);
                         DeliverResult::Done
                     } else {
+                        eprintln!("deliver {target} seq={seq} outcome Waiting reason=ack_failed_after_reconcile");
                         DeliverResult::Waiting
                     }
                 } else if target == "gpt"
@@ -1357,6 +1369,7 @@ impl Runtime {
                         self.state_of(&id).unwrap());
                     if let State::Recoverable { fingerprint, .. } = &restored {
                         if *fingerprint != body_fingerprint(&body) {
+                            eprintln!("deliver {target} seq={seq} outcome Waiting reason=runtime_proof_fingerprint_mismatch");
                             return DeliverResult::Waiting;
                         }
                     }
@@ -1365,6 +1378,7 @@ impl Runtime {
                             "persist_recoverable".into());
                     }
                     eprintln!("deliver {target} seq={seq} outcome Recoverable runtime_proof_file");
+                    eprintln!("deliver {target} seq={seq} outcome Waiting reason=runtime_proof_restored_next_patrol");
                     DeliverResult::Waiting
                 } else if unknown_expired(first_unknown_ms, now) {
                     // Isolate: persist Parked first, then release head.
@@ -1410,9 +1424,12 @@ impl Runtime {
                         }
                         DeliverResult::Done
                     } else {
+                        eprintln!("deliver {target} seq={seq} outcome Waiting reason=ack_failed_after_park");
                         DeliverResult::Waiting
                     }
                 } else {
+                    eprintln!("deliver {target} seq={seq} outcome Waiting reason=unknown_unconfirmed state_reason={reason:?} age_ms={} proof_bound={proof_bound} session_bound={} attempts={attempts}",
+                        now.saturating_sub(first_unknown_ms), bound_session.is_some());
                     DeliverResult::Waiting
                 }
             }
@@ -1434,6 +1451,7 @@ impl Runtime {
                     DeliverResult::Done
                 } else {
                     eprintln!("deliver {target} seq={seq} clear-intent pending, send blocked");
+                    eprintln!("deliver {target} seq={seq} outcome Waiting reason=clear_intent_pending");
                     DeliverResult::Waiting
                 }
             }
@@ -1471,6 +1489,7 @@ impl Runtime {
                             fingerprint: Some(proof.fingerprint.clone()),
                             attempts: recover_attempts,
                         })) { return DeliverResult::Error("persist_unknown".into()); }
+                        eprintln!("deliver {target} seq={seq} outcome Waiting reason=recoverable_proof_mismatch attempts={recover_attempts}");
                         return DeliverResult::Waiting;
                     }
                     // Cross-patrol: fresh_echo reconcile first, zero resend.
@@ -1495,6 +1514,7 @@ impl Runtime {
                             self.commit(&id, None);
                             return DeliverResult::Done;
                         }
+                        eprintln!("deliver {target} seq={seq} outcome Waiting reason=ack_failed_after_recovery_reconcile");
                         return DeliverResult::Waiting;
                     }
                     // Bounded: 3 recovery attempts consumed and the
@@ -1540,6 +1560,7 @@ impl Runtime {
                                         "persist_recoverable".into());
                                 }
                                 eprintln!("deliver {target} seq={seq} outcome Waiting clear_retry");
+                                eprintln!("deliver {target} seq={seq} outcome Waiting reason=clear_retry");
                                 return DeliverResult::Waiting;
                             }
                             ClearOutcome::Delivered => {
@@ -1554,6 +1575,7 @@ impl Runtime {
                                     self.commit(&id, None);
                                     return DeliverResult::Done;
                                 }
+                                eprintln!("deliver {target} seq={seq} outcome Waiting reason=ack_failed_after_clear_delivered");
                                 return DeliverResult::Waiting;
                             }
                             ClearOutcome::Cleared => {}
@@ -1586,6 +1608,7 @@ impl Runtime {
                             }
                             return DeliverResult::Done;
                         }
+                        eprintln!("deliver {target} seq={seq} outcome Waiting reason=ack_failed_after_exhausted_park");
                         return DeliverResult::Waiting;
                     }
                     // Fresh evidence: one scan, proof session,
@@ -1621,11 +1644,15 @@ impl Runtime {
                                 }
                             }
                         }
+                        eprintln!("deliver {target} seq={seq} outcome Waiting reason=recovery_fresh_evidence scan_present={} scan_session_match={} attempts={recover_attempts}",
+                            scan.is_some(), scan.as_ref().and_then(|(s, _)| s.as_deref()) == Some(proof.session.as_str()));
                         return DeliverResult::Waiting;
                     }
                     // Resubmit only through the fresh/idle gate.
                     if !recovery_ready(snap.valid, snap.fresh(now, heartbeat_ms),
                                        snap.last_changed_at_ms, now) {
+                        eprintln!("deliver {target} seq={seq} outcome Waiting reason=recovery_not_ready valid={} fresh={} stable_ms={}",
+                            snap.valid, snap.fresh(now, heartbeat_ms), now.saturating_sub(snap.last_changed_at_ms));
                         return DeliverResult::Waiting;
                     }
                     before.clone()
@@ -1635,6 +1662,8 @@ impl Runtime {
                     if !snap.fresh(now, heartbeat_ms)
                         || now.saturating_sub(snap.last_changed_at_ms) < 5_000
                     {
+                        eprintln!("deliver {target} seq={seq} outcome Waiting reason=fresh_stable_gate valid={} fresh={} stable_ms={} turns={}",
+                            snap.valid, snap.fresh(now, heartbeat_ms), now.saturating_sub(snap.last_changed_at_ms), snap.turns.len());
                         return DeliverResult::Waiting;
                     }
                     snap.turns.clone()
@@ -1671,6 +1700,7 @@ impl Runtime {
                 }
                 let Some(outcome) = self.send_bounded(&id, target, &body, &before, gpt, muse, recover_proof).await
                 else {
+                    eprintln!("deliver {target} seq={seq} outcome Waiting reason=send_bounded_none is_recovery={is_recovery} attempt_no={attempt_no}");
                     return DeliverResult::Waiting;
                 };
                 match outcome {
@@ -1686,6 +1716,7 @@ impl Runtime {
                             self.commit(&id, None);
                             DeliverResult::Done
                         } else {
+                            eprintln!("deliver {target} seq={seq} outcome Waiting reason=ack_failed_after_send_delivered");
                             DeliverResult::Waiting
                         }
                     }
@@ -1717,6 +1748,7 @@ impl Runtime {
                                 return DeliverResult::Error(
                                     "persist_recoverable".into());
                             }
+                            eprintln!("deliver {target} seq={seq} outcome Waiting reason=unknown_proof_recoverable");
                             return DeliverResult::Waiting;
                         }
                         if !self.commit(
@@ -1736,6 +1768,7 @@ impl Runtime {
                             // Attempting remains; reconcile, never resend.
                             return DeliverResult::Error("persist_unknown".into());
                         }
+                        eprintln!("deliver {target} seq={seq} outcome Waiting reason=unknown_no_proof");
                         DeliverResult::Waiting
                     }
                     SendOutcome::Recoverable(proof) => {
@@ -1751,6 +1784,7 @@ impl Runtime {
                                 fingerprint: Some(proof.fingerprint.clone()),
                                 attempts: attempt_no,
                             })) { return DeliverResult::Error("persist_unknown".into()); }
+                            eprintln!("deliver {target} seq={seq} outcome Waiting reason=recoverable_outcome_proof_mismatch");
                             return DeliverResult::Waiting;
                         }
                         if !self.commit(&id, Some(State::Recoverable {
@@ -1764,6 +1798,7 @@ impl Runtime {
                             reason: proof.reason,
                             attempts: attempt_no,
                         })) { return DeliverResult::Error("persist_recoverable".into()); }
+                        eprintln!("deliver {target} seq={seq} outcome Waiting reason=recoverable_next_patrol");
                         DeliverResult::Waiting
                     }
                     SendOutcome::Failed(reason) => {
@@ -1796,6 +1831,7 @@ impl Runtime {
                                     return DeliverResult::Error(
                                         "persist_recoverable".into());
                                 }
+                                eprintln!("deliver {target} seq={seq} outcome Waiting reason=recovery_exhausted_clear_next attempt_no={attempt_no}");
                                 return DeliverResult::Waiting;
                             }
                             if !self.commit(&id, Some(State::Recoverable {
@@ -1812,6 +1848,7 @@ impl Runtime {
                                 return DeliverResult::Error(
                                     "persist_recoverable".into());
                             }
+                            eprintln!("deliver {target} seq={seq} outcome Waiting reason=recovery_failed_next attempt_no={attempt_no}");
                             return DeliverResult::Waiting;
                         }
                         match classify_failed(&reason) {
@@ -1820,6 +1857,7 @@ impl Runtime {
                                 if !self.commit(&id, existing) {
                                     return DeliverResult::Error("persist_revoke".into());
                                 }
+                                eprintln!("deliver {target} seq={seq} outcome Waiting reason=failed_wait_revoked");
                                 DeliverResult::Waiting
                             }
                             FailedKind::Unavailable => {
@@ -1829,6 +1867,7 @@ impl Runtime {
                                 if !self.commit(&id, existing) {
                                     return DeliverResult::Error("persist_revoke".into());
                                 }
+                                eprintln!("deliver {target} seq={seq} outcome Waiting reason=failed_unavailable_revoked");
                                 DeliverResult::Waiting
                             }
                             FailedKind::Message => {
@@ -1875,6 +1914,7 @@ impl Runtime {
                                         }
                                         DeliverResult::Done
                                     } else {
+                                        eprintln!("deliver {target} seq={seq} outcome Waiting reason=ack_failed_after_failed_park");
                                         DeliverResult::Waiting
                                     }
                                 } else if !self
@@ -1882,6 +1922,7 @@ impl Runtime {
                                 {
                                     return DeliverResult::Error("persist_failed".into());
                                 } else {
+                                    eprintln!("deliver {target} seq={seq} outcome Waiting reason=failed_retry attempts={attempts}");
                                     DeliverResult::Waiting
                                 }
                             }

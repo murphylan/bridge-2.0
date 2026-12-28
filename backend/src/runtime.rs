@@ -127,15 +127,20 @@ fn echo_count(rows: &[Turn], body: &str) -> usize {
         .count()
 }
 /// 0115 fresh evidence before any recovery resubmit: ONE scan with
-/// session == proof.session, history still ends with the persisted
-/// before, and echo count unchanged. Unavailable/mismatch: caller
-/// Waits with zero press (sender also re-verifies the exact draft).
+/// session == proof.session. History drift (new turns since the
+/// attempt; both windows are last-5, so ends_with(before) becomes
+/// permanently false) must NOT block forever: the sender is the
+/// authority on the proof-bound exact own draft and echo increase.
+/// Only the unambiguous case is rejected here: history still ends
+/// with before yet echo count grew (already delivered; reconcile
+/// above handles confirmation). Unavailable/session mismatch:
+/// caller Waits with zero press.
 fn recovery_scan_ok(scan: Option<&(Option<String>, Vec<Turn>)>,
                     session: &str, before: &[Turn], body: &str) -> bool {
     let Some((scan_session, rows)) = scan else { return false; };
     scan_session.as_deref() == Some(session)
-        && rows.ends_with(before)
-        && echo_count(rows, body) == echo_count(before, body)
+        && !(rows.ends_with(before)
+             && echo_count(rows, body) > echo_count(before, body))
 }
 /// 0115: proof file derived from the state file + sanitized id.
 fn proof_file_path(state_file: &Path, id: &str) -> PathBuf {
@@ -2090,6 +2095,13 @@ mod tests {
             vec![Turn { role: "user".into(), text: "msg".into() },
                  Turn { role: "user".into(), text: "hi".into() }]);
         assert!(!recovery_scan_ok(Some(&echoed), "s", &before, "msg"));
+        // History drifted (new turns, window slid): gate passes,
+        // sender exact-draft/proof check decides. Session mismatch
+        // above still rejects.
+        let drifted = (Some("s".to_string()),
+            vec![Turn { role: "user".into(), text: "later".into() },
+                 Turn { role: "assistant".into(), text: "reply".into() }]);
+        assert!(recovery_scan_ok(Some(&drifted), "s", &before, "msg"));
         assert_eq!(proof_file_path(Path::new("/tmp/state.txt"), "gpt:7"),
                    PathBuf::from("/tmp/state.txt.proof-gpt-7.json"));
         assert_eq!(classify_failed("prewrite_code=32"), FailedKind::Wait);

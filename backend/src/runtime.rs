@@ -13,6 +13,11 @@ use std::time::Duration;
 /// serializes candidate construction + atomic replace + memory
 /// commit. The lock is never held across NATS or Agent calls.
 pub const UNKNOWN_LIMIT_MS: u64 = 30_000;
+/// 0117: hard cap for a stuck pending patrol read (3 cycles).
+pub const PENDING_READ_LIMIT_MS: u64 = 15_000;
+fn pending_read_expired(age_ms: u64) -> bool {
+    age_ms >= PENDING_READ_LIMIT_MS
+}
 pub const FAILED_LIMIT: u32 = 3;
 /// 0115: bounded cross-patrol recovery attempts; then Parked
 /// retaining proof (ack/release head), never an infinite loop.
@@ -697,8 +702,10 @@ impl Runtime {
             let data_dir = data_dir.clone();
             handles.push(tokio::spawn(async move {
                 let mut patrol = Patrol::new(data_dir);
-                let mut pending_read: Option<tokio::task::JoinHandle<Result<Vec<Turn>, String>>> =
-                    None;
+                let mut pending_read: Option<(
+                    tokio::task::JoinHandle<Result<Vec<Turn>, String>>,
+                    std::time::Instant,
+                )> = None;
                 let mut pending_watch: Option<
                     tokio::task::JoinHandle<crate::gpt_adapter::AdapterState>,
                 > = None;
@@ -719,8 +726,23 @@ impl Runtime {
                         // history read until the new watch sample.
                         snap.lock().unwrap().mark_state_pending();
                     }
-                    if pending_read.as_ref().is_some_and(|h| h.is_finished()) {
-                        pending_read = None;
+                    if pending_read.as_ref().is_some_and(|(h, started)| {
+                        h.is_finished()
+                            || pending_read_expired(started.elapsed().as_millis() as u64)
+                    }) {
+                        if let Some((h, started)) = pending_read.take() {
+                            if !h.is_finished() {
+                                // 0117: stuck read abandoned; blocking
+                                // thread detached, result discarded,
+                                // fresh read allowed this cycle.
+                                eprintln!(
+                                    "patrol read abandoned source={} age_ms={}",
+                                    agent.subject(),
+                                    started.elapsed().as_millis()
+                                );
+                                h.abort();
+                            }
+                        }
                     }
                     let read = if pending_read.is_some() {
                         // Previous read still running: do not start another.
@@ -739,7 +761,8 @@ impl Runtime {
                                     tokio::time::timeout(Duration::from_secs(5), &mut read_handle)
                                         .await;
                                 if !read_handle.is_finished() {
-                                    pending_read = Some(read_handle);
+                                    pending_read =
+                                        Some((read_handle, std::time::Instant::now()));
                                 }
                                 Err("read_timeout".into())
                             }
@@ -2243,6 +2266,13 @@ mod tests {
             Some(State::Parked { .. })));
         let _ = std::fs::remove_file(&file);
         for p in proofs { let _ = std::fs::remove_file(&p); }
+    }
+    #[test]
+    fn pending_read_hard_timeout() {
+        assert!(!pending_read_expired(0));
+        assert!(!pending_read_expired(PENDING_READ_LIMIT_MS - 1));
+        assert!(pending_read_expired(PENDING_READ_LIMIT_MS));
+        assert!(pending_read_expired(600_000));
     }
     #[test]
     fn historical_same_body_protection() {

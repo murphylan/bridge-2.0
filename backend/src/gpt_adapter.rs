@@ -24,6 +24,11 @@ pub enum AdapterError {
     ReadbackMismatch,
     #[error("unknown delivery")]
     Unknown,
+    /// Worker actually ran and exceeded its deadline (killed/reaped).
+    /// Reader classification counts this as one real failure;
+    /// Sender path maps it back to Unknown (old protocol).
+    #[error("worker timeout")]
+    Timeout,
     #[error("worker failed code={0} out={1}")]
     WorkerFailed(i32, String),
 }
@@ -139,6 +144,8 @@ fn run_worker(
     match run_worker_split(bin, bundle, input, timeout_secs) {
         Ok(o) if o.code == Some(0) => Ok(o.stdout),
         Ok(o) => Err(AdapterError::WorkerFailed(o.code.unwrap_or(-1), o.stdout)),
+        // Sender protocol unchanged: timeout folds to Unknown.
+        Err(AdapterError::Timeout) => Err(AdapterError::Unknown),
         Err(e) => Err(e),
     }
 }
@@ -195,7 +202,8 @@ fn run_worker_split(
                     .status();
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(AdapterError::Unknown);
+                // Executed worker overran its deadline: real timeout.
+                return Err(AdapterError::Timeout);
             }
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
             Err(_) => {
@@ -211,8 +219,8 @@ fn run_worker_split(
     // Total budget is the single deadline: recompute remaining
     // before each wait, never reuse a stale remaining for stderr.
     let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-    if remaining.is_zero() { return Err(AdapterError::Unknown); }
-    let text = rx.recv_timeout(remaining).map_err(|_| AdapterError::Unknown)?;
+    if remaining.is_zero() { return Err(AdapterError::Timeout); }
+    let text = rx.recv_timeout(remaining).map_err(|_| AdapterError::Timeout)?;
     let remaining = deadline.saturating_duration_since(std::time::Instant::now());
     // stderr is diagnostic only: if no budget remains, drop it
     // rather than failing the worker or exceeding the deadline.
@@ -420,7 +428,9 @@ impl GptAdapter {
         match run_worker_split(&self.ax_bin, &self.bundle_id, "{}", 5) {
             Ok(o) if o.code == Some(0) => parse_snapshot(&o.stdout)
                 .map(|s| s.1)
-                .ok_or_else(|| ReadOutcome::Unknown("parse_unknown".into())),
+                // Ran and exited 0 but no valid snapshot: clear
+                // failure, never swallowed as unknown.
+                .ok_or_else(|| ReadOutcome::Failure("parse_failed".into())),
             Ok(o) => Err(Self::classify_read(
                 &AdapterError::WorkerFailed(o.code.unwrap_or(-1), o.stdout),
                 &o.stderr)),
@@ -465,8 +475,13 @@ impl GptAdapter {
                 18 => ReadOutcome::Failure("no_app".into()),
                 19 => ReadOutcome::Failure("app_not_unique".into()),
                 23 => ReadOutcome::Failure("window_changed".into()),
-                c => ReadOutcome::Unknown(format!("worker_failed_{c}")),
+                // Executed worker exited nonzero: clear failure.
+                c => ReadOutcome::Failure(format!("worker_failed_{c}")),
             },
+            // Executed read exceeded deadline: one real failure.
+            // Later pending cycles do not re-count (runtime).
+            AdapterError::Timeout =>
+                ReadOutcome::Failure("read_timeout".into()),
             AdapterError::Unknown => ReadOutcome::Unknown("read_unknown".into()),
             other => ReadOutcome::Unknown(
                 format!("{other}").replace(' ', "_")),
@@ -672,6 +687,26 @@ mod tests {
         assert_eq!(GptAdapter::classify_read(
             &AdapterError::WorkerFailed(11, String::new()), ""),
             ReadOutcome::Failure("no_window".into()));
+        // Executed-read timeout is one real failure; unlisted
+        // nonzero worker exit is a clear failure too.
+        assert_eq!(GptAdapter::classify_read(
+            &AdapterError::Timeout, ""),
+            ReadOutcome::Failure("read_timeout".into()));
+        assert_eq!(GptAdapter::classify_read(
+            &AdapterError::WorkerFailed(99, String::new()), ""),
+            ReadOutcome::Failure("worker_failed_99".into()));
+        // Exit 0 with no valid snapshot: parse failure, not unknown.
+        let path = std::env::temp_dir().join(format!(
+            "bridge2-reader-{}-garbage.sh", std::process::id()));
+        std::fs::write(&path, "#!/bin/sh\necho garbage\n").unwrap();
+        #[cfg(unix)] { use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path,
+                std::fs::Permissions::from_mode(0o755)).unwrap(); }
+        let ad = GptAdapter { ax_bin: path.clone(),
+            sender_bin: path.clone(), bundle_id: "com.example.app".into() };
+        assert_eq!(ad.read_session_classified(),
+            Err(ReadOutcome::Failure("parse_failed".into())));
+        let _ = std::fs::remove_file(&path);
     }
     #[test]
     fn frames() {

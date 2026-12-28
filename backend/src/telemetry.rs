@@ -345,6 +345,21 @@ mod tests {
         assert!(c.last_read_fail_at_ms.is_some());
         t2.record("patrol_ok", "patrol", Some("gpt"), None, None);
         assert_eq!(t2.snapshot(None).4["gpt"].consecutive_read_fail, Some(0));
+        // Executed-read timeout counts once; following pending
+        // cycles (no new read) must not re-count; success resets.
+        let t3 = Telemetry::new();
+        t3.record("patrol_fail", "patrol", Some("gpt"), None,
+                  Some("read_timeout"));
+        assert_eq!(t3.snapshot(None).4["gpt"].consecutive_read_fail, Some(1));
+        assert_eq!(t3.snapshot(None).4["gpt"].last_read_fail_reason.as_deref(),
+                   Some("read_timeout"));
+        t3.record("patrol_unknown", "patrol", Some("gpt"), None,
+                  Some("read_pending"));
+        t3.record("patrol_unknown", "patrol", Some("gpt"), None,
+                  Some("read_pending"));
+        assert_eq!(t3.snapshot(None).4["gpt"].consecutive_read_fail, Some(1));
+        t3.record("patrol_ok", "patrol", Some("gpt"), None, None);
+        assert_eq!(t3.snapshot(None).4["gpt"].consecutive_read_fail, Some(0));
         // Direction isolation.
         assert!(!t2.snapshot(None).4.contains_key("muse"));
         t.alert("degraded:factory", None);

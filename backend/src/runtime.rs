@@ -796,7 +796,9 @@ impl Runtime {
                         });
                         match tokio::time::timeout(Duration::from_secs(5), &mut read_handle).await {
                             Ok(Ok(r)) => r,
-                            Ok(Err(e)) => Err(format!("read_unknown:read_join:{e}")),
+                            // Blocking read task itself failed (panic):
+                            // executed read, clear failure.
+                            Ok(Err(e)) => Err(format!("read_fail:read_join:{e}")),
                             Err(_) => {
                                 let _ =
                                     tokio::time::timeout(Duration::from_secs(5), &mut read_handle)
@@ -805,7 +807,11 @@ impl Runtime {
                                     pending_read =
                                         Some((read_handle, std::time::Instant::now()));
                                 }
-                                Err("read_unknown:read_timeout".into())
+                                // This executed read exceeded its
+                                // deadline: count ONE real failure.
+                                // Later cycles hit read_pending
+                                // (unknown) and never re-count it.
+                                Err("read_fail:read_timeout".into())
                             }
                         }
                     };

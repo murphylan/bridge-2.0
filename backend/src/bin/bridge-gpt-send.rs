@@ -212,8 +212,19 @@ impl<B: AxBackend> Sender<B> {
                 }
             }
         }
-        // Only a fresh (<=1s) valid observation after the last press proves
-        // unsubmitted; anything else stays on the Unknown path.
+        // Final fresh scan at deadline: exact own draft intact + echo
+        // unchanged proves unsubmitted even if last loop observation aged
+        // past 1s (root cause of stuck draft -> echo_missing -> Parked).
+        if let Ok(obs) = self.backend.scan() {
+            if self.backend.same_window(&initial.handle, &obs.handle)
+                && obs.data.session == s.session
+                && self.backend.current_window(&obs.handle)
+                && obs.data.draft.as_deref() == Some(message)
+                && echo_count(&obs.data.rows, message) == base_echo
+                && user_texts(&obs.data.rows) == user_texts(&n.rows) {
+                return Err(submit_not_taken(presses, eligible, &s.session, message_id, message));
+            }
+        }
         if fresh_intact_at.is_some_and(|t| last_press.is_some_and(|lp| t >= lp)
             && self.backend.now() <= t + Duration::from_secs(1)) {
             return Err(submit_not_taken(presses, eligible, &s.session, message_id, message));

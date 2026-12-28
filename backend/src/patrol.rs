@@ -17,7 +17,9 @@ pub fn now_ms() -> u64 {
 }
 /// Per-target read-only session snapshot (D01-D05). A failed read
 /// marks it invalid immediately; an empty snapshot is never a
-/// new baseline.
+/// new baseline. The stability clock (last_changed_at_ms) is
+/// content-based: a failed read does not reset it, so recovery
+/// with unchanged turns does not re-serve the 5s send gate.
 #[derive(Clone)]
 pub struct Snapshot {
     pub turns: Vec<Turn>,
@@ -44,7 +46,12 @@ impl Snapshot {
         self.valid && now.saturating_sub(self.observed_at_ms) <= heartbeat_ms
     }
     pub fn observe(&mut self, turns: Vec<Turn>, now: u64) {
-        if !self.valid || turns != self.turns {
+        // First observation keeps the initial stability baseline;
+        // later, only a real content change restarts the clock.
+        // !valid alone (a prior read failure) must not: that made
+        // intermittent read failures loop the 5s send gate forever
+        // on unchanged content.
+        if self.observed_at_ms == 0 || turns != self.turns {
             self.last_changed_at_ms = now;
         }
         self.turns = turns;
@@ -785,6 +792,36 @@ mod tests {
         // Across a GPT restart without identity, the same disjoint
         // snapshot must be explicitly ambiguous, not replayed.
         assert!(plan(Agent::Gpt, &c, &disjoint, true).candidate.is_none());
+    }
+    #[test]
+    fn read_failure_unchanged_keeps_stability() {
+        // First observation starts the stability clock.
+        let mut s = Snapshot::default();
+        s.observe(vec![turn("hi")], 1_000);
+        assert_eq!(s.last_changed_at_ms, 1_000);
+        // Read failure invalidates (no send on stale snapshot)...
+        s.invalidate();
+        assert!(!s.valid);
+        assert!(!s.fresh(20_000, 5_000));
+        // ...but recovery with identical content does not reset
+        // the clock: fresh valid snapshot may send at once.
+        s.observe(vec![turn("hi")], 20_000);
+        assert!(s.valid);
+        assert!(s.fresh(20_000, 5_000));
+        assert_eq!(s.last_changed_at_ms, 1_000);
+        assert!(20_000u64.saturating_sub(s.last_changed_at_ms) >= 5_000);
+        // Repeated fail/recover cycles on unchanged content
+        // never re-arm the gate.
+        for now in [30_000, 40_000, 50_000] {
+            s.invalidate();
+            s.observe(vec![turn("hi")], now);
+            assert_eq!(s.last_changed_at_ms, 1_000);
+        }
+        // Content that changed during the failure gap resets it.
+        s.invalidate();
+        s.observe(vec![turn("new")], 60_000);
+        assert_eq!(s.last_changed_at_ms, 60_000);
+        assert!(60_000u64.saturating_sub(s.last_changed_at_ms) < 5_000);
     }
     #[test]
     fn idle_timing_state_transitions() {

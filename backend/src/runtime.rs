@@ -1599,11 +1599,12 @@ impl Runtime {
                     session.as_deref(), message_id.as_deref(),
                     fingerprint.as_deref(), stage.as_deref(),
                     file_proof.as_ref(), &id, &body);
-                let credential_conflict = binding.is_err();
+                let credential_conflict = binding.is_err() || (target == "gpt"
+                    && file_proof.is_none() && self.proof_file(&id).try_exists().unwrap_or(true));
                 if credential_conflict {
                     eprintln!("deliver {target} seq={seq} outcome Waiting reason=credential_conflict reconcile=skipped");
                 }
-                let bound_session = binding.clone().ok().flatten();
+                let bound_session = binding.ok().flatten().filter(|_| !credential_conflict);
                 let proof_bound = credential_conflict
                     || session.is_some() || message_id.is_some()
                     || fingerprint.is_some() || stage.is_some()
@@ -1764,8 +1765,10 @@ impl Runtime {
                             message_id: message_id.clone(),
                             fingerprint: fingerprint.clone(), stage: stage.clone(),
                             reason: reason.clone(), pre_submit_users: vec![] };
-                        Some(merge_latest_stage(Some(base), file, target == "gpt")
-                            .unwrap())
+                        let invalid = target == "gpt" && file.is_none()
+                            && self.proof_file(&id).try_exists().unwrap_or(true);
+                        merge_latest_stage(Some(base), file, target == "gpt")
+                            .filter(|_| !invalid)
                     }
                     _ => None,
                 };
@@ -1777,6 +1780,18 @@ impl Runtime {
                     Some(State::Recoverable { started_ms, .. }) => *started_ms,
                     _ => 0,
                 };
+                if let (None, Some(State::Recoverable { before, session,
+                    message_id, fingerprint, .. })) = (&recover_proof, &existing) {
+                    // Retain the original identity and deadline. Never let a
+                    // conflicting file turn a recovery into a new send.
+                    if !self.commit(&id, Some(State::Unknown {
+                        before: before.clone(), first_unknown_ms: recover_started,
+                        reason: "credential_conflict".into(), session: Some(session.clone()),
+                        message_id: Some(message_id.clone()), fingerprint: Some(fingerprint.clone()),
+                        stage: Some("maybe_submitted".into()), attempts: recover_attempts,
+                    })) { return DeliverResult::Error("persist_unknown".into()); }
+                    return DeliverResult::Waiting;
+                }
                 let before = if let (Some(proof), Some(State::Recoverable { before, .. })) =
                     (&recover_proof, &existing) {
                     if proof.message_id != id
@@ -2163,10 +2178,12 @@ impl Runtime {
                         // outcome credential (pressed -> maybe).
                         let proof = if target == "gpt"
                             && !id.starts_with("nudge:") {
-                            merge_latest_stage(Some(proof),
+                            merge_latest_stage(Some(proof.clone()),
                                 read_proof_file(&self.proof_file(&id), &id,
                                     Some(&body_fingerprint(&body))),
-                                is_recovery).unwrap()
+                                is_recovery).unwrap_or_else(|| RecoverProof {
+                                    stage: "maybe_submitted".into(), ..proof
+                                })
                         } else { proof };
                         if proof.message_id != id
                             || proof.fingerprint != body_fingerprint(&body)

@@ -147,9 +147,21 @@ pub struct GptAdapter {
 }
 /// Bounded subprocess (D05): on timeout the whole process group
 /// is killed and reaped, never just the waiting future.
+// Only forward fixed-format press diagnostics, never arbitrary worker output.
+fn press_diagnostic(line: &str) -> bool {
+    let mut parts = line.split_ascii_whitespace();
+    matches!(parts.next(), Some("sender"))
+        && matches!(parts.next(), Some("press" | "prepress"))
+        && matches!(parts.next(), Some("minimized=Some(true)" | "minimized=Some(false)" | "minimized=None"))
+        && parts.next().and_then(|s| s.strip_prefix("press_no="))
+            .is_some_and(|s| s.parse::<u32>().is_ok())
+        && parts.next().and_then(|s| s.strip_prefix("message_id=gpt:"))
+            .is_some_and(|s| s.parse::<u64>().is_ok())
+        && parts.next().is_none()
+}
 /// Worker result with stdout/stderr kept separate. Sender callers
 /// only ever see stdout bytes (original protocol, parse_35/exit16
-/// JSON untouched); only the Reader uses stderr (ax_exit12 diag).
+/// JSON untouched); stderr stays separate from receipt parsing.
 struct WorkerOut { stdout: String, stderr: String, code: Option<i32> }
 fn run_worker(
     bin: &PathBuf,
@@ -203,11 +215,16 @@ fn run_worker_split(
     });
     // 0116: capture stderr (ax_exit12 diagnostic) so exit12 can be
     // classified busy-only vs real failure; re-emitted to the log.
-    let mut stderr = child.stderr.take().ok_or(AdapterError::Unknown)?;
+    let stderr = child.stderr.take().ok_or(AdapterError::Unknown)?;
     let (etx, erx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut buf = String::new();
-        let _ = stderr.read_to_string(&mut buf);
+        use std::io::{BufRead, BufReader};
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if press_diagnostic(&line) { eprintln!("{line}"); }
+            buf.push_str(&line);
+            buf.push('\n');
+        }
         let _ = etx.send(buf);
     });
     let status = loop {
@@ -303,8 +320,8 @@ pub fn read_proof_file(path: &Path, message_id: &str,
         return None;
     }
     let pre_submit_users = v["pre_submit_users"].as_array()
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned))
-            .collect::<Vec<_>>())
+        .map(|a| a.iter().map(|x| x.as_str().map(str::to_owned))
+            .collect::<Option<Vec<_>>>().unwrap_or_default())
         .filter(|u: &Vec<String>| !u.is_empty()
             && u.iter().all(|x| !x.trim().is_empty()))
         .unwrap_or_default();
@@ -332,8 +349,8 @@ pub fn submit_not_taken_receipt(presses: usize, wrote: bool,
         "fingerprint":body_fingerprint(body)}).to_string()
 }
 /// Latest-stage merge for one intent: maybe_submitted always wins;
-/// conflicting session/id/fingerprint or a missing proof file when
-/// a recovery credential was supplied downgrades to reconcile-only.
+/// Identity conflicts return None. A missing file on recovery
+/// retains the original identity for read-only reconciliation.
 pub fn merge_latest_stage(recover: Option<RecoverProof>,
     file: Option<RecoverProof>, proof_file_expected: bool)
     -> Option<RecoverProof> {
@@ -341,10 +358,8 @@ pub fn merge_latest_stage(recover: Option<RecoverProof>,
         (Some(mut r), Some(f)) => {
             if r.session != f.session || r.message_id != f.message_id
                 || r.fingerprint != f.fingerprint {
-                // Credential conflict: reconcile-only, evidence void.
-                let mut f = f; f.stage = "maybe_submitted".into();
-                f.pre_submit_users.clear();
-                Some(f)
+                // Neither session can authorize a fresh echo.
+                None
             } else {
                 if f.stage == "maybe_submitted" { r.stage = f.stage; }
                 if r.pre_submit_users.is_empty() {
@@ -803,15 +818,23 @@ impl GptAdapter {
         // press writes maybe_submitted to the proof file before
         // pressing; the stale in-memory readback must never
         // downgrade it on timeout/uncertain outcomes.
-        let bound_proof = || merge_latest_stage(
-            recover_proof.cloned(), proof_recoverable(),
-            proof_file.is_some() && recover_proof.is_some());
         // history_changed proof-write failure must not reuse a
         // stale credential from an earlier attempt.
         if recover_proof.is_none() {
             if let Some(p) = proof_file { let _ = std::fs::remove_file(p); }
         }
-        match run_worker(&self.sender_bin, &self.bundle_id, &req.to_string(), 22) {
+        let worker = run_worker(&self.sender_bin, &self.bundle_id, &req.to_string(), 22);
+        let file = proof_recoverable();
+        let bound = merge_latest_stage(
+            recover_proof.cloned(), file.clone(),
+            proof_file.is_some() && recover_proof.is_some());
+        // Never fall through to a sessionless reread on conflict,
+        // including a strong receipt or an uncertain worker exit.
+        if (recover_proof.is_some() && bound.is_none())
+            || (file.is_none() && proof_file.is_some_and(|p| p.try_exists().unwrap_or(true))) {
+            return SendOutcome::Unknown("credential_conflict".into());
+        }
+        match worker {
             Ok(raw) => {
                 let receipt: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
                 let proof = receipt["ledger_echo_proof"]
@@ -820,7 +843,6 @@ impl GptAdapter {
                     .to_string();
                 let strong = receipt["ledger_fresh_echo"].as_bool() == Some(true)
                     && matches!(proof.as_str(), "full_history" | "unique_user_tail");
-                let bound = bound_proof();
                 let reread = self.reread_confirmed(before, body, bound.as_ref());
                 let outcome = classify(
                     receipt["sent"].as_bool() == Some(true)
@@ -835,7 +857,7 @@ impl GptAdapter {
                 // never Parked awaiting restart.
                 match outcome {
                     SendOutcome::Unknown(_) if !reread => {
-                        match proof_recoverable() {
+                        match file {
                             Some(p) => SendOutcome::Recoverable(p),
                             None => outcome,
                         }
@@ -846,7 +868,6 @@ impl GptAdapter {
             Err(AdapterError::WorkerFailed(35, out)) => {
                 // No trusted proof -> Unknown (reconcile only), never Wait.
                 parse_35(&out, body, message_id).unwrap_or_else(|| {
-                    let bound = bound_proof();
                     if self.reread_confirmed(before, body, bound.as_ref()) {
                         SendOutcome::Delivered("reread".into())
                     } else if let Some(proof) = bound {
@@ -875,7 +896,6 @@ impl GptAdapter {
                 SendOutcome::Failed(format!("prewrite_code={code}"))
             }
             Err(e) => {
-                let bound = bound_proof();
                 if self.reread_confirmed(before, body, bound.as_ref()) {
                     SendOutcome::Delivered("reread".into())
                 } else if let Some(proof) = bound {
@@ -902,12 +922,15 @@ mod tests {
     use super::*;
     #[test]
     fn worker_stderr_never_pollutes_sender_stdout() {
+        let line = "sender press minimized=Some(true) press_no=1 message_id=gpt:7";
+        assert!(press_diagnostic(line));
+        assert!(!press_diagnostic(&format!("{line} extra")));
         // exit35/exit16 with non-empty stderr: stdout JSON intact.
         for code in [35, 16] {
             let path = std::env::temp_dir().join(format!(
                 "bridge2-worker-{}-{code}.sh", std::process::id()));
             std::fs::write(&path, format!(
-                "#!/bin/sh\necho '{{\"kind\":\"x\"}}'\necho diag >&2\nexit {code}\n")).unwrap();
+                "#!/bin/sh\necho '{{\"kind\":\"x\"}}'\necho diag >&2\necho '{line}' >&2\nexit {code}\n")).unwrap();
             #[cfg(unix)] { use std::os::unix::fs::PermissionsExt;
                 std::fs::set_permissions(&path,
                     std::fs::Permissions::from_mode(0o755)).unwrap(); }
@@ -1044,6 +1067,15 @@ mod tests {
         let rec = RecoverProof { session: "s".into(),
             message_id: "gpt:7".into(), fingerprint: fp.clone(),
             reason: "r".into(), stage: "readback".into(), pre_submit_users: vec!["a".into()] };
+        let mut other = rec.clone();
+        other.session = "other".into();
+        let merged = merge_latest_stage(Some(rec.clone()), Some(other), true);
+        let user = |s: &str| Turn { role: "user".into(), text: s.into() };
+        let foreign = (Some("other".into()), vec![user("a"), user("msg")]);
+        assert_eq!(rec.fingerprint, body_fingerprint("msg"));
+        assert!(!merged.as_ref().is_some_and(|p|
+            reconcile_confirm_maybe(p, &foreign, &[user("a")], "msg")));
+        assert!(merged.is_none());
         let mut file = rec.clone(); file.stage = "maybe_submitted".into();
         assert_eq!(merge_latest_stage(Some(rec.clone()), Some(file), true)
             .unwrap().stage, "maybe_submitted");

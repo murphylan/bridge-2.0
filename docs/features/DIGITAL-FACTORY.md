@@ -288,3 +288,59 @@ Murphy 在 PR50 后明确要求 Web 采用 1.0 原有样式、风格、字体、
 用户明确取消 §16 的逐消息电流与队列数字精确同步专项，将研发资源集中于真实产品交付与通信稳定性。以用户本次截图所示首版中央图为视觉权威（既有归档 [首版原型](../references/bridge-2.0-ui/index.html)：左 GPT 青绿机器人、中央蓝色 Bridge 立方体/消息通道、右 Muse 紫色机器人、分层平台、发光线路、底部心跳周期/待消费/未 ACK/巡检四指标）。本节替代 §14–16 的中央图视觉及逐事件联动实施要求，不撤销全站其他已交付功能和 §17 的动态任务、真实数据、PR、完整详情、指标解释及设置 Tab 设计。字重上限400仍有效。
 
 复用原型已归档静态图元与现有 Web 组件，最多沿用现有轻量表现；装饰光效不代表真实消息，不显示虚构方向、数量、送达成功或逐事件计数。若已有真实事件动画能够直接复用且无需新观测机制可保留，但不作为验收门禁，不为视觉再改 Runtime/NATS/Telemetry、采样频率或生产通信。底部指标、真实通信记录及可点击详情始终由真实既有快照提供，明确未知/过期，不复制原型样例数值。标准接口/独立组件原则仍适用。只调整中间协作网络区，不回退整站或撤销其他 PR。已暂停的 PR61 不再合并；0109 用现有任务 API 按本次用户裁决更新范围与 DoD（或取消原专项并复用已有归属任务完成视觉恢复），保留真实历史，不虚构完成、不重复登记。Issue33/D07 通信稳定性仍第一优先；之后以最小 Web 改动恢复首版视觉，实际 tsc/build、截图及真实指标对账即可，不重复验证取消的逐事件动画目标。未经终审不部署，不改 main/1.0。
+
+## 19. BRIDGE-2-0116 · 首页 GPT 读取失败与详情（2026-12-29 方法级冻结）
+
+0115 暂停，调度 0116。承接 [ea887d2 的 §19](https://github.com/murphylan/bridge-2.0/blob/ea887d2d6d82f4dccd54da5daf02462dbcaf799f/docs/features/DIGITAL-FACTORY.md) 与 [PR81](https://github.com/murphylan/bridge-2.0/pull/81) 已实现的连续计数，基线 [6d43dd4](https://github.com/murphylan/bridge-2.0/commit/6d43dd46b8dfd8d3071791f0ddf761edf35f7689)。本节统一两种口径。沿用 §17.4 抽屉及 §18 首页布局。仅改 Web，禁止为此调整 PM、AX、Telemetry、投递、催办、API 或采样频率。保留现有转发失败指标。当前任务投影及通信关联独立处理，不作为打开指标详情的前提。
+
+### 19.1 计数与样本
+
+后端 Runtime 在真实巡检结果上调用 Telemetry::record。factory_snapshot 将同一份 Counts 同时投影到 communication 和 patrol。下表中 g 指同一快照的 `communication.value.counts.gpt`，单位为次，范围为当前 Backend epoch。计数按读取目标 GPT 取值，不按项目、消息方向、当前任务筛选。
+
+| 首页字段 | 取值 | 展示含义 |
+|---|---|---|
+| GPT 连续读取失败 | g.consecutiveReadFail | 当前连续失败次数。有效成功归零，最近失败原因与时间可保留作历史事实 |
+| 本次累计 | g.patrolFail | 本次运行中所有 GPT 真实巡检失败的次数，恢复后不减，不跨 epoch 累加 |
+| 转发失败（原通信指标区） | 既有 failed 指标 | 双向明确失败的发送尝试数，与读取失败分开。Unknown、Parked、未 ACK、待消费均不能相加替代 |
+
+| 后端事件 | lastReadState | 连续值 | 累计值 |
+|---|---|---|---|
+| patrol_fail，含后端分类为失败的空历史 | failure | 已知值加 1，首次失败为 1 | 加 1 |
+| patrol_ok | ok | 归 0 | 保持 |
+| patrol_busy | busy | 保持，标明忙碌 | 保持 |
+| patrol_unknown | unknown | 保持，标明未知 | 保持 |
+
+后端负责分类，前端不按 exit code、agentValid、时间差、日志或事件数量推算。两指标独立判空，未产生过有效连续值显示“—”，确有数字 0 才显示 0。样本 off、unavailable、目标缺失或字段非法显示“—”及原因。全局或计数样本 stale 只显示最后采样与“过期”，不报当前正常。切换 epoch 清除旧数据显示和旧事件，等待同一新快照。页面刷新、切项目、开关抽屉不清零。
+
+巡检健康由 patrol / agents 单独表达。一次失败可使 agentValid=false，任一 Agent 异常也可能使整个 patrol 样本 stale。不能因此吞掉 fresh 通信样本中的计数或把 GPT 标成读取失败。反之，计数采样新鲜也不能证明 GPT 健康。若两处均有计数但同快照不一致，按 communication 展示，记录差异，禁止拼接不同轮次。
+
+### 19.2 Web 方法与交互
+
+1. `web/lib/store.ts` 复用 Counts、Sample、Snapshot、Event、已有统一刷新与 epoch 处理。不得另设累计器、轮询、localStorage、并行请求或模拟生产值。
+2. `web/app/factory/page.tsx` 的 metricDefs 保留 gptConsecFail ID，读取上述连续字段；补 gptReadFailTotal 读取上述 GPT 专属累计字段。两者 source 均为 communication。沿用 metricValue / useMetric，校验非负安全整数，不能用双向聚合 patrolFail 或缺失兜底 0。保持其他指标原有含义。
+3. Runtime 在「运行与系统」既有失败行内显示“GPT 连续读取失败 2 · 本次累计 17”（数值为示例）。连续值为主，累计为次，紧凑排列；连续大于 0 时提示，恢复后累计非零不延续当前故障色。Busy、Unknown、过期用文字区分，窄卡可用短标签，保留完整可访问名称。复用 Num / Number Bounce，仅同 epoch 新鲜真实数值变化时触发。鼠标及键盘均可打开对应指标，复用 OpenDetail 与 metric 选择，不挤掉巡检模式、CPU、内存、会话及通道巡检。
+4. eventMatches 在通用 source 分支**之前**处理两个指标 ID，严格匹配 `e.source === 'patrol' && e.target === 'gpt' && e.kind === 'patrol_fail'`。指标取值来自 communication，事件仍来自 patrol。保留旧入口；从巡检详情进入时结果一致。
+5. MetricDetail 在同一右侧抽屉中突出选中口径，同时列出两值、单位、恢复规则、epoch / 运行开始时间、计数样本来源与 sampledAtMs、GPT 的 lastReadState / lastReadReason、agentValid、lastObservedMs、lastReadFailAtMs 与 lastReadFailReason。区分“当前读取”“最近一次失败”和“样本时间”，不可将采样时间充作失败时间。恢复后明确展示最近失败是历史记录。缺失原因或时间显示“不可得”。仅展示已有脱敏原因和可信时间，无会话原文、令牌或草稿。
+6. 事件区按最新优先列出可取得的时间、序号与 reasonCode。仅展示当前 epoch 已取得的近期事件；无记录、cursorGap 或窗口截断明确提示“近期记录不可得 / 不完整”，累计数可大于列表条数。不得用 Muse、发送失败、Busy 或最近一条通信填充。保持抽屉打开时随同一 store 更新；不触发 fetch 消费、ACK、发送、清理或任务修改。
+
+### 19.3 验收
+
+- 在可控样本中，以已知 0/0 起步，按“连续/累计”核对：两次失败 2/2 → Busy 2/2 → Unknown 2/2 → 成功 0/2 → 再次失败 1/3。单独改变 Muse 失败或转发失败均不改变 GPT 读取数。覆盖首次未知、真实 0、缺失、off、unavailable、全局过期、计数 fresh 但 patrol stale、恢复、刷新和新 epoch。补一组首页、已打开抽屉与同次真实快照的三方对账，注明时间和版本。不得破坏生产巡检制造故障。
+- 1366×768、1440×900、1920×1080，浏览器 100% 缩放，各留首页及详情截图。核对页面 scrollWidth / scrollHeight 不超视口，不能靠隐藏溢出掩盖截断；无重叠、数字或状态裁切，字重 ≤400，长原因可换行。九区、中央图、底部实时通信及既有指标可见。抽屉内部独立滚动，验证 Tab、Enter/Space、Esc、关闭和焦点回归。检查多位数、长原因、过期提示和空列表。
+- 在 web 运行 `npm test`、`npx tsc --noEmit`、`npm run build`，记录版本与结果。优先扩展已有用例，验证数据口径、事件隔离与无副作用；无需为本任务重跑 0115 的发送测试。
+
+### 19.4 DoR / DoD 回填
+
+沿用任务 BRIDGE-2-0116 与原检查 ID，保留 PR81 历史。通过现有任务 API 读取最新 revision，按 [TASK-MANAGEMENT](TASK-MANAGEMENT.md) 使用 PATCH /api/v1/tasks/{id} 和 PATCH /api/v1/tasks/{id}/checks 的 upsert 更新；使用返回的新 revision，409 重读后比对，提交后 GET 核验。不直接写库，不重复建任务。任务描述同步本节、实际分支及关联 PR，新增实现 PR 确立后更新 prNumber 并在证据保留原关联。暂停 0115 不等于完成或取消，保留原证据。
+
+| ID | Pass 条件及应填证据 |
+|---|---|
+| dor-1 | 引用本节冻结提交与 §19，明确连续及本次累计的不同恢复口径 |
+| dor-2 | 引用 Telemetry::record、factory_snapshot 与同一份实测快照，列出 epoch、两个 GPT 字段、状态和采样时间 |
+| dor-3 | 记录 2026-12-29 Murphy 明确暂停 0115、转 0116 的调度指令及任务状态回读，不要求 0115 Completed |
+| dod-1 | 首页两个读数与快照一致，附 §19.3 状态序列、恢复归零、累计保持、Muse 隔离及刷新验证结果 |
+| dod-2 | 附三种分辨率首页 / 抽屉截图、尺寸实测、事件筛选、缺失与过期、键盘和无副作用验证 |
+| dod-3 | 记录实际实现 HEAD、三条 Web 命令、退出码和测试结果 |
+| dod-4 | GPT 对实际实现 HEAD 及验收材料终审 Pass 的链接或可追溯记录，不能用设计冻结代替 |
+
+无证据维持 Pending，实测不符填 Fail 及原因，复验通过再填 Pass。检查项文案若调整，按 API 规则重新核实结果。设计冻结不自动结项、不代表部署授权。

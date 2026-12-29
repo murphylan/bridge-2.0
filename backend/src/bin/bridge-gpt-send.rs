@@ -219,11 +219,18 @@ impl<B: AxBackend> Sender<B> {
             if user_texts(&n.rows) != user_texts(&s.rows) {
                 return Err(postwrite("history_changed"));
             }
-            if n.draft.as_deref().is_some_and(|d| d != message) {
+            // Minimized: AXValue commits asynchronously; early
+            // readback may still show empty/placeholder ("\n")
+            // draft. That is transient, not mismatch: keep
+            // rescanning until prepress deadline (then Err35
+            // zero-press recoverable, proof path retained).
+            // Only a non-empty different draft is mismatch.
+            if n.draft.as_deref().is_some_and(|d| !strip(d).is_empty() && strip(d) != strip(message)) {
                 return Err(postwrite("readback_mismatch"));
             }
             if !n.busy && n.editors == 1 && n.sends == 1
-                && n.draft.as_deref() == Some(message) && self.backend.current_window(&next.handle) {
+                && n.draft.as_deref().is_some_and(|d| strip(d) == strip(message))
+                && self.backend.current_window(&next.handle) {
                 break next;
             }
         };
@@ -553,7 +560,7 @@ mod tests {
         let mut s=Sender{backend:Fake::new(vec![Ok(data("msg",before.clone())),Ok(data("msg",before.clone())),Ok(data("",vec![row("hi"),row("msg")]))]),pause:p.0.clone()};
         assert_eq!(s.send_message("msg",&before),Err(34));
         assert_eq!((s.backend.sets,s.backend.presses,s.backend.focuses),(0,0,0));
-        for next in [data("",before.clone()),data("edited",before.clone()),data("msg",vec![row("changed")])] {
+        for next in [data("edited",before.clone()),data("msg",vec![row("changed")])] {
             let mut s=Sender{backend:Fake::new(vec![Ok(data("",before.clone())),Ok(next)]),pause:p.0.clone()};
             assert_eq!(s.send_message("msg",&before),Err(16));
             assert_eq!((s.backend.sets,s.backend.presses),(1,0));
@@ -656,6 +663,33 @@ mod tests {
         let mut s=Sender{backend:f,pause:p.0.clone()};
         assert_eq!(s.send_message("msg",&before),Err(35));
         assert_eq!((s.backend.focuses,s.backend.presses),(1,0));
+    }
+    #[test]
+    fn g11_minimized_transient_empty_readback() {
+        let p=Pause::new(); let before=vec![row("hi")];
+        let after=vec![row("hi"),row("msg")];
+        // Minimized AXValue commit lag: placeholder/empty drafts
+        // first, exact draft later -> direct press, delivered.
+        let mut f=Fake::new(vec![Ok(data("",before.clone())),
+            Ok(data("\n",before.clone())),Ok(data("",before.clone())),
+            Ok(data("msg",before.clone())),Ok(data("",after.clone()))]);
+        f.minimized=Some(true); f.focus_results=VecDeque::from([false]);
+        let mut s=Sender{backend:f,pause:p.0.clone()};
+        assert_eq!(s.send_message("msg",&before),Ok("full_history"));
+        assert_eq!((s.backend.sets,s.backend.focuses,s.backend.presses),(1,0,1));
+        // Never commits: Err35 zero-press recoverable, not Unknown.
+        let mut f=Fake::new(vec![Ok(data("",before.clone()))]);
+        f.minimized=Some(true);
+        let mut s=Sender{backend:f,pause:p.0.clone()};
+        assert_eq!(s.send_message("msg",&before),Err(35));
+        assert_eq!(s.backend.presses,0);
+        // Non-empty different draft still mismatch Unknown.
+        let mut f=Fake::new(vec![Ok(data("",before.clone())),
+            Ok(data("edited",before.clone()))]);
+        f.minimized=Some(true);
+        let mut s=Sender{backend:f,pause:p.0.clone()};
+        assert_eq!(s.send_message("msg",&before),Err(16));
+        assert_eq!(s.backend.presses,0);
     }
     #[test]
     fn g04_focus_gate_and_fresh_err35() {

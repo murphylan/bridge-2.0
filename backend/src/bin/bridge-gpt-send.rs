@@ -44,7 +44,8 @@ fn draft_state(draft: Option<&str>, message: &str) -> &'static str {
     }
 }
 fn echo_count(rows: &[Row], m: &str) -> usize {
-    rows.iter().filter(|r| r.role == "user" && strip(&r.text) == strip(m)).count()
+    // F02 contains matching (see confirm_delivery).
+    rows.iter().filter(|r| r.role == "user" && r.text.contains(strip(m))).count()
 }
 fn user_texts(rows: &[Row]) -> Vec<&str> {
     rows.iter().filter(|r| r.role == "user").map(|r| r.text.as_str()).collect()
@@ -55,7 +56,7 @@ fn unique_tail(initial: &[Row], prepress: &[Row], obs: &[Row], m: &str) -> bool 
     if old.is_empty() || old != before { return false; }
     let new = user_texts(obs);
     let Some((last, retained)) = new.split_last() else { return false; };
-    *last == m && !retained.is_empty() && before.ends_with(retained)
+    last.contains(strip(m)) && !retained.is_empty() && before.ends_with(retained)
         && before.windows(retained.len()).filter(|w| *w == retained).count() == 1
         && echo_count(obs, m) == echo_count(prepress, m) + 1
 }
@@ -91,7 +92,7 @@ fn prepress_recoverable(reason: &str, eligible: bool, wrote: bool, session: &str
 /// history unchanged, editors=sends=1, not busy. Never before write.
 fn write_proof_file(path: &Path, session: &str, message_id: &str,
                     message: &str, evidence: &[&str]) -> bool {
-    write_proof_stage(path, session, message_id, message, "readback", evidence)
+    write_proof_stage(path, session, message_id, message, "readback", evidence, true)
 }
 /// 0115A §3.12A1: credential binds session+intent(message_id=
 /// direction:seq)+body fingerprint+stage. Stage readback is
@@ -99,7 +100,8 @@ fn write_proof_file(path: &Path, session: &str, message_id: &str,
 /// returned; maybe_submitted is persisted before first press so
 /// a crash never asserts zero-press from a readback credential.
 fn write_proof_stage(path: &Path, session: &str, message_id: &str,
-                    message: &str, stage: &str, evidence: &[&str]) -> bool {
+                    message: &str, stage: &str, evidence: &[&str],
+                    readback: bool) -> bool {
     let tmp = PathBuf::from(format!("{}.tmp", path.display()));
     // PR90 rework: persist the REAL last pre-submit user sequence
     // (fresh/prepress scan users at persist time; restore10 may
@@ -108,7 +110,8 @@ fn write_proof_stage(path: &Path, session: &str, message_id: &str,
     let body = json!({"session":session,"message_id":message_id,
         "fingerprint":body_fingerprint(message),"stage":stage,
         "pre_submit_users":evidence,
-        "wrote":true,"readback":true}).to_string();
+        "wrote":true,"readback":readback,
+        "async_write":!readback}).to_string();
     let ok = (|| -> io::Result<()> {
         let mut f = fs::File::create(&tmp)?;
         f.write_all(body.as_bytes())?;
@@ -125,6 +128,24 @@ fn submit_not_taken(presses: usize, wrote: bool, session: &str, message_id: &str
     println!("{}", submit_not_taken_receipt(presses, wrote, session,
         message_id, message));
     35
+}
+/// 0115 async confirm: own AXValue succeeded but exact
+/// readback never observed (minimized async commit), or echo
+/// already rose: possible-submit evidence. Persist
+/// maybe_submitted (readback=false, async_write=true) and
+/// return Err16; patrol reconcile settles on real body
+/// appearance, zero resubmit. No proof file: plain Err16.
+fn async_maybe(proof_file: Option<&Path>, session: &str,
+               message_id: &str, message: &str,
+               evidence: &[&str]) -> i32 {
+    if let Some(path) = proof_file {
+        if !write_proof_stage(path, session, message_id, message,
+                              "maybe_submitted", evidence, false) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    eprintln!("sender async_maybe message_id={message_id}");
+    postwrite("readback_mismatch")
 }
 struct Sender<B> { backend: B, pause: PathBuf }
 impl<B: AxBackend> Sender<B> {
@@ -247,12 +268,18 @@ impl<B: AxBackend> Sender<B> {
         let next = loop {
             if !self.pause.is_file() { return Err(postwrite("pause_lost")); }
             let remaining = prepress_deadline.saturating_duration_since(self.backend.now());
-            if remaining.is_zero() { return Err(prepress_recoverable("prepress_timeout", eligible, own_write || recover.is_some(), &s.session, message_id, message)); }
+            if remaining.is_zero() {
+                if own_write && !eligible { return Err(async_maybe(proof_file, &s.session, message_id, message, &user_texts(&s.rows))); }
+                return Err(prepress_recoverable("prepress_timeout", eligible, own_write || recover.is_some(), &s.session, message_id, message)); }
             self.backend.wait(STEP.min(remaining));
             if !self.pause.is_file() { return Err(postwrite("pause_lost")); }
-            if self.backend.now() >= prepress_deadline { return Err(prepress_recoverable("prepress_timeout", eligible, own_write || recover.is_some(), &s.session, message_id, message)); }
+            if self.backend.now() >= prepress_deadline {
+                if own_write && !eligible { return Err(async_maybe(proof_file, &s.session, message_id, message, &user_texts(&s.rows))); }
+                return Err(prepress_recoverable("prepress_timeout", eligible, own_write || recover.is_some(), &s.session, message_id, message)); }
             let result = self.backend.scan();
-            if self.backend.now() >= prepress_deadline { return Err(prepress_recoverable("prepress_timeout", eligible, own_write || recover.is_some(), &s.session, message_id, message)); }
+            if self.backend.now() >= prepress_deadline {
+                if own_write && !eligible { return Err(async_maybe(proof_file, &s.session, message_id, message, &user_texts(&s.rows))); }
+                return Err(prepress_recoverable("prepress_timeout", eligible, own_write || recover.is_some(), &s.session, message_id, message)); }
             if !self.pause.is_file() { return Err(postwrite("pause_lost")); }
             let Ok(next) = result else { continue; };
             let n = &next.data;
@@ -276,6 +303,10 @@ impl<B: AxBackend> Sender<B> {
                 // (0115A §3.12A1), then Err16, zero press.
                 if echo_count(&n.rows, message)
                     > echo_count(&s.rows, message) {
+                    if own_write && !eligible {
+                        return Err(async_maybe(proof_file, &s.session,
+                            message_id, message, &user_texts(&s.rows)));
+                    }
                     if eligible && n.editors == 1
                         && n.draft.as_deref() == Some(message) {
                         if let Some(path) = proof_file {
@@ -304,6 +335,14 @@ impl<B: AxBackend> Sender<B> {
             // 0115A: trim equality never authorizes press/clear;
             // only byte-exact readback breaks the loop.
             if n.draft.as_deref().is_some_and(|d| !strip(d).is_empty() && d != message) {
+                // Echo already rose: possible-submit evidence
+                // -> async maybe reconcile. Otherwise foreign/
+                // edited pre-submit draft: Err16, no proof.
+                if own_write && echo_count(&n.rows, message)
+                    > echo_count(&s.rows, message) {
+                    return Err(async_maybe(proof_file, &s.session,
+                        message_id, message, &user_texts(&s.rows)));
+                }
                 return Err(postwrite("readback_mismatch"));
             }
             if !n.busy && n.editors == 1 && n.sends == 1
@@ -378,7 +417,7 @@ impl<B: AxBackend> Sender<B> {
             if let Some(path) = proof_file {
                 if !write_proof_stage(path, &s.session, message_id,
                                       message, "maybe_submitted",
-                                      &user_texts(&f.rows)) {
+                                      &user_texts(&f.rows), true) {
                     return Err(submit_not_taken(0, eligible, &s.session,
                                                 message_id, message));
                 }
@@ -553,7 +592,7 @@ mod tests {
         assert_eq!((s.backend.sets,s.backend.presses),(1,1));
 
         for (idx,cost,sets,presses) in [(0,23,0,0),(1,9,1,0),(3,11,1,1)] {
-            let expect = if idx==1 {35} else {16}; // D07 zero-press prepress
+            let expect = 16; // async maybe: exact scan unobserved at deadline
             let mut f=Fake::new(vec![Ok(data("",before.clone())),Ok(data("msg",before.clone())),Ok(data("msg",before.clone())),Ok(data("",after.clone()))]);
             f.scans[idx].0=Duration::from_secs(cost);
             let mut s=Sender{backend:f,pause:p.0.clone()};
@@ -561,7 +600,7 @@ mod tests {
             assert_eq!((s.backend.sets,s.backend.presses),(sets,presses));
         }
         let mut s=Sender{backend:Fake::new(vec![Ok(data("",before.clone()))]),pause:p.0.clone()};
-        assert_eq!(s.send_message("msg",&before),Err(35)); // D07 zero-press prepress
+        assert_eq!(s.send_message("msg",&before),Err(16)); // async maybe
         assert_eq!((s.backend.sets,s.backend.presses),(1,0));
     }
     #[test]
@@ -686,10 +725,10 @@ mod tests {
         let mut s=Sender{backend:f,pause:p.0.clone()};
         assert_eq!(s.send_message("msg",&before),Ok("full_history"));
         assert_eq!((s.backend.sets,s.backend.presses),(1,1));
-        // Never commits: Err35 zero-press recoverable, not Unknown.
+        // Never commits: async maybe Err16, zero press.
         let f=Fake::new(vec![Ok(data("",before.clone()))]);
         let mut s=Sender{backend:f,pause:p.0.clone()};
-        assert_eq!(s.send_message("msg",&before),Err(35));
+        assert_eq!(s.send_message("msg",&before),Err(16));
         assert_eq!(s.backend.presses,0);
         // Non-empty different draft still mismatch Unknown.
         let f=Fake::new(vec![Ok(data("",before.clone())),
@@ -697,6 +736,32 @@ mod tests {
         let mut s=Sender{backend:f,pause:p.0.clone()};
         assert_eq!(s.send_message("msg",&before),Err(16));
         assert_eq!(s.backend.presses,0);
+    }
+    #[test]
+    fn g14_async_maybe_proof() {
+        let p=Pause::new(); let before=vec![row("hi")];
+        let mk=||std::env::temp_dir().join(format!("bridge2-proof-{}-{}",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)));
+        // Never commits + proof file: Err16, async maybe proof.
+        let pp=mk();
+        let mut s=Sender{backend:Fake::new(vec![Ok(data("",before.clone()))]),pause:p.0.clone()};
+        assert_eq!(s.send_inner_proof("msg",&before,"gpt:9",None,Some(&pp)),Err(16));
+        assert_eq!(s.backend.presses,0);
+        let raw=fs::read_to_string(&pp).unwrap();
+        assert!(raw.contains("\"stage\":\"maybe_submitted\""));
+        assert!(raw.contains("\"readback\":false"));
+        assert!(raw.contains("\"async_write\":true"));
+        let _=fs::remove_file(&pp);
+        // Edited mismatch, no echo rise: Err16, NO proof.
+        let pp=mk();
+        let mut s=Sender{backend:Fake::new(vec![Ok(data("",before.clone())),Ok(data("edited",before.clone()))]),pause:p.0.clone()};
+        assert_eq!(s.send_inner_proof("msg",&before,"gpt:9",None,Some(&pp)),Err(16));
+        assert!(!pp.exists());
+        // Mismatch with echo risen: async maybe proof.
+        let pp=mk();
+        let mut s=Sender{backend:Fake::new(vec![Ok(data("",before.clone())),Ok(data("edited",vec![row("hi"),row("msg")]))]),pause:p.0.clone()};
+        assert_eq!(s.send_inner_proof("msg",&before,"gpt:9",None,Some(&pp)),Err(16));
+        assert!(fs::read_to_string(&pp).unwrap().contains("async_write"));
+        let _=fs::remove_file(&pp);
     }
     #[test]
     fn g12_history_changed_proceeds_and_exact_only() {

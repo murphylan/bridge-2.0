@@ -95,8 +95,11 @@ pub fn confirm_delivery(before: &[Turn], after: &[Turn], body: &str) -> bool {
     if before.is_empty() || before == after || body.trim().is_empty() {
         return false;
     }
+    // F02 contains: AX row may wrap body with markers/whitespace.
+    // Session identity is caller-bound; here retain new-message
+    // uniqueness: contains-count +1 and exactly one new user.
     let count = |rows: &[Turn]| rows.iter()
-        .filter(|r| r.role == "user" && r.text.trim() == body.trim()).count();
+        .filter(|r| r.role == "user" && r.text.contains(body.trim())).count();
     if count(after) != count(before) + 1 {
         return false;
     }
@@ -126,9 +129,8 @@ pub fn confirm_delivery(before: &[Turn], after: &[Turn], body: &str) -> bool {
     } else {
         return false;
     };
-    // Exactly one new user turn, with the exact transmitted body.
     let mut users = after[boundary..].iter().filter(|r| r.role == "user");
-    users.next().is_some_and(|r| r.text == body) && users.next().is_none()
+    users.next().is_some_and(|r| r.text.contains(body.trim())) && users.next().is_none()
 }
 
 // Real AX integration: reuses the proven native workers (bridge-ax for
@@ -149,15 +151,16 @@ pub struct GptAdapter {
 /// is killed and reaped, never just the waiting future.
 // Only forward fixed-format press diagnostics, never arbitrary worker output.
 fn press_diagnostic(line: &str) -> bool {
+    // Accept PR91 sender formats (press/press_result/postpress/
+    // history_changed_proceed/fresh_scan_*) and legacy prepress.
+    // Fixed keys only, message_id required, never body text.
     let mut parts = line.split_ascii_whitespace();
-    matches!(parts.next(), Some("sender"))
-        && matches!(parts.next(), Some("press" | "prepress"))
-        && matches!(parts.next(), Some("minimized=Some(true)" | "minimized=Some(false)" | "minimized=None"))
-        && parts.next().and_then(|s| s.strip_prefix("press_no="))
-            .is_some_and(|s| s.parse::<u32>().is_ok())
-        && parts.next().and_then(|s| s.strip_prefix("message_id=gpt:"))
-            .is_some_and(|s| s.parse::<u64>().is_ok())
-        && parts.next().is_none()
+    if parts.next() != Some("sender") { return false; }
+    if !matches!(parts.next(), Some("press"|"prepress"|"press_result"|"postpress"|"history_changed_proceed"|"fresh_scan_failed"|"fresh_scan_mismatch")) { return false; }
+    let rest: Vec<&str> = parts.collect();
+    rest.iter().any(|t| t.strip_prefix("message_id=")
+        .is_some_and(|id| id.starts_with("gpt:") || id.starts_with("nudge:gpt:")))
+        && rest.iter().all(|t| t.contains('='))
 }
 /// Worker result with stdout/stderr kept separate. Sender callers
 /// only ever see stdout bytes (original protocol, parse_35/exit16
@@ -260,9 +263,8 @@ fn run_worker_split(
     // rather than failing the worker or exceeding the deadline.
     let err_text = if remaining.is_zero() { String::new() }
         else { erx.recv_timeout(remaining).unwrap_or_default() };
-    if !err_text.is_empty() {
-        eprint!("{err_text}");
-    }
+    // Diagnostics already eprintln!-flushed live by stderr thread
+    // (incl. timeout path); do not reprint buffer (duplicates).
     Ok(WorkerOut { stdout: text, stderr: err_text, code: status.code() })
 }
 /// D07 own-write proof: persisted by Runtime, re-verified on recovery.
@@ -303,14 +305,21 @@ pub fn read_proof_file(path: &Path, message_id: &str,
                        fingerprint: Option<&str>) -> Option<RecoverProof> {
     let raw = std::fs::read_to_string(path).ok()?;
     let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    if v["wrote"].as_bool() != Some(true)
-        || v["readback"].as_bool() != Some(true) {
+    // Async maybe: wrote + async_write + maybe_submitted may
+    // carry readback=false; every other stage needs exact
+    // readback. Checked with stage below.
+    if v["wrote"].as_bool() != Some(true) {
         return None;
     }
     // Legacy proof without stage: reconcile-only, never an
     // actionable credential (return None -> Unknown path).
     let stage = v["stage"].as_str()
         .filter(|s| matches!(*s, "readback" | "maybe_submitted"))?;
+    let async_ok = stage == "maybe_submitted"
+        && v["async_write"].as_bool() == Some(true);
+    if v["readback"].as_bool() != Some(true) && !async_ok {
+        return None;
+    }
     let session = v["session"].as_str().filter(|s| !s.is_empty())?;
     if v["message_id"].as_str() != Some(message_id) {
         return None;
@@ -532,9 +541,9 @@ pub fn unique_tail_confirm(before: &[Turn], evidence: &[String],
     }
     let new = users(after);
     let Some((last, retained)) = new.split_last() else { return false; };
-    if *last != body || retained.is_empty()
+    if !last.contains(body.trim()) || retained.is_empty()
         || !suffix_unique(&ev, retained) { return false; }
-    let count = |v: &[&str]| v.iter().filter(|t| **t == body).count();
+    let count = |v: &[&str]| v.iter().filter(|t| t.contains(body.trim())).count();
     count(&new) == count(&ev) + 1
 }
 /// Proof-bound reconcile confirm, any stage: ordinary confirm
@@ -819,7 +828,7 @@ impl GptAdapter {
                 "fingerprint": proof.fingerprint, "stage": proof.stage, "pre_submit_users": proof.pre_submit_users},
             "before": before.iter().map(|t| serde_json::json!(
                 {"role": t.role, "text": t.text})).collect::<Vec<_>>()});
-        match run_worker(&self.sender_bin, &self.bundle_id, &req.to_string(), 22) {
+        match run_worker(&self.sender_bin, &self.bundle_id, &req.to_string(), 30) {
             Ok(raw) if parse_clear_receipt(&raw) => {
                 if self.reread_confirmed(before, body, Some(proof)) {
                     ClearOutcome::Delivered
@@ -860,7 +869,7 @@ impl GptAdapter {
         if recover_proof.is_none() {
             if let Some(p) = proof_file { let _ = std::fs::remove_file(p); }
         }
-        let worker = run_worker(&self.sender_bin, &self.bundle_id, &req.to_string(), 22);
+        let worker = run_worker(&self.sender_bin, &self.bundle_id, &req.to_string(), 30);
         let file = proof_recoverable();
         let bound = merge_latest_stage(
             recover_proof.cloned(), file.clone(),
@@ -958,10 +967,33 @@ impl GptAdapter {
 mod tests {
     use super::*;
     #[test]
+    fn async_maybe_proof_parse() {
+        let dir = std::env::temp_dir();
+        let mk = |name: &str, body: String| {
+            let p = dir.join(format!("bridge2-async-{}-{name}", std::process::id()));
+            std::fs::write(&p, body).unwrap(); p };
+        let fp = body_fingerprint("msg");
+        let ok = mk("ok", format!(r#"{{"session":"s","message_id":"gpt:9","fingerprint":"{fp}","stage":"maybe_submitted","pre_submit_users":["hi"],"wrote":true,"readback":false,"async_write":true}}"#));
+        let p = read_proof_file(&ok, "gpt:9", Some(&fp)).unwrap();
+        assert_eq!(p.stage, "maybe_submitted");
+        // readback stage without exact readback: rejected.
+        let bad = mk("bad", format!(r#"{{"session":"s","message_id":"gpt:9","fingerprint":"{fp}","stage":"readback","pre_submit_users":["hi"],"wrote":true,"readback":false,"async_write":true}}"#));
+        assert!(read_proof_file(&bad, "gpt:9", Some(&fp)).is_none());
+        // maybe without async_write: rejected.
+        let bad2 = mk("bad2", format!(r#"{{"session":"s","message_id":"gpt:9","fingerprint":"{fp}","stage":"maybe_submitted","pre_submit_users":["hi"],"wrote":true,"readback":false}}"#));
+        assert!(read_proof_file(&bad2, "gpt:9", Some(&fp)).is_none());
+        for p in [ok, bad, bad2] { let _ = std::fs::remove_file(p); }
+    }
+    #[test]
     fn worker_stderr_never_pollutes_sender_stdout() {
         let line = "sender press minimized=Some(true) press_no=1 message_id=gpt:7";
         assert!(press_diagnostic(line));
         assert!(!press_diagnostic(&format!("{line} extra")));
+        // PR91 new formats + nudge id accepted, body rejected.
+        assert!(press_diagnostic("sender press press_no=1 message_id=gpt:7 button_label=Some(\"Send\") draft_before=exact"));
+        assert!(press_diagnostic("sender press_result code=0 press_no=1 message_id=nudge:gpt:7"));
+        assert!(press_diagnostic("sender postpress draft_after=empty echo=0 press_no=1 message_id=gpt:7"));
+        assert!(!press_diagnostic("sender press hello message_id=gpt:7"));
         // exit35/exit16 with non-empty stderr: stdout JSON intact.
         for code in [35, 16] {
             let path = std::env::temp_dir().join(format!(
@@ -1364,13 +1396,15 @@ mod tests {
         assert!(!confirm_delivery(&t, &t, "same"));
     }
     #[test]
-    fn containing_not_delivered() {
-        let b = vec![];
-        let a = vec![Turn {
-            role: "user".into(),
-            text: "prefix hi suffix".into(),
-        }];
-        assert!(!confirm_delivery(&b, &a, "hi"));
+    fn containing_f02() {
+        // F02 contains, but empty before (no boundary) still false;
+        // wrapped new user after real boundary confirms; historical
+        // contains without count increase does not.
+        let b = vec![Turn{role:"assistant".into(),text:"ready".into()}];
+        let mut a=b.clone(); a.push(Turn{role:"user".into(),text:"prefix hi suffix".into()});
+        assert!(confirm_delivery(&b,&a,"hi"));
+        assert!(!confirm_delivery(&[],&a,"hi"));
+        assert!(!confirm_delivery(&a,&a,"hi"));
     }
     #[test]
     fn echo() {

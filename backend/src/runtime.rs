@@ -161,7 +161,10 @@ fn maybe_resubmit_decision(attempts: u32, continuous: bool,
     if consumed || recovery_exhausted(attempts) {
         MaybeResubmit::Exhausted
     } else if continuous && ready {
-        MaybeResubmit::Resubmit
+        // Uncertain submission: reconcile only, never auto-repress
+        // based on draft state (0115 ruling). Bounded GateWait
+        // then proof-bound own-draft disposal/Parked.
+        MaybeResubmit::GateWait
     } else {
         MaybeResubmit::GateWait
     }
@@ -175,7 +178,7 @@ fn maybe_resubmit_consumed(reason: &str) -> bool {
 }
 fn echo_count(rows: &[Turn], body: &str) -> usize {
     rows.iter()
-        .filter(|r| r.role == "user" && r.text.trim() == body.trim())
+        .filter(|r| r.role == "user" && r.text.contains(body.trim()))
         .count()
 }
 /// Check the proof-bound session and the original user-history anchor.
@@ -706,10 +709,9 @@ impl Runtime {
         }
         let (g, m, body, before) = (gpt.clone(), muse.clone(), body.to_string(), before.to_vec());
         let is_gpt = target == "gpt";
-        // Nudges are never cross-patrol recovered: no proof file.
-        let proof_file = if is_gpt && !id.starts_with("nudge:") {
-            Some(self.proof_file(id))
-        } else { None };
+        // Nudge reuses proof mechanism: own draft is provable and
+        // cleanable, never foreign/user draft.
+        let proof_file = if is_gpt { Some(self.proof_file(id)) } else { None };
         let id_owned = id.to_string();
         let target_owned = target.to_string();
         let mut handle = tokio::task::spawn_blocking(move || {
@@ -724,6 +726,20 @@ impl Runtime {
             } else {
                 m.send(&body, &before)
             };
+            // Nudge own-draft cleanup: only readback-stage proof
+            // (provably unsubmitted) authorizes clear; maybe stage
+            // is reconcile-only. Foreign draft never touched.
+            if is_gpt && id_owned.starts_with("nudge:")
+                && !matches!(outcome, SendOutcome::Delivered(_)) {
+                if let Some(pf) = &proof_file {
+                    if let Some(p) = crate::gpt_adapter::read_proof_file(pf, &id_owned, Some(&crate::gpt_adapter::body_fingerprint(&body))) {
+                        if p.stage == "readback" {
+                            let _ = g.clear_own_draft(&body, &before, &id_owned, &p);
+                            let _ = std::fs::remove_file(pf);
+                        }
+                    }
+                }
+            }
             if let SendOutcome::Failed(reason)=&outcome { if reason.contains("prewrite_code=34") { if let Some(t)=crate::telemetry::global() { t.record("draft_blocked", "runtime", Some(&target_owned), Some(&id_owned), Some("draft_blocked")); } }
                 if let Some(t) = crate::telemetry::global() {
                     let kind = if id_owned.starts_with("nudge:") { "nudge_failed" } else { "failed" };
@@ -3074,11 +3090,11 @@ mod tests {
     #[test]
     fn maybe_resubmit_gate_bounded_and_consumed_once() {
         use MaybeResubmit::*;
-        // Deadline + continuous no-echo + ready: one resubmit.
+        // Uncertain: reconcile only, never auto-repress.
         assert_eq!(maybe_resubmit_decision(0, true, true, false),
-                   Resubmit);
+                   GateWait);
         assert_eq!(maybe_resubmit_decision(2, true, true, false),
-                   Resubmit);
+                   GateWait);
         // Any gate missing: bounded wait, never blind resend.
         assert_eq!(maybe_resubmit_decision(0, false, true, false),
                    GateWait);

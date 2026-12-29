@@ -1,5 +1,5 @@
 //! Bridge 2.0 GPT sender: bounded worker, 8s prepress rescan recovery (3.9.6).
-use bridge_backend::gpt_adapter::{body_fingerprint, confirm_delivery, Turn as Row};
+use bridge_backend::gpt_adapter::{body_fingerprint, confirm_delivery, submit_not_taken_receipt, Turn as Row};
 use serde::Deserialize;
 use serde_json::json;
 use std::{fs, io::{self, Read, Write}, path::{Path, PathBuf}, time::{Duration, Instant}};
@@ -32,6 +32,13 @@ trait AxBackend {
     fn wait(&mut self, d: Duration) { std::thread::sleep(d); }
 }
 fn strip(s: &str) -> &str { s.trim() }
+fn history_continuous(before: &[Row], rows: &[Row]) -> bool {
+    let b = user_texts(before);
+    let r = user_texts(rows);
+    if b.is_empty() || r.is_empty() || r.len() > b.len()
+        || !b.ends_with(&r) { return false; }
+    b.windows(r.len()).filter(|w| *w == r.as_slice()).count() == 1
+}
 fn echo_count(rows: &[Row], m: &str) -> usize {
     rows.iter().filter(|r| r.role == "user" && strip(&r.text) == strip(m)).count()
 }
@@ -106,9 +113,8 @@ fn write_proof_stage(path: &Path, session: &str, message_id: &str,
 }
 fn submit_not_taken(presses: usize, wrote: bool, session: &str, message_id: &str,
                     message: &str) -> i32 {
-    println!("{}", json!({"kind":"submit_not_taken","draft_intact":true,
-        "fresh":true,"presses":presses,"wrote":wrote,"session":session,
-        "message_id":message_id,"fingerprint":body_fingerprint(message)}));
+    println!("{}", submit_not_taken_receipt(presses, wrote, session,
+        message_id, message));
     35
 }
 struct Sender<B> { backend: B, pause: PathBuf }
@@ -145,6 +151,13 @@ impl<B: AxBackend> Sender<B> {
         // itself is not required (last-5 window slides).
         if echo_count(&s.rows, message) > echo_count(before, message) {
             return Err(draft_blocked("echo_suspected"));
+        }
+        // Same fresh-scan anchor check as re-press: current user
+        // texts must be the unique continuous suffix of before's,
+        // both sides anchored. Same-session new user input B,
+        // no overlap, ambiguity, or anchorless history: zero clear.
+        if !history_continuous(before, &s.rows) {
+            return Err(draft_blocked("window_changed"));
         }
         if !self.pause.is_file() { return Err(17); }
         if !self.backend.set_value(&initial.handle, "") { return Err(16); }
@@ -900,12 +913,19 @@ mod tests {
         assert_eq!(s.clear_own_draft("msg",&before,"gpt:7",Some(&proof)),
             Ok("already_clear"));
         assert_eq!(s.backend.sets,0);
-        // Clear: exact draft + drift, no echo: cleared, zero press.
-        let mut s=Sender{backend:Fake::new(vec![Ok(data("msg",drifted.clone())),
-            Ok(data("",drifted))]),pause:p.0.clone()};
+        // Clear: exact draft + drifted/no-anchor history: zero
+        // clear (same anchor check as re-press), draft retained.
+        let mut s=Sender{backend:Fake::new(vec![Ok(data("msg",drifted.clone()))]),
+            pause:p.0.clone()};
         assert_eq!(s.clear_own_draft("msg",&before,"gpt:7",Some(&proof)),
-            Ok("cleared"));
-        assert_eq!((s.backend.sets,s.backend.presses),(1,0));
+            Err(34));
+        assert_eq!((s.backend.sets,s.backend.presses),(0,0));
+        // Same-session new user B after before=[hi]: zero clear.
+        let mut s=Sender{backend:Fake::new(vec![Ok(data("msg",
+            vec![row("hi"),row("B")]))]),pause:p.0.clone()};
+        assert_eq!(s.clear_own_draft("msg",&before,"gpt:7",Some(&proof)),
+            Err(34));
+        assert_eq!((s.backend.sets,s.backend.presses),(0,0));
     }
     #[test]
     fn g06_proof_file() {

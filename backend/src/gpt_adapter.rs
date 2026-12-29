@@ -287,6 +287,44 @@ pub fn read_proof_file(path: &Path, message_id: &str,
         stage: stage.into(),
     })
 }
+/// 0115A r3: the ONE submit_not_taken serialization, shared by
+/// sender bin and adapter tests (real receipt, never hand-filled).
+/// Zero press + exact readback = readback; pressed = maybe_submitted
+/// (reconcile-only, never downgraded to readback); zero press
+/// without readback = unproven.
+pub fn submit_not_taken_receipt(presses: usize, wrote: bool,
+    session: &str, message_id: &str, body: &str) -> String {
+    let stage = if presses > 0 { "maybe_submitted" }
+        else if wrote { "readback" } else { "unproven" };
+    serde_json::json!({"kind":"submit_not_taken","draft_intact":true,
+        "fresh":true,"presses":presses,"wrote":wrote,"stage":stage,
+        "session":session,"message_id":message_id,
+        "fingerprint":body_fingerprint(body)}).to_string()
+}
+/// Latest-stage merge for one intent: maybe_submitted always wins;
+/// conflicting session/id/fingerprint or a missing proof file when
+/// a recovery credential was supplied downgrades to reconcile-only.
+pub fn merge_latest_stage(recover: Option<RecoverProof>,
+    file: Option<RecoverProof>, proof_file_expected: bool)
+    -> Option<RecoverProof> {
+    match (recover, file) {
+        (Some(mut r), Some(f)) => {
+            if r.session != f.session || r.message_id != f.message_id
+                || r.fingerprint != f.fingerprint {
+                let mut f = f; f.stage = "maybe_submitted".into();
+                Some(f)
+            } else {
+                if f.stage == "maybe_submitted" { r.stage = f.stage; }
+                Some(r)
+            }
+        }
+        (Some(mut r), None) => {
+            if proof_file_expected { r.stage = "maybe_submitted".into(); }
+            Some(r)
+        }
+        (None, f) => f,
+    }
+}
 /// Exit 35 is trusted only with a structured proof bound to this
 /// exact message id + body fingerprint + session. Anything else
 /// returns None (caller maps to Unknown, never Wait).
@@ -319,20 +357,33 @@ pub fn parse_35(out: &str, body: &str, message_id: &str) -> Option<SendOutcome> 
             if v["draft_intact"].as_bool() == Some(true)
                 && v["fresh"].as_bool() == Some(true)
                 && v["presses"].as_u64().is_some_and(|p| p <= 3) {
-                // Trusted 35 + own-write evidence retains recovery
-                // state; without it plain Wait (never press a
-                // same-text draft lacking recover_proof).
-                if v["wrote"].as_bool() == Some(true)
-                    && v["stage"].as_str() == Some("readback") {
-                    Some(SendOutcome::Recoverable(RecoverProof {
-                        session: session.into(),
-                        message_id: message_id.into(),
-                        fingerprint: body_fingerprint(body),
-                        reason: "submit_not_taken".into(),
-                        stage: "readback".into(),
-                    }))
-                } else {
-                    Some(SendOutcome::Failed("submit_not_taken".into()))
+                // Stage must agree with presses: 0+readback is
+                // provably unsubmitted; pressed is maybe_submitted
+                // reconcile-only; 0+unproven is plain Wait. Any
+                // other combination is untrusted (None).
+                let presses = v["presses"].as_u64().unwrap_or(99);
+                match (presses, v["stage"].as_str(),
+                       v["wrote"].as_bool()) {
+                    (0, Some("readback"), Some(true)) =>
+                        Some(SendOutcome::Recoverable(RecoverProof {
+                            session: session.into(),
+                            message_id: message_id.into(),
+                            fingerprint: body_fingerprint(body),
+                            reason: "submit_not_taken".into(),
+                            stage: "readback".into(),
+                        })),
+                    (1..=3, Some("maybe_submitted"), Some(true)) =>
+                        Some(SendOutcome::Recoverable(RecoverProof {
+                            session: session.into(),
+                            message_id: message_id.into(),
+                            fingerprint: body_fingerprint(body),
+                            reason: "submit_not_taken".into(),
+                            stage: "maybe_submitted".into(),
+                        })),
+                    (0, Some("unproven"), _) =>
+                        Some(SendOutcome::Failed(
+                            "submit_not_taken".into())),
+                    _ => None,
                 }
             } else { None }
         }
@@ -567,8 +618,13 @@ impl GptAdapter {
         // the sender may have persisted proof (session+id+fp)
         // during the worker run; reread must reconcile only in
         // that session, never sessionless patrol/history confirm.
-        let bound_proof = || recover_proof.cloned()
-            .or_else(|| proof_recoverable());
+        // Latest persisted stage wins online too: a recovery
+        // press writes maybe_submitted to the proof file before
+        // pressing; the stale in-memory readback must never
+        // downgrade it on timeout/uncertain outcomes.
+        let bound_proof = || merge_latest_stage(
+            recover_proof.cloned(), proof_recoverable(),
+            proof_file.is_some() && recover_proof.is_some());
         // history_changed proof-write failure must not reuse a
         // stale credential from an earlier attempt.
         if recover_proof.is_none() {
@@ -785,12 +841,35 @@ mod tests {
         assert!(parse_35(&ok, "other", "gpt:7").is_none());
         assert!(parse_35(r#"{"postwrite_check":"submit_not_taken","presses":0}"#,
             "msg", "gpt:7").is_none());
-        let taken = format!(r#"{{"kind":"submit_not_taken","draft_intact":true,"fresh":true,"presses":1,"wrote":true,"stage":"readback","session":"s","message_id":"gpt:7","fingerprint":"{fp}"}}"#);
+        // Real sender serialization, both paths: zero press keeps
+        // readback recovery; pressed is maybe_submitted only.
+        let zero = submit_not_taken_receipt(0, true, "s", "gpt:7", "msg");
+        assert!(matches!(parse_35(&zero, "msg", "gpt:7"),
+            Some(SendOutcome::Recoverable(p)) if p.stage == "readback"));
+        let taken = submit_not_taken_receipt(1, true, "s", "gpt:7", "msg");
         assert!(matches!(parse_35(&taken, "msg", "gpt:7"),
-            Some(SendOutcome::Recoverable(_))));
-        let taken_unproven = format!(r#"{{"kind":"submit_not_taken","draft_intact":true,"fresh":true,"presses":1,"session":"s","message_id":"gpt:7","fingerprint":"{fp}"}}"#);
-        assert_eq!(parse_35(&taken_unproven, "msg", "gpt:7"),
+            Some(SendOutcome::Recoverable(p))
+                if p.stage == "maybe_submitted"));
+        let unproven = submit_not_taken_receipt(0, false, "s", "gpt:7", "msg");
+        assert_eq!(parse_35(&unproven, "msg", "gpt:7"),
             Some(SendOutcome::Failed("submit_not_taken".into())));
+        // Pressed receipt relabelled readback / stage-less: untrusted.
+        let relabelled = taken.replace("maybe_submitted", "readback");
+        assert!(parse_35(&relabelled, "msg", "gpt:7").is_none());
+        let stageless = format!(r#"{{"kind":"submit_not_taken","draft_intact":true,"fresh":true,"presses":0,"wrote":true,"session":"s","message_id":"gpt:7","fingerprint":"{fp}"}}"#);
+        assert!(parse_35(&stageless, "msg", "gpt:7").is_none());
+        // Latest-stage merge: file maybe_submitted beats stale
+        // readback; missing file on recovery downgrades.
+        let rec = RecoverProof { session: "s".into(),
+            message_id: "gpt:7".into(), fingerprint: fp.clone(),
+            reason: "r".into(), stage: "readback".into() };
+        let mut file = rec.clone(); file.stage = "maybe_submitted".into();
+        assert_eq!(merge_latest_stage(Some(rec.clone()), Some(file), true)
+            .unwrap().stage, "maybe_submitted");
+        assert_eq!(merge_latest_stage(Some(rec.clone()), None, true)
+            .unwrap().stage, "maybe_submitted");
+        assert_eq!(merge_latest_stage(Some(rec), None, false)
+            .unwrap().stage, "readback");
         // 8137241898: draft_intact_unknown kind removed; even a
         // fresh-marked intact observation is untrusted. Ownership
         // comes only from the persisted proof file.

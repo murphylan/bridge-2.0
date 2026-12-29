@@ -1079,7 +1079,9 @@ impl Runtime {
                 snap.valid,
                 snap.fresh(now, heartbeat_ms),
                 now,
-                snap.last_changed_at_ms,
+                // Nudge needs BOTH content-stable and
+                // continuous-idle for 30s.
+                snap.last_changed_at_ms.max(snap.idle_since_ms),
                 pending,
                 unknown,
                 target != "muse"

@@ -28,6 +28,12 @@ pub struct Snapshot {
     pub valid: bool,
     pub agent_state: AdapterState,
     pub state_observed_at_ms: u64,
+    /// Continuous-idle clock for nudge only. Separate from the
+    /// content stability clock: a watch sample that is Busy or
+    /// Unknown must not re-arm the normal-delivery 5s gate, or
+    /// a watch that never reports Idle blocks GPT->Muse forever
+    /// on unchanged content (seq2, 2026-12-29).
+    pub idle_since_ms: u64,
 }
 impl Default for Snapshot {
     fn default() -> Self {
@@ -38,6 +44,7 @@ impl Default for Snapshot {
             valid: false,
             agent_state: AdapterState::Unknown,
             state_observed_at_ms: 0,
+            idle_since_ms: 0,
         }
     }
 }
@@ -53,6 +60,7 @@ impl Snapshot {
         // on unchanged content.
         if self.observed_at_ms == 0 || turns != self.turns {
             self.last_changed_at_ms = now;
+            self.idle_since_ms = now;
         }
         self.turns = turns;
         self.observed_at_ms = now;
@@ -71,8 +79,12 @@ impl Snapshot {
         self.state_observed_at_ms = 0;
     }
     pub fn observe_state(&mut self, state: AdapterState, now: u64) {
+        // Only the nudge idle clock moves here. The content
+        // stability clock (last_changed_at_ms) is observe()'s
+        // alone, so Busy/Unknown watch samples cannot starve
+        // normal delivery; nudge still requires fresh Idle.
         if state != AdapterState::Idle || self.agent_state != AdapterState::Idle {
-            self.last_changed_at_ms = now;
+            self.idle_since_ms = now;
         }
         self.agent_state = state;
         self.state_observed_at_ms = now;
@@ -828,17 +840,20 @@ mod tests {
         let mut s = Snapshot::default();
         s.observe(vec![turn("hi")], 0);
         s.observe_state(AdapterState::Busy, 10_000);
-        assert_eq!(s.last_changed_at_ms, 10_000);
+        assert_eq!(s.idle_since_ms, 10_000);
         s.observe_state(AdapterState::Busy, 70_000);
-        assert_eq!(s.last_changed_at_ms, 70_000);
+        assert_eq!(s.idle_since_ms, 70_000);
         s.observe_state(AdapterState::Idle, 80_000);
-        assert_eq!(s.last_changed_at_ms, 80_000);
+        assert_eq!(s.idle_since_ms, 80_000);
         s.observe_state(AdapterState::Idle, 90_000);
-        assert_eq!(s.last_changed_at_ms, 80_000);
+        assert_eq!(s.idle_since_ms, 80_000);
         s.observe_state(AdapterState::Unknown, 100_000);
-        assert_eq!(s.last_changed_at_ms, 100_000);
+        assert_eq!(s.idle_since_ms, 100_000);
         s.observe_state(AdapterState::Idle, 110_000);
-        assert_eq!(s.last_changed_at_ms, 110_000);
+        assert_eq!(s.idle_since_ms, 110_000);
+        // State samples never re-arm the delivery stability
+        // clock: content was last changed at t=0.
+        assert_eq!(s.last_changed_at_ms, 0);
         s.observe(vec![turn("new")], 120_000);
         assert_eq!(s.last_changed_at_ms, 120_000);
         s.mark_state_pending();

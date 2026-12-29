@@ -441,6 +441,58 @@ pub fn reconcile_confirm(proof_session: &str, scan: &(Option<String>, Vec<Turn>)
     scan.0.as_deref() == Some(proof_session)
         && confirm_delivery(before, &scan.1, body)
 }
+/// 0115 A supplement unique-tail fallback (Sender unique_tail,
+/// single trusted before anchor): retained user sequence is the
+/// unique non-empty continuous suffix of before's users, newest
+/// user is the exact body, exact occurrence count increases by 1.
+/// Historical same body / duplicate anchor / extra user: false.
+pub fn unique_tail_confirm(before: &[Turn], after: &[Turn], body: &str) -> bool {
+    if body.is_empty() { return false; }
+    fn users<'a>(rows: &'a [Turn]) -> Vec<&'a str> {
+        rows.iter().filter(|r| r.role == "user")
+            .map(|r| r.text.as_str()).collect()
+    }
+    let old = users(before);
+    let new = users(after);
+    if old.is_empty() { return false; }
+    let Some((last, retained)) = new.split_last() else { return false; };
+    if *last != body || retained.is_empty()
+        || !old.ends_with(retained) { return false; }
+    if old.windows(retained.len())
+        .filter(|w| *w == retained).count() != 1 { return false; }
+    let count = |v: &[&str]| v.iter().filter(|t| **t == body).count();
+    count(&new) == count(&old) + 1
+}
+/// Maybe-submitted reconcile ONLY: ordinary confirm first, then
+/// unique-tail when assistant change / sliding window broke it.
+/// Never used for ordinary delivery, press, clear or nudge.
+pub fn reconcile_confirm_maybe(proof_session: &str,
+    scan: &(Option<String>, Vec<Turn>), before: &[Turn], body: &str) -> bool {
+    reconcile_confirm(proof_session, scan, before, body)
+        || (scan.0.as_deref() == Some(proof_session)
+            && unique_tail_confirm(before, &scan.1, body))
+}
+/// Reconcile-only scan (Busy allowed). Distinct type so it can
+/// never be passed as an ordinary deliverable snapshot.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReconcileScan {
+    pub session: String,
+    pub rows: Vec<Turn>,
+    pub busy: bool,
+    pub minimized: Option<bool>,
+}
+pub fn parse_reconcile_snapshot(raw: &str) -> Option<ReconcileScan> {
+    let v: serde_json::Value = serde_json::from_str(raw).ok()?;
+    if v["reconcile"].as_bool() != Some(true) { return None; }
+    let session = v["session"].as_str()
+        .filter(|s| !s.is_empty())?.to_string();
+    let busy = v["busy"].as_bool()?;
+    let (s2, rows) = parse_snapshot(raw)?;
+    if s2.as_deref() != Some(session.as_str()) || rows.is_empty()
+        || !rows.iter().any(|r| r.role == "user") { return None; }
+    Some(ReconcileScan { session, rows, busy,
+        minimized: v["minimized"].as_bool() })
+}
 /// 0115 disposal receipt: only the sender's verified clear
 /// outcomes count; anything else is not disposal.
 /// 0115 (8137181285) disposal outcome. Retry = busy/read failure/
@@ -479,9 +531,20 @@ impl GptAdapter {
     fn reread_confirmed(&self, before: &[Turn], body: &str,
                         proof: Option<&RecoverProof>) -> bool {
         match proof {
+            // Maybe-submitted: Busy read-only reconcile + unique
+            // tail. Readback: ordinary first; Busy reconcile may
+            // only confirm echo, never authorize press/clear.
+            Some(p) if p.stage == "maybe_submitted" =>
+                self.read_reconcile_snapshot()
+                    .map(|sc| reconcile_confirm_maybe(&p.session,
+                        &(Some(sc.session), sc.rows), before, body))
+                    .unwrap_or(false),
             Some(p) => self.read_snapshot()
                 .map(|sc| reconcile_confirm(&p.session, &sc, before, body))
-                .unwrap_or(false),
+                .unwrap_or_else(|_| self.read_reconcile_snapshot()
+                    .map(|sc| reconcile_confirm(&p.session,
+                        &(Some(sc.session), sc.rows), before, body))
+                    .unwrap_or(false)),
             None => self.read_session()
                 .map(|a| confirm_delivery(before, &a, body))
                 .unwrap_or(false),
@@ -497,6 +560,19 @@ impl GptAdapter {
         }
         let raw = run_worker(&self.ax_bin, &self.bundle_id, "{}", 5)?;
         parse_snapshot(&raw).ok_or(AdapterError::Unknown)
+    }
+    /// Explicit reconcile-only read (ax.m {"reconcile":true}):
+    /// pure Busy allowed, complete user rows, same 5s budget.
+    /// Result is confirm-only; callers must not feed it to
+    /// ordinary delivery/ready/clear/nudge gates.
+    pub fn read_reconcile_snapshot(&self)
+        -> Result<ReconcileScan, AdapterError> {
+        if self.bundle_id.split('.').count() < 2 {
+            return Err(AdapterError::Unknown);
+        }
+        let raw = run_worker(&self.ax_bin, &self.bundle_id,
+                             "{\"reconcile\":true}", 5)?;
+        parse_reconcile_snapshot(&raw).ok_or(AdapterError::Unknown)
     }
     pub fn read_session(&self) -> Result<Vec<Turn>, AdapterError> {
         Ok(self.read_snapshot()?.1)
@@ -971,6 +1047,43 @@ mod tests {
         assert!(reconcile_confirm("s", &agree, &before, "msg"));
         assert!(parse_snapshot("not json").is_none());
         assert!(parse_snapshot("[]").is_none());
+    }
+    #[test]
+    fn busy_reconcile_unique_tail_and_parse() {
+        let t = |r: &str, x: &str| Turn { role: r.into(), text: x.into() };
+        let before = vec![t("user","a"), t("assistant","r1"),
+                          t("user","b"), t("assistant","r2")];
+        // Busy: trailing assistant omitted, window slid, new user.
+        let after = vec![t("user","b"), t("assistant","r2"),
+                         t("user","msg")];
+        assert!(unique_tail_confirm(&before, &after, "msg"));
+        assert!(reconcile_confirm_maybe("s",
+            &(Some("s".into()), after.clone()), &before, "msg"));
+        // No echo / duplicate anchor / extra user / wrong session.
+        assert!(!unique_tail_confirm(&before, &before, "msg"));
+        let dup_before = vec![t("user","b"), t("user","b")];
+        assert!(!unique_tail_confirm(&dup_before,
+            &[t("user","b"), t("user","msg")], "msg"));
+        assert!(!unique_tail_confirm(&before,
+            &[t("user","b"), t("user","other"), t("user","msg")], "msg"));
+        assert!(!reconcile_confirm_maybe("x",
+            &(Some("s".into()), after), &before, "msg"));
+        // Historical same body without increase: false.
+        let hist = vec![t("user","msg"), t("user","b")];
+        assert!(!unique_tail_confirm(&hist,
+            &[t("user","b"), t("user","msg")], "msg"));
+        // Parse: busy+minimized, fail-closed variants.
+        let ok = parse_reconcile_snapshot(
+            r#"{"reconcile":true,"session":"s","busy":true,"minimized":true,"rows":[{"role":"user","text":"b"},{"role":"user","text":"msg"}]}"#).unwrap();
+        assert!(ok.busy && ok.minimized == Some(true));
+        assert!(parse_reconcile_snapshot(
+            r#"{"session":"s","busy":true,"rows":[{"role":"user","text":"b"}]}"#).is_none());
+        assert!(parse_reconcile_snapshot(
+            r#"{"reconcile":true,"session":"","busy":true,"rows":[{"role":"user","text":"b"}]}"#).is_none());
+        assert!(parse_reconcile_snapshot(
+            r#"{"reconcile":true,"session":"s","rows":[{"role":"user","text":"b"}]}"#).is_none());
+        assert!(parse_reconcile_snapshot(
+            r#"{"reconcile":true,"session":"s","busy":true,"rows":[{"role":"assistant","text":"r"}]}"#).is_none());
     }
     #[test]
     fn historical_same_body_not_delivered() {

@@ -5,7 +5,7 @@ import './factory.css';
 import {Badge,Button,RadioGroup,Select,Separator,Tabs,TextArea} from '@radix-ui/themes';
 import {useFactoryStore, type Snapshot, type Counts, type Event} from '../../lib/store';
 import {pendingLevel,pendingLevelText,heartbeatCountdown,trackQueue,type QueueTrack} from '../../lib/alarm';
-import {validCount,isGptReadFailEvent,readStateNote} from '../../lib/readfail';
+import {validCount,isGptReadFailEvent,readStateNote,isRecovered,recoveryNote,newestFirst} from '../../lib/readfail';
 type Drawer='task'|'tasks'|'alerts'|'settings'|'communication'|'message'|'metric'|null;
 const labels:Record<string,string>={fresh:'实时',stale:'过期',unavailable:'不可得',off:'关闭',Pending:'待办',InProgress:'进行中',Completed:'已完成',Cancelled:'已取消',Delivered:'已送达',Unknown:'未知',Parked:'已隔离',Failed:'发送失败',failed:'发送失败',delivered:'已送达',unknown:'未知',parked:'已隔离'};
 const state=(s?:string)=>s?labels[s]??s:'未知';
@@ -229,11 +229,11 @@ function Runtime({open,openMode}:{open:()=>void;openMode:()=>void}){
  const sys=useFactoryStore(s=>s.snapshot?.system),ag=useFactoryStore(s=>s.snapshot?.agents),ch=useFactoryStore(s=>s.snapshot?.channel),comm=useFactoryStore(s=>s.snapshot?.communication),stale=useFactoryStore(s=>s.stale);
  const gptCounts=comm?.value?.counts?.gpt;
  const consecStale=stale||comm?.state!=='fresh';
- const consecNote=readStateNote(gptCounts?.lastReadState,consecStale);
+ const consecNote=readStateNote(gptCounts?.lastReadState,consecStale,comm?.state);
  const cpu=useMetric('cpu'),mem=useMetric('memory'),gptConsec=useMetric('gptConsecFail'),gptTotal=useMetric('gptReadFailTotal'),inspect=useContext(OpenDetail);
  const health=(a:{state:string;value:Record<string,Counts>|null}|undefined,key:'agentValid'|'channelOk')=>{const e=eff(a?.state,stale);if(e!=='fresh')return state(e);const g=a?.value?.gpt?.[key],m=a?.value?.muse?.[key];return g===false||m===false?'异常':g===true&&m===true?'正常':'未知';};
  const session=health(ag,'agentValid'),channel=health(ch,'channelOk');
- return <section className="panel runtime-panel"><Name icon="cpu" title="运行与系统" action="巡检详情" onClick={open}/><div className="spread">{([{id:'cpu',label:'CPU',value:cpu,c:'b'},{id:'memory',label:'内存',value:mem,c:'p'}] as const).map(x=><button key={x.id} className="meter" onClick={()=>inspect({kind:'metric',id:x.id})}><span>{x.label}</span><div className="track">{x.value!==null&&<i className={x.c} style={{width:percent(x.value)+'%'}}/>}</div><b><Num value={x.value} format={fmt} animate={sys?.state==='fresh'}/></b></button>)}<div className="pair rule"><em>会话巡检</em><span className={'dot '+(session==='正常'?'g':'a')}>{session}</span></div><div className="pair"><em>通道巡检</em><span className={'dot '+(channel==='正常'?'g':'a')}>{channel}</span></div><div className="pair readfail-row"><em>GPT 读取失败</em><span className="readfail-nums"><button className="plain" aria-label="GPT 连续读取失败详情" onClick={()=>inspect({kind:'metric',id:'gptConsecFail'})}>连续 <span className={gptConsec?'a':''}><Num value={gptConsec} animate={!consecStale}/></span></button> · <button className="plain" aria-label="GPT 本次累计读取失败详情" onClick={()=>inspect({kind:'metric',id:'gptReadFailTotal'})}>本次累计 <Num value={gptTotal} animate={!consecStale}/></button>{(consecStale||gptCounts?.lastReadState==='busy'||gptCounts?.lastReadState==='unknown')&&<span className="alarm-badge">{consecNote}</span>} ›</span></div><div className="pair"><em>巡检模式</em><button className="plain" onClick={openMode}>查看详情 ›</button></div></div></section>
+ return <section className="panel runtime-panel"><Name icon="cpu" title="运行与系统" action="巡检详情" onClick={open}/><div className="spread">{([{id:'cpu',label:'CPU',value:cpu,c:'b'},{id:'memory',label:'内存',value:mem,c:'p'}] as const).map(x=><button key={x.id} className="meter" onClick={()=>inspect({kind:'metric',id:x.id})}><span>{x.label}</span><div className="track">{x.value!==null&&<i className={x.c} style={{width:percent(x.value)+'%'}}/>}</div><b><Num value={x.value} format={fmt} animate={sys?.state==='fresh'}/></b></button>)}<div className="pair rule"><em>会话巡检</em><span className={'dot '+(session==='正常'?'g':'a')}>{session}</span></div><div className="pair"><em>通道巡检</em><span className={'dot '+(channel==='正常'?'g':'a')}>{channel}</span></div><div className="pair readfail-row"><em>GPT 读取失败</em><span className="readfail-nums"><button className="plain" aria-label="GPT 连续读取失败详情" onClick={()=>inspect({kind:'metric',id:'gptConsecFail'})}>连续 <span className={gptConsec?'a':''}><Num value={gptConsec} animate={!consecStale}/></span></button> · <button className="plain" aria-label="GPT 本次累计读取失败详情" onClick={()=>inspect({kind:'metric',id:'gptReadFailTotal'})}>本次累计 <Num value={gptTotal} animate={!consecStale}/></button>{(consecStale||comm?.state==='off'||comm?.state==='unavailable'||gptCounts?.lastReadState==='busy'||gptCounts?.lastReadState==='unknown'||gptCounts?.lastReadState==='failure')&&<span className="alarm-badge">{consecNote}</span>} ›</span></div><div className="pair"><em>巡检模式</em><button className="plain" onClick={openMode}>查看详情 ›</button></div></div></section>
 }
 type Recent=Snapshot['recentCommunications'][number];
 type Filter='all'|'gpt-muse'|'muse-gpt'|'exception';
@@ -273,7 +273,8 @@ function eventMatches(e:Event,selection:Selection){
 function MetricDetail({selection}:{selection:Selection}){
  const snap=useFactoryStore(s=>s.snapshot),stale=useFactoryStore(s=>s.stale);
  if(!snap)return <p>快照未取得</p>;
- const events=snap.events.filter(e=>eventMatches(e,selection));
+ const matched=snap.events.filter(e=>eventMatches(e,selection));
+ const events=selection.kind==='metric'&&(selection.id==='gptConsecFail'||selection.id==='gptReadFailTotal')?newestFirst(matched):matched;
  let facts;
  if(selection.kind==='metric'){
   const def:MetricDefinition=metricDefs[selection.id],v=metricValue(snap,def);
@@ -286,7 +287,7 @@ function MetricDetail({selection}:{selection:Selection}){
   const patrolStale=stale||snap.patrol?.state!=='fresh';
   const queueStale=queue&&chanStale;
   const alarmNow=Date.now();
-  const alarmFacts=(queue||selection.id==='failed'||selection.id==='gptConsecFail'||selection.id==='gptReadFailTotal'||selection.id==='museConsecFail')?<>
+  const alarmFacts=(queue||selection.id==='failed'||selection.id==='museConsecFail')?<>
    {(['gpt','muse'] as const).map(t=>{const a=backlogAlarm(snap,t,alarmNow,!chanStale),c=snap.communication.value?.counts?.[t],ag=snap.agents.value?.[t],q=snap.channel.value?.[t],p=snap.patrol.value?.[t];return <p key={t}>发往 {targetName(t)}：待消费 {q?.pending??'不可得'} 条 · 分级 {chanStale?'过期/不可得（最后采样 '+pendingLevelText(pendingLevel(q?.pending))+'）':pendingLevelText(pendingLevel(q?.pending))} · 待消费无进展 {blockedText(a.pending.blockedMs)} · 时长告警 {a.pending.level===2?'红色（≥60秒）':a.pending.level===1?'黄色（≥30秒）':'无'} · 未 ACK {q?.ackPending??'不可得'} 条（独立） · 未ACK无进展 {blockedText(a.ack.blockedMs)} · 未ACK时长告警 {a.ack.level===2?'红色（≥60秒）':a.ack.level===1?'黄色（≥30秒）':'无'} · 连续读取失败 {p?.consecutiveReadFail??'不可得'}{patrolStale?'（巡检数据过期/不可得，最后采样）':p?.lastReadState==='unknown'?'（当前读取未知，保留上次计数，未新增）':p?.lastReadState==='busy'?'（当前 Busy，未新增）':''} · 最近读取失败 {p?.lastReadFailReason??'—'}{p?.lastReadFailAtMs?'（'+relText(p.lastReadFailAtMs,alarmNow)+'）':''} · 最近巡检成功 {ag?.lastObservedMs?relText(ag.lastObservedMs,alarmNow):'不可得'} · 队头 seq 快照不可得 · 转发失败 {shown(c?.failed)} · Unknown {shown(c?.unknown)} · Parked {shown(c?.parked)} · 读取有效 {shown(ag?.agentValid)} · 通道正常 {shown(q?.channelOk)}</p>;})}
    <p>批量恢复指导：确认通信已恢复后，一次性全批受控消费并归档确认的历史积压批次（勿误清新增消息、勿逐条重放过期指令），再按每个目标发送一条汇总（注明积压起止时间、数量、关键事项，由 Agent 自行判断有效性）。11+ 阈值超限时自动处理未可用（0117 未实现），按此人工流程处理。未 ACK 独立应对：等待 broker ACK/对账，Unknown 不盲目重发，不与待消费批次混清。仍阻塞时查 backend.log 的 deliver/nudge Waiting reason 与 ax_exit12 诊断；恢复服务只走正式入口。</p>
   </>:null;
@@ -295,11 +296,11 @@ function MetricDetail({selection}:{selection:Selection}){
   const consecV=metricValue(snap,metricDefs.gptConsecFail),totalV=metricValue(snap,metricDefs.gptReadFailTotal);
   const commStale=stale||snap.communication?.state!=='fresh';
   const readFailFacts=isReadFail?<>
-   <p>GPT 连续读取失败 <span>{consecV==null?'—':consecV}</span> 次 · 本次累计 <span>{totalV==null?'—':totalV}</span> 次{commStale?'（过期，最后采样，不代表当前正常）':''}</p>
+   <p>GPT 连续读取失败 <span>{consecV==null?'—':consecV}</span> 次 · 本次累计 <span>{totalV==null?'—':totalV}</span> 次{snap.communication?.state==='off'?'（样本已关闭 off，不代表当前正常）':snap.communication?.state==='unavailable'?'（样本不可得 unavailable，不代表当前正常）':commStale?'（过期，最后采样，不代表当前正常）':''}</p>
    <p>恢复规则：有效成功连续值归 0、累计保持；Busy/未知两值保持；累计不跨 epoch。转发失败为独立指标，不相加替代。</p>
-   <p>当前读取：{readStateNote(gc?.lastReadState,commStale)} · lastReadState {gc?.lastReadState??'不可得'} · lastReadReason {gc?.lastReadReason??'不可得'} · 读取有效 {shown(ga?.agentValid??gc?.agentValid)} · 最近观测 {timeText(ga?.lastObservedMs??gc?.lastObservedMs)}</p>
-   <p>最近一次失败：{gc?.lastReadFailReason??'不可得'} · {gc?.lastReadFailAtMs?timeText(gc.lastReadFailAtMs):'不可得'}{consecV===0&&gc?.lastReadFailAtMs?'（历史记录，当前已恢复）':''}</p>
-   <p>计数样本：communication · {state(commStale?'stale':snap.communication.state)} · 采样 {timeText(snap.communication.sampledAtMs)} · epoch {snap.epoch} · 运行开始 {timeText(snap.communication.value?.sinceStartedAtMs)}</p>
+   <p>当前读取：{readStateNote(gc?.lastReadState,commStale,snap.communication?.state)} · lastReadState {gc?.lastReadState??'不可得'} · lastReadReason {gc?.lastReadReason??'不可得'} · 读取有效 {shown(ga?.agentValid??gc?.agentValid)} · 最近观测 {timeText(ga?.lastObservedMs??gc?.lastObservedMs)}</p>
+   <p>最近一次失败：{gc?.lastReadFailReason??'不可得'} · {gc?.lastReadFailAtMs?timeText(gc.lastReadFailAtMs):'不可得'}{gc?.lastReadFailAtMs?(isRecovered(snap.communication?.state,stale,gc?.lastReadState,consecV)?'（历史记录，当前已恢复）':'（'+recoveryNote(snap.communication?.state,stale,gc?.lastReadState,consecV)+'）'):''}</p>
+   <p>计数样本：communication · {state(snap.communication?.state==='off'||snap.communication?.state==='unavailable'?snap.communication.state:commStale?'stale':snap.communication.state)} · 采样 {timeText(snap.communication.sampledAtMs)} · epoch {snap.epoch} · 运行开始 {timeText(snap.communication.value?.sinceStartedAtMs)}</p>
    {(pg&&(validCount(pg.consecutiveReadFail)!==consecV||validCount(pg.patrolFail)!==totalV))&&<p className="a">巡检样本计数与通信样本不一致，按 communication 展示，不拼接不同轮次。</p>}
    <p className="muted">只读查看：打开本抽屉不触发 fetch 消费、ACK、发送、清理或任务修改。采样时间不是失败时间。</p>
   </>:null;

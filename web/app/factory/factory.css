@@ -146,6 +146,7 @@
 .factory .bottom .alarm-threshold{color:#FF0000;animation:alarmpulse 2.4s ease-in-out infinite}
 @keyframes alarmpulse{0%,100%{color:#FF0000;opacity:1}50%{color:#FF0000;opacity:.45}}
 .factory .alarm-badge{font-size:.72em;font-weight:400;margin-left:.5em;white-space:nowrap}
+.factory .readfail-row{flex-wrap:wrap}.factory .readfail-nums{display:inline-flex;align-items:center;gap:.15em;flex-wrap:wrap;min-width:0}.factory .drawer p{overflow-wrap:anywhere}
 @media(prefers-reduced-motion:reduce){.factory .flow-line,.factory .breathe,.factory .bottom .alarm-flash,.factory .bottom .alarm-threshold{animation:none}}
 
 .factory .dur-pop{position:relative;display:inline-block}

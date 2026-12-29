@@ -1,0 +1,5 @@
+/* Site-wide font-weight cap: no visible text above 400.
+   Radix Themes components read these tokens; the universal rule caps
+   UA defaults (b/strong/h1-h6) and SVG text. Local >400 overrides removed. */
+:root,.radix-themes{--font-weight-light:400;--font-weight-regular:400;--font-weight-medium:400;--font-weight-bold:400;font-weight:400}
+*,*::before,*::after{font-weight:400}

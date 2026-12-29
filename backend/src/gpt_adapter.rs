@@ -1,0 +1,872 @@
+//! GPT Agent Adapter (0205): AX read/send contract per DESIGN-BASELINE ch.7.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct Turn {
+    pub role: String,
+    pub text: String,
+}
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AdapterState {
+    Idle,
+    Busy,
+    Unknown,
+}
+/// 0116 structured patrol-read classification. Unknown is never
+/// counted as a real consecutive failure.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ReadOutcome { Busy, Failure(String), Unknown(String) }
+#[derive(Debug, thiserror::Error, PartialEq)]
+pub enum AdapterError {
+    #[error("busy")]
+    Busy,
+    #[error("draft not empty")]
+    DraftNotEmpty,
+    #[error("readback mismatch")]
+    ReadbackMismatch,
+    #[error("unknown delivery")]
+    Unknown,
+    /// Worker actually ran and exceeded its deadline (killed/reaped).
+    /// Reader classification counts this as one real failure;
+    /// Sender path maps it back to Unknown (old protocol).
+    #[error("worker timeout")]
+    Timeout,
+    #[error("worker failed code={0} out={1}")]
+    WorkerFailed(i32, String),
+}
+pub fn parse_frames(text: &str, target: &str) -> Vec<String> {
+    let begin = format!("BRIDGE-BEGIN-{target}");
+    let end = format!("BRIDGE-END-{target}");
+    let mut out = vec![];
+    let mut cur: Option<Vec<&str>> = None;
+    for line in text.lines() {
+        let l = line.trim().trim_end_matches('\\');
+        if l == begin {
+            cur = Some(vec![])
+        } else if l == end {
+            if let Some(c) = cur.take() {
+                out.push(c.join("\n"))
+            }
+        } else if let Some(c) = &mut cur {
+            c.push(line)
+        }
+    }
+    out
+}
+pub fn recent_turns(turns: &[Turn]) -> &[Turn] {
+    let n = turns.len().saturating_sub(5);
+    &turns[n..]
+}
+pub fn check_send(
+    state: AdapterState,
+    draft: &str,
+    readback: &str,
+    body: &str,
+) -> Result<(), AdapterError> {
+    if state != AdapterState::Idle {
+        return Err(AdapterError::Busy);
+    }
+    if !draft.trim().is_empty() {
+        return Err(AdapterError::DraftNotEmpty);
+    }
+    if readback != body {
+        return Err(AdapterError::ReadbackMismatch);
+    }
+    Ok(())
+}
+pub fn confirm_delivery(before: &[Turn], after: &[Turn], body: &str) -> bool {
+    // Exact, uniquely continuous history. The initial snapshot must
+    // establish a real boundary; visible historical text is not an echo.
+    if before.is_empty() || before == after || body.trim().is_empty() {
+        return false;
+    }
+    let count = |rows: &[Turn]| rows.iter()
+        .filter(|r| r.role == "user" && r.text.trim() == body.trim()).count();
+    if count(after) != count(before) + 1 {
+        return false;
+    }
+    let mut overlaps = (1..=before.len().min(after.len()))
+        .filter(|&n| before[before.len()-n..] == after[..n]);
+    let overlap = overlaps.next();
+    if overlaps.next().is_some() {
+        return false;
+    }
+    let boundary = if overlap == Some(before.len()) {
+        before.len()
+    } else if after.len() > before.len() {
+        let mut expanded = after.windows(before.len()).enumerate()
+            .filter(|(_, w)| *w == before);
+        if let Some((i, _)) = expanded.next() {
+            if overlap.is_some() || expanded.next().is_some() {
+                return false;
+            }
+            i + before.len()
+        } else if let Some(n) = overlap {
+            n
+        } else {
+            return false;
+        }
+    } else if let Some(n) = overlap {
+        n
+    } else {
+        return false;
+    };
+    // Exactly one new user turn, with the exact transmitted body.
+    let mut users = after[boundary..].iter().filter(|r| r.role == "user");
+    users.next().is_some_and(|r| r.text == body) && users.next().is_none()
+}
+
+// Real AX integration: reuses the proven native workers (bridge-ax for
+// session read, bridge-gpt-send for guarded send + echo) via stdin/stdout
+// JSON, same protocol as the 1.0 PM. Identity = bundle id + non-empty
+// session rows; send requires Idle, empty draft (enforced by sender),
+// receipt sent+echo_confirmed, then fresh_echo re-read confirmation.
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+#[derive(Debug, Clone)]
+pub struct GptAdapter {
+    pub ax_bin: PathBuf,
+    pub sender_bin: PathBuf,
+    pub bundle_id: String,
+}
+/// Bounded subprocess (D05): on timeout the whole process group
+/// is killed and reaped, never just the waiting future.
+/// Worker result with stdout/stderr kept separate. Sender callers
+/// only ever see stdout bytes (original protocol, parse_35/exit16
+/// JSON untouched); only the Reader uses stderr (ax_exit12 diag).
+struct WorkerOut { stdout: String, stderr: String, code: Option<i32> }
+fn run_worker(
+    bin: &PathBuf,
+    bundle: &str,
+    input: &str,
+    timeout_secs: u64,
+) -> Result<String, AdapterError> {
+    // Original Sender protocol: WorkerFailed carries stdout only.
+    match run_worker_split(bin, bundle, input, timeout_secs) {
+        Ok(o) if o.code == Some(0) => Ok(o.stdout),
+        Ok(o) => Err(AdapterError::WorkerFailed(o.code.unwrap_or(-1), o.stdout)),
+        // Sender protocol unchanged: timeout folds to Unknown.
+        Err(AdapterError::Timeout) => Err(AdapterError::Unknown),
+        Err(e) => Err(e),
+    }
+}
+fn run_worker_split(
+    bin: &PathBuf,
+    bundle: &str,
+    input: &str,
+    timeout_secs: u64,
+) -> Result<WorkerOut, AdapterError> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    let mut child = Command::new(bin)
+        .env("BRIDGE_GPT_BUNDLE_ID", bundle)
+        .env(
+            "PM_PAUSE_FILE",
+            std::env::var("PM_PAUSE_FILE").unwrap_or_default(),
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .map_err(|_| AdapterError::Unknown)?;
+    let pid = child.id();
+    if let Some(mut stdin) = child.stdin.take() {
+        let input = input.to_string();
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(input.as_bytes());
+        });
+    }
+    let mut stdout = child.stdout.take().ok_or(AdapterError::Unknown)?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = String::new();
+        let _ = stdout.read_to_string(&mut buf);
+        let _ = tx.send(buf);
+    });
+    // 0116: capture stderr (ax_exit12 diagnostic) so exit12 can be
+    // classified busy-only vs real failure; re-emitted to the log.
+    let mut stderr = child.stderr.take().ok_or(AdapterError::Unknown)?;
+    let (etx, erx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = String::new();
+        let _ = stderr.read_to_string(&mut buf);
+        let _ = etx.send(buf);
+    });
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = Command::new("kill")
+                    .args(["-KILL", &format!("-{pid}")])
+                    .status();
+                let _ = child.kill();
+                let _ = child.wait();
+                // Executed worker overran its deadline: real timeout.
+                return Err(AdapterError::Timeout);
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Err(_) => {
+                let _ = Command::new("kill")
+                    .args(["-KILL", &format!("-{pid}")])
+                    .status();
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(AdapterError::Unknown);
+            }
+        }
+    };
+    // Total budget is the single deadline: recompute remaining
+    // before each wait, never reuse a stale remaining for stderr.
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining.is_zero() { return Err(AdapterError::Timeout); }
+    let text = rx.recv_timeout(remaining).map_err(|_| AdapterError::Timeout)?;
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    // stderr is diagnostic only: if no budget remains, drop it
+    // rather than failing the worker or exceeding the deadline.
+    let err_text = if remaining.is_zero() { String::new() }
+        else { erx.recv_timeout(remaining).unwrap_or_default() };
+    if !err_text.is_empty() {
+        eprint!("{err_text}");
+    }
+    Ok(WorkerOut { stdout: text, stderr: err_text, code: status.code() })
+}
+/// D07 own-write proof: persisted by Runtime, re-verified on recovery.
+/// Body text equality alone is never ownership.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecoverProof {
+    pub session: String,
+    pub message_id: String,
+    pub fingerprint: String,
+    pub reason: String,
+}
+pub fn body_fingerprint(body: &str) -> String {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    body.len().hash(&mut h);
+    body.hash(&mut h);
+    format!("{:016x}", h.finish())
+}
+/// 0115: sender-persisted ownership proof, written only after
+/// AXValue + same-session exact readback, before press. Valid only
+/// with wrote+readback, non-empty session, exact message id, and
+/// (when the caller knows it) exact body fingerprint. Runtime
+/// load() passes fingerprint=None (body not yet fetched); the
+/// adopted fingerprint is then bound against the real body in
+/// deliver_one before any press.
+pub fn read_proof_file(path: &Path, message_id: &str,
+                       fingerprint: Option<&str>) -> Option<RecoverProof> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    if v["wrote"].as_bool() != Some(true)
+        || v["readback"].as_bool() != Some(true) {
+        return None;
+    }
+    let session = v["session"].as_str().filter(|s| !s.is_empty())?;
+    if v["message_id"].as_str() != Some(message_id) {
+        return None;
+    }
+    let fp = v["fingerprint"].as_str().filter(|s| !s.is_empty())?;
+    if fingerprint.is_some_and(|f| f != fp) {
+        return None;
+    }
+    Some(RecoverProof {
+        session: session.into(),
+        message_id: message_id.into(),
+        fingerprint: fp.into(),
+        reason: "proof_file".into(),
+    })
+}
+/// Exit 35 is trusted only with a structured proof bound to this
+/// exact message id + body fingerprint + session. Anything else
+/// returns None (caller maps to Unknown, never Wait).
+pub fn parse_35(out: &str, body: &str, message_id: &str) -> Option<SendOutcome> {
+    let v: serde_json::Value = serde_json::from_str(out).ok()?;
+    let session = v["session"].as_str().filter(|s| !s.is_empty())?;
+    if v["message_id"].as_str() != Some(message_id)
+        || v["fingerprint"].as_str() != Some(body_fingerprint(body).as_str()) {
+        return None;
+    }
+    match v["kind"].as_str()? {
+        "prepress_zero_press" => {
+            let reason = v["reason"].as_str()?;
+            if v["submission_not_invoked"].as_bool() == Some(true)
+                && v["presses"].as_u64() == Some(0)
+                && v["wrote"].as_bool() == Some(true)
+                && matches!(reason, "prepress_timeout" | "window_changed") {
+                Some(SendOutcome::Recoverable(RecoverProof {
+                    session: session.into(),
+                    message_id: message_id.into(),
+                    fingerprint: body_fingerprint(body),
+                    reason: reason.into(),
+                }))
+            } else { None }
+        }
+        "submit_not_taken" => {
+            if v["draft_intact"].as_bool() == Some(true)
+                && v["fresh"].as_bool() == Some(true)
+                && v["presses"].as_u64().is_some_and(|p| p <= 3) {
+                // Trusted 35 + own-write evidence retains recovery
+                // state; without it plain Wait (never press a
+                // same-text draft lacking recover_proof).
+                if v["wrote"].as_bool() == Some(true) {
+                    Some(SendOutcome::Recoverable(RecoverProof {
+                        session: session.into(),
+                        message_id: message_id.into(),
+                        fingerprint: body_fingerprint(body),
+                        reason: "submit_not_taken".into(),
+                    }))
+                } else {
+                    Some(SendOutcome::Failed("submit_not_taken".into()))
+                }
+            } else { None }
+        }
+        _ => None,
+    }
+}
+#[derive(Debug, PartialEq)]
+pub enum SendOutcome {
+    Delivered(String),
+    Unknown(String),
+    Failed(String),
+    Recoverable(RecoverProof),
+}
+/// Parse one AX scan into (session, turns) atomically.
+/// Fail-closed: absent session -> None, never confirms.
+pub fn parse_snapshot(raw: &str) -> Option<(Option<String>, Vec<Turn>)> {
+    let v: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let pick = |x: &serde_json::Value| x["session"].as_str()
+        .filter(|s| !s.is_empty()).map(str::to_owned);
+    let rows = v.as_array().cloned()
+        .or_else(|| v["rows"].as_array().cloned())?;
+    if rows.is_empty() { return None; }
+    // Mixed/conflicting sessions in one scan (top-level vs row-level,
+    // or row vs row): identity ambiguous, fail closed.
+    let mut seen = std::collections::HashSet::new();
+    if let Some(x) = pick(&v) { seen.insert(x); }
+    for r in &rows { if let Some(x) = pick(r) { seen.insert(x); } }
+    let session = if seen.len() == 1 { seen.into_iter().next() } else { None };
+    Some((session, rows.iter().map(|r| Turn {
+        role: r["role"].as_str().unwrap_or_default().into(),
+        text: r["text"].as_str().unwrap_or_default().into(),
+    }).collect()))
+}
+/// Recoverable fresh_echo: session and turns MUST come from the
+/// same scan (parse_snapshot pair). Cross-session echo never ACKs.
+pub fn reconcile_confirm(proof_session: &str, scan: &(Option<String>, Vec<Turn>),
+                         before: &[Turn], body: &str) -> bool {
+    scan.0.as_deref() == Some(proof_session)
+        && confirm_delivery(before, &scan.1, body)
+}
+/// 0115 disposal receipt: only the sender's verified clear
+/// outcomes count; anything else is not disposal.
+/// 0115 (8137181285) disposal outcome. Retry = busy/read failure/
+/// foreign draft/worker error: caller retains intent+proof and
+/// retries next patrol; never press, never release the head.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ClearOutcome { Cleared, Delivered, Retry }
+pub fn parse_clear_receipt(raw: &str) -> bool {
+    let v: serde_json::Value = serde_json::from_str(raw).unwrap_or_default();
+    v["sent"].as_bool() == Some(true)
+        && matches!(v["ledger_echo_proof"].as_str(),
+                    Some("cleared" | "already_clear"))
+}
+pub fn classify(echo: bool, strong: bool, reread: bool, proof: String) -> SendOutcome {
+    if echo && (strong || reread) {
+        SendOutcome::Delivered(proof)
+    } else if echo {
+        SendOutcome::Unknown(proof)
+    } else {
+        SendOutcome::Unknown("no_echo".into())
+    }
+}
+impl GptAdapter {
+    pub fn from_env() -> Self {
+        let dir = std::env::var("BRIDGE_AX_BIN_DIR").unwrap_or_default();
+        Self {
+            ax_bin: PathBuf::from(&dir).join("bridge-ax"),
+            sender_bin: PathBuf::from(&dir).join("bridge-gpt-send"),
+            bundle_id: std::env::var("BRIDGE_GPT_BUNDLE_ID")
+                .unwrap_or_else(|_| "com.openai.codex".into()),
+        }
+    }
+    /// Exception reread: with a recover proof, session+history
+    /// must come from ONE scan matching proof.session (cross-session
+    /// echo never Delivered/ACK); without proof, legacy reread.
+    fn reread_confirmed(&self, before: &[Turn], body: &str,
+                        proof: Option<&RecoverProof>) -> bool {
+        match proof {
+            Some(p) => self.read_snapshot()
+                .map(|sc| reconcile_confirm(&p.session, &sc, before, body))
+                .unwrap_or(false),
+            None => self.read_session()
+                .map(|a| confirm_delivery(before, &a, body))
+                .unwrap_or(false),
+        }
+    }
+    /// Single AX scan: session identity AND history from the
+    /// same snapshot. fresh_echo confirmation must use this pair,
+    /// never session from one read + turns from another (a session
+    /// switch between reads could false-confirm and ACK).
+    pub fn read_snapshot(&self) -> Result<(Option<String>, Vec<Turn>), AdapterError> {
+        if self.bundle_id.split('.').count() < 2 {
+            return Err(AdapterError::Unknown);
+        }
+        let raw = run_worker(&self.ax_bin, &self.bundle_id, "{}", 5)?;
+        parse_snapshot(&raw).ok_or(AdapterError::Unknown)
+    }
+    pub fn read_session(&self) -> Result<Vec<Turn>, AdapterError> {
+        Ok(self.read_snapshot()?.1)
+    }
+    /// Reader-only path: stderr captured separately for exit12
+    /// classification; stdout protocol unchanged.
+    pub fn read_session_classified(&self) -> Result<Vec<Turn>, ReadOutcome> {
+        if self.bundle_id.split('.').count() < 2 {
+            return Err(ReadOutcome::Unknown("bad_bundle".into()));
+        }
+        match run_worker_split(&self.ax_bin, &self.bundle_id, "{}", 5) {
+            Ok(o) if o.code == Some(0) => parse_snapshot(&o.stdout)
+                .map(|s| s.1)
+                // Ran and exited 0 but no valid snapshot: clear
+                // failure, never swallowed as unknown.
+                .ok_or_else(|| ReadOutcome::Failure("parse_failed".into())),
+            Ok(o) => Err(Self::classify_read(
+                &AdapterError::WorkerFailed(o.code.unwrap_or(-1), o.stdout),
+                &o.stderr)),
+            Err(e) => Err(Self::classify_read(&e, "")),
+        }
+    }
+    /// 0116 observation-only classification of a patrol read result:
+    /// "busy" only when exit12's diagnostic reasons are exactly
+    /// ["busy"]; every other failure carries its real reason code.
+    /// Never treats composite exit12 as Busy by default.
+    pub fn classify_read(err: &AdapterError, stderr: &str) -> ReadOutcome {
+        match err {
+            AdapterError::Busy => ReadOutcome::Busy,
+            AdapterError::WorkerFailed(12, _) => {
+                let reasons = stderr
+                    .lines()
+                    .find_map(|l| l.strip_prefix("ax_exit12 "))
+                    .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
+                    .and_then(|v| {
+                        v["reasons"].as_array().map(|a| {
+                            a.iter()
+                                .filter_map(|r| r.as_str().map(str::to_string))
+                                .collect::<Vec<_>>()
+                        })
+                    });
+                match reasons.as_deref() {
+                    // Pure busy with complete evidence only.
+                    Some([r]) if r == "busy" => ReadOutcome::Busy,
+                    Some(rs) if !rs.is_empty()
+                        && rs.iter().all(|r| r != "busy") =>
+                        ReadOutcome::Failure(rs.join("_")),
+                    // Composite incl. busy, or missing/garbled
+                    // diagnostic: unknown, never a real failure.
+                    _ => ReadOutcome::Unknown("exit12_unknown".into()),
+                }
+            }
+            AdapterError::WorkerFailed(code, _) => match code {
+                10 => ReadOutcome::Failure("ax_unauthorized".into()),
+                11 => ReadOutcome::Failure("no_window".into()),
+                13 => ReadOutcome::Failure("rows_empty".into()),
+                17 => ReadOutcome::Failure("invalid_request".into()),
+                18 => ReadOutcome::Failure("no_app".into()),
+                19 => ReadOutcome::Failure("app_not_unique".into()),
+                23 => ReadOutcome::Failure("window_changed".into()),
+                // Executed worker exited nonzero: clear failure.
+                c => ReadOutcome::Failure(format!("worker_failed_{c}")),
+            },
+            // Executed read exceeded deadline: one real failure.
+            // Later pending cycles do not re-count (runtime).
+            AdapterError::Timeout =>
+                ReadOutcome::Failure("read_timeout".into()),
+            AdapterError::Unknown => ReadOutcome::Unknown("read_unknown".into()),
+            other => ReadOutcome::Unknown(
+                format!("{other}").replace(' ', "_")),
+        }
+    }
+    pub fn read_outcome(err: &AdapterError) -> String {
+        match Self::classify_read(err, "") {
+            ReadOutcome::Busy => "busy".into(),
+            ReadOutcome::Failure(r) => r,
+            ReadOutcome::Unknown(r) => r,
+        }
+    }
+    /// before is the persisted intent snapshot from Runtime; a
+    /// historical same body neither blocks a legal new send nor
+    /// proves delivery (confirm_delivery counts the increase).
+    pub fn send(&self, body: &str, before: &[Turn]) -> SendOutcome {
+        self.send_recover(body, before, "", None)
+    }
+    pub fn send_recover(&self, body: &str, before: &[Turn], message_id: &str,
+                        recover_proof: Option<&RecoverProof>) -> SendOutcome {
+        self.send_recover_proof(body, before, message_id, recover_proof, None)
+    }
+    /// 0115 (8137092198) exhausted-retry disposal: ask the sender to clear a
+    /// proof-bound own draft (fresh exact-draft/history/echo
+    /// evidence inside the sender; foreign draft untouched).
+    /// Cleared only on verified cleared/already_clear receipt
+    /// with no delivery reread; Delivered if the reread confirms
+    /// fresh echo; every failure (busy Err12, scan/read failure,
+    /// foreign draft, bad receipt, worker error) is Retry.
+    pub fn clear_own_draft(&self, body: &str, before: &[Turn],
+                           message_id: &str, proof: &RecoverProof)
+                           -> ClearOutcome {
+        let req = serde_json::json!({"send": body, "message_id": message_id,
+            "clear_own_draft": true,
+            "recover_proof": {"session": proof.session,
+                "message_id": proof.message_id,
+                "fingerprint": proof.fingerprint},
+            "before": before.iter().map(|t| serde_json::json!(
+                {"role": t.role, "text": t.text})).collect::<Vec<_>>()});
+        match run_worker(&self.sender_bin, &self.bundle_id, &req.to_string(), 22) {
+            Ok(raw) if parse_clear_receipt(&raw) => {
+                if self.reread_confirmed(before, body, Some(proof)) {
+                    ClearOutcome::Delivered
+                } else {
+                    ClearOutcome::Cleared
+                }
+            }
+            _ => ClearOutcome::Retry,
+        }
+    }
+    /// 0115 variant: proof_file is where the sender persists
+    /// ownership proof after write+readback, before press. On
+    /// Unknown outcomes (16 / unproven 35 / worker uncertain) after
+    /// a reread that does not confirm delivery, a valid proof file
+    /// converts the outcome to Recoverable, never blind Parked.
+    pub fn send_recover_proof(&self, body: &str, before: &[Turn],
+                              message_id: &str,
+                              recover_proof: Option<&RecoverProof>,
+                              proof_file: Option<&Path>) -> SendOutcome {
+        let req = serde_json::json!({"send": body, "message_id": message_id,
+            "proof_file": proof_file.map(|p| p.to_string_lossy().into_owned()),
+            "recover_proof": recover_proof.map(|p| serde_json::json!({
+                "session": p.session, "message_id": p.message_id,
+                "fingerprint": p.fingerprint})), "before": before.iter().map(|t| serde_json::json!({"role": t.role, "text": t.text})).collect::<Vec<_>>()});
+        let proof_recoverable = || proof_file.and_then(|p|
+            read_proof_file(p, message_id, Some(&body_fingerprint(body))));
+        // 8137241898: bind proof session BEFORE any fresh_echo
+        // confirmation. A normal send has recover_proof=None, but
+        // the sender may have persisted proof (session+id+fp)
+        // during the worker run; reread must reconcile only in
+        // that session, never sessionless patrol/history confirm.
+        let bound_proof = || recover_proof.cloned()
+            .or_else(|| proof_recoverable());
+        match run_worker(&self.sender_bin, &self.bundle_id, &req.to_string(), 22) {
+            Ok(raw) => {
+                let receipt: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
+                let proof = receipt["ledger_echo_proof"]
+                    .as_str()
+                    .unwrap_or("none")
+                    .to_string();
+                let strong = receipt["ledger_fresh_echo"].as_bool() == Some(true)
+                    && matches!(proof.as_str(), "full_history" | "unique_user_tail");
+                let bound = bound_proof();
+                let reread = self.reread_confirmed(before, body, bound.as_ref());
+                let outcome = classify(
+                    receipt["sent"].as_bool() == Some(true)
+                        && receipt["echo_confirmed"].as_bool() == Some(true),
+                    strong,
+                    reread,
+                    proof,
+                );
+                // 0115 runtime proof recovery: weak/no-echo receipt
+                // Unknown with a valid sender proof file and no
+                // reread confirmation -> Recoverable in-process,
+                // never Parked awaiting restart.
+                match outcome {
+                    SendOutcome::Unknown(_) if !reread => {
+                        match proof_recoverable() {
+                            Some(p) => SendOutcome::Recoverable(p),
+                            None => outcome,
+                        }
+                    }
+                    other => other,
+                }
+            }
+            Err(AdapterError::WorkerFailed(35, out)) => {
+                // No trusted proof -> Unknown (reconcile only), never Wait.
+                parse_35(&out, body, message_id).unwrap_or_else(|| {
+                    let bound = bound_proof();
+                    if self.reread_confirmed(before, body, bound.as_ref()) {
+                        SendOutcome::Delivered("reread".into())
+                    } else if let Some(proof) = bound {
+                        SendOutcome::Recoverable(proof)
+                    } else {
+                        SendOutcome::Unknown("unproven_35".into())
+                    }
+                })
+            }
+            Err(AdapterError::WorkerFailed(code, _))
+                if matches!(code, 12 | 17 | 30 | 31 | 32 | 33 | 34) =>
+            {
+                SendOutcome::Failed(format!("prewrite_code={code}"))
+            }
+            Err(e) => {
+                let bound = bound_proof();
+                if self.reread_confirmed(before, body, bound.as_ref()) {
+                    SendOutcome::Delivered("reread".into())
+                } else if let Some(proof) = bound {
+                    // 16 / worker uncertain + valid proof file.
+                    SendOutcome::Recoverable(proof)
+                } else {
+                    if let AdapterError::WorkerFailed(16, out) = e {
+                        let v: serde_json::Value = serde_json::from_str(&out).unwrap_or_default();
+                        let reason = match v["postwrite_check"].as_str() {
+                            Some(s @ ("input_failed" | "pause_lost" | "prepress_timeout" | "history_changed" | "readback_mismatch" | "window_changed" | "echo_missing" | "press_uncertain")) => s,
+                            _ => "postwrite_uncertain",
+                        };
+                        SendOutcome::Unknown(reason.into())
+                    } else {
+                        SendOutcome::Unknown("worker_uncertain".into())
+                    }
+                }
+            }
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn worker_stderr_never_pollutes_sender_stdout() {
+        // exit35/exit16 with non-empty stderr: stdout JSON intact.
+        for code in [35, 16] {
+            let path = std::env::temp_dir().join(format!(
+                "bridge2-worker-{}-{code}.sh", std::process::id()));
+            std::fs::write(&path, format!(
+                "#!/bin/sh\necho '{{\"kind\":\"x\"}}'\necho diag >&2\nexit {code}\n")).unwrap();
+            #[cfg(unix)] { use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path,
+                    std::fs::Permissions::from_mode(0o755)).unwrap(); }
+            match run_worker(&path, "com.example.app", "{}", 5) {
+                Err(AdapterError::WorkerFailed(c, out)) => {
+                    assert_eq!(c, code);
+                    assert!(serde_json::from_str::<serde_json::Value>(
+                        out.trim()).is_ok(), "stdout polluted: {out}");
+                    assert!(!out.contains("diag"));
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+            let _ = std::fs::remove_file(&path);
+        }
+        // Real worker timeout stays within budget (+kill slack).
+        let path = std::env::temp_dir().join(format!(
+            "bridge2-worker-{}-slow.sh", std::process::id()));
+        std::fs::write(&path, "#!/bin/sh\nsleep 5\n").unwrap();
+        #[cfg(unix)] { use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path,
+                std::fs::Permissions::from_mode(0o755)).unwrap(); }
+        let t = std::time::Instant::now();
+        assert_eq!(run_worker(&path, "com.example.app", "{}", 1),
+                   Err(AdapterError::Unknown));
+        assert!(t.elapsed() < std::time::Duration::from_secs(3));
+        let _ = std::fs::remove_file(&path);
+    }
+    #[test]
+    fn read_classification_busy_failure_unknown() {
+        let e12 = AdapterError::WorkerFailed(12, String::new());
+        let diag = |rs: &str| format!(
+            "ax_exit12 {{\"reasons\":[{rs}]}}\n");
+        assert_eq!(GptAdapter::classify_read(&e12, &diag("\"busy\"")),
+                   ReadOutcome::Busy);
+        assert_eq!(GptAdapter::classify_read(&e12, &diag("\"broken\"")),
+                   ReadOutcome::Failure("broken".into()));
+        // Composite incl. busy / missing / garbled: unknown.
+        assert!(matches!(GptAdapter::classify_read(
+            &e12, &diag("\"busy\",\"broken\"")), ReadOutcome::Unknown(_)));
+        assert!(matches!(GptAdapter::classify_read(&e12, ""),
+                   ReadOutcome::Unknown(_)));
+        assert!(matches!(GptAdapter::classify_read(&e12, "garbage"),
+                   ReadOutcome::Unknown(_)));
+        assert!(matches!(GptAdapter::classify_read(
+            &AdapterError::Unknown, ""), ReadOutcome::Unknown(_)));
+        assert_eq!(GptAdapter::classify_read(
+            &AdapterError::WorkerFailed(11, String::new()), ""),
+            ReadOutcome::Failure("no_window".into()));
+        // Executed-read timeout is one real failure; unlisted
+        // nonzero worker exit is a clear failure too.
+        assert_eq!(GptAdapter::classify_read(
+            &AdapterError::Timeout, ""),
+            ReadOutcome::Failure("read_timeout".into()));
+        assert_eq!(GptAdapter::classify_read(
+            &AdapterError::WorkerFailed(99, String::new()), ""),
+            ReadOutcome::Failure("worker_failed_99".into()));
+        // Exit 0 with no valid snapshot: parse failure, not unknown.
+        let path = std::env::temp_dir().join(format!(
+            "bridge2-reader-{}-garbage.sh", std::process::id()));
+        std::fs::write(&path, "#!/bin/sh\necho garbage\n").unwrap();
+        #[cfg(unix)] { use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path,
+                std::fs::Permissions::from_mode(0o755)).unwrap(); }
+        let ad = GptAdapter { ax_bin: path.clone(),
+            sender_bin: path.clone(), bundle_id: "com.example.app".into() };
+        assert_eq!(ad.read_session_classified(),
+            Err(ReadOutcome::Failure("parse_failed".into())));
+        let _ = std::fs::remove_file(&path);
+    }
+    #[test]
+    fn frames() {
+        assert_eq!(
+            parse_frames("BRIDGE-BEGIN-MUSE\nhi\nBRIDGE-END-MUSE", "MUSE"),
+            vec!["hi"]
+        );
+        assert!(parse_frames("BRIDGE-BEGIN-GPT\nhi\nBRIDGE-END-GPT", "MUSE").is_empty());
+    }
+    #[test]
+    fn send_checks() {
+        assert_eq!(
+            check_send(AdapterState::Busy, "", "x", "x"),
+            Err(AdapterError::Busy)
+        );
+        assert!(check_send(AdapterState::Idle, "", "x", "x").is_ok());
+    }
+    #[test]
+    fn tri_state() {
+        assert_eq!(
+            classify(true, true, false, "full_history".into()),
+            SendOutcome::Delivered("full_history".into())
+        );
+        assert_eq!(
+            classify(true, false, false, "weak_native".into()),
+            SendOutcome::Unknown("weak_native".into())
+        );
+        assert_eq!(
+            classify(true, false, true, "weak_native".into()),
+            SendOutcome::Delivered("weak_native".into())
+        );
+    }
+    #[test]
+    fn parse_35_requires_trusted_proof() {
+        let fp = body_fingerprint("msg");
+        let ok = format!(r#"{{"kind":"prepress_zero_press","submission_not_invoked":true,"presses":0,"wrote":true,"reason":"prepress_timeout","session":"s","message_id":"gpt:7","fingerprint":"{fp}"}}"#);
+        assert!(matches!(parse_35(&ok, "msg", "gpt:7"),
+            Some(SendOutcome::Recoverable(_))));
+        // Same text, wrong message id / fingerprint / no proof: untrusted.
+        assert!(parse_35(&ok, "msg", "gpt:8").is_none());
+        assert!(parse_35(&ok, "other", "gpt:7").is_none());
+        assert!(parse_35(r#"{"postwrite_check":"submit_not_taken","presses":0}"#,
+            "msg", "gpt:7").is_none());
+        let taken = format!(r#"{{"kind":"submit_not_taken","draft_intact":true,"fresh":true,"presses":1,"wrote":true,"session":"s","message_id":"gpt:7","fingerprint":"{fp}"}}"#);
+        assert!(matches!(parse_35(&taken, "msg", "gpt:7"),
+            Some(SendOutcome::Recoverable(_))));
+        let taken_unproven = format!(r#"{{"kind":"submit_not_taken","draft_intact":true,"fresh":true,"presses":1,"session":"s","message_id":"gpt:7","fingerprint":"{fp}"}}"#);
+        assert_eq!(parse_35(&taken_unproven, "msg", "gpt:7"),
+            Some(SendOutcome::Failed("submit_not_taken".into())));
+        // 8137241898: draft_intact_unknown kind removed; even a
+        // fresh-marked intact observation is untrusted. Ownership
+        // comes only from the persisted proof file.
+        let intact = format!(r#"{{"kind":"draft_intact_unknown","draft_intact":true,"fresh":true,"presses":1,"wrote":true,"session":"s","message_id":"gpt:7","fingerprint":"{fp}"}}"#);
+        assert!(parse_35(&intact, "msg", "gpt:7").is_none());
+        let stale = format!(r#"{{"kind":"draft_intact_unknown","draft_intact":true,"fresh":false,"presses":1,"wrote":true,"session":"s","message_id":"gpt:7","fingerprint":"{fp}"}}"#);
+        assert!(parse_35(&stale, "msg", "gpt:7").is_none());
+        assert!(parse_35(&intact, "msg", "gpt:8").is_none());
+        let intact_zero = format!(r#"{{"kind":"draft_intact_unknown","draft_intact":true,"fresh":true,"presses":0,"wrote":true,"session":"s","message_id":"gpt:7","fingerprint":"{fp}"}}"#);
+        assert!(parse_35(&intact_zero, "msg", "gpt:7").is_none());
+    }
+    #[test]
+    fn clear_receipt_validation() {
+        assert!(parse_clear_receipt(
+            r#"{"sent":true,"ledger_echo_proof":"cleared"}"#));
+        assert!(parse_clear_receipt(
+            r#"{"sent":true,"ledger_echo_proof":"already_clear"}"#));
+        assert!(!parse_clear_receipt(
+            r#"{"sent":true,"ledger_echo_proof":"full_history"}"#));
+        assert!(!parse_clear_receipt(r#"{"sent":false}"#));
+        assert!(!parse_clear_receipt("garbage"));
+    }
+    #[test]
+    fn proof_file_validation() {
+        let fp = body_fingerprint("msg");
+        let path = std::env::temp_dir().join(format!(
+            "bridge2-proof-{}-adapter.json", std::process::id()));
+        let write = |session: &str, wrote: bool, readback: bool| {
+            std::fs::write(&path, format!(
+                r#"{{"session":"{session}","message_id":"gpt:7","fingerprint":"{fp}","wrote":{wrote},"readback":{readback}}}"#)
+            ).unwrap();
+        };
+        write("s", true, true);
+        let proof = read_proof_file(&path, "gpt:7", Some(&fp)).unwrap();
+        assert_eq!((proof.session.as_str(), proof.message_id.as_str(),
+                    proof.fingerprint.as_str()), ("s", "gpt:7", fp.as_str()));
+        // Fingerprint unknown at runtime load: adopted, bound later.
+        assert!(read_proof_file(&path, "gpt:7", None).is_some());
+        // Exact id + fingerprint binding.
+        assert!(read_proof_file(&path, "gpt:8", Some(&fp)).is_none());
+        assert!(read_proof_file(&path, "gpt:7",
+            Some(&body_fingerprint("other"))).is_none());
+        // wrote/readback/session are all required.
+        write("s", false, true);
+        assert!(read_proof_file(&path, "gpt:7", Some(&fp)).is_none());
+        write("s", true, false);
+        assert!(read_proof_file(&path, "gpt:7", Some(&fp)).is_none());
+        write("", true, true);
+        assert!(read_proof_file(&path, "gpt:7", Some(&fp)).is_none());
+        let _ = std::fs::remove_file(&path);
+        assert!(read_proof_file(&path, "gpt:7", Some(&fp)).is_none());
+    }
+    #[test]
+    fn same_scan_session_and_history_no_cross_session_ack() {
+        let before = vec![Turn{role:"user".into(),text:"hi".into()}];
+        // Echo present but in a DIFFERENT session: no confirm/ACK.
+        let other = parse_snapshot(r#"[{"session":"other","role":"user","text":"hi"},{"session":"other","role":"user","text":"msg"}]"#).unwrap();
+        assert!(!reconcile_confirm("s", &other, &before, "msg"));
+        // Same session, same scan: confirms.
+        let same = parse_snapshot(r#"[{"session":"s","role":"user","text":"hi"},{"session":"s","role":"user","text":"msg"}]"#).unwrap();
+        assert!(reconcile_confirm("s", &same, &before, "msg"));
+        // Object form, session+rows together.
+        let obj = parse_snapshot(r#"{"session":"s","rows":[{"role":"user","text":"hi"},{"role":"user","text":"msg"}]}"#).unwrap();
+        assert!(reconcile_confirm("s", &obj, &before, "msg"));
+        // No session / mixed sessions / garbage: fail closed.
+        // Reader cli_read contract: {"session":..,"rows":[..]} (ax.m).
+        // Empty session (title unreadable) stays fail-closed None.
+        let empty = parse_snapshot(r#"{"session":"","rows":[{"role":"user","text":"hi"}]}"#).unwrap();
+        assert_eq!(empty.0, None);
+        assert_eq!(empty.1.len(), 1);
+        let none = parse_snapshot(r#"[{"role":"user","text":"hi"},{"role":"user","text":"msg"}]"#).unwrap();
+        assert!(!reconcile_confirm("s", &none, &before, "msg"));
+        let mixed = parse_snapshot(r#"[{"session":"s","role":"user","text":"hi"},{"session":"x","role":"user","text":"msg"}]"#).unwrap();
+        assert!(!reconcile_confirm("s", &mixed, &before, "msg"));
+        // Top-level vs row-level session conflict: fail closed either way.
+        let conflict = parse_snapshot(r#"{"session":"s","rows":[{"session":"x","role":"user","text":"hi"},{"session":"x","role":"user","text":"msg"}]}"#).unwrap();
+        assert_eq!(conflict.0, None);
+        assert!(!reconcile_confirm("s", &conflict, &before, "msg"));
+        assert!(!reconcile_confirm("x", &conflict, &before, "msg"));
+        // Top-level agreeing with row-level still confirms.
+        let agree = parse_snapshot(r#"{"session":"s","rows":[{"session":"s","role":"user","text":"hi"},{"session":"s","role":"user","text":"msg"}]}"#).unwrap();
+        assert!(reconcile_confirm("s", &agree, &before, "msg"));
+        assert!(parse_snapshot("not json").is_none());
+        assert!(parse_snapshot("[]").is_none());
+    }
+    #[test]
+    fn historical_same_body_not_delivered() {
+        let t = vec![Turn {
+            role: "user".into(),
+            text: "same".into(),
+        }];
+        assert!(!confirm_delivery(&t, &t, "same"));
+    }
+    #[test]
+    fn containing_not_delivered() {
+        let b = vec![];
+        let a = vec![Turn {
+            role: "user".into(),
+            text: "prefix hi suffix".into(),
+        }];
+        assert!(!confirm_delivery(&b, &a, "hi"));
+    }
+    #[test]
+    fn echo() {
+        let b = vec![Turn { role: "assistant".into(), text: "ready".into() }];
+        let mut a = b.clone();
+        a.push(Turn { role: "user".into(), text: "hi".into() });
+        assert!(confirm_delivery(&b, &a, "hi"));
+        assert!(!confirm_delivery(&[], &a, "hi"));
+        assert!(!confirm_delivery(&a, &a, "hi"));
+        let unrelated = vec![Turn { role: "user".into(), text: "hi".into() }];
+        assert!(!confirm_delivery(&b, &unrelated, "hi"));
+    }
+}

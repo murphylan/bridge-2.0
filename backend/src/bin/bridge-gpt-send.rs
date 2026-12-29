@@ -1,5 +1,5 @@
 //! Bridge 2.0 GPT sender: bounded worker, 8s prepress rescan recovery (3.9.6).
-use bridge_backend::gpt_adapter::{body_fingerprint, confirm_delivery, submit_not_taken_receipt, Turn as Row};
+use bridge_backend::gpt_adapter::{body_fingerprint, confirm_delivery, history_continuous, submit_not_taken_receipt, Turn as Row};
 use serde::Deserialize;
 use serde_json::json;
 use std::{fs, io::{self, Read, Write}, path::{Path, PathBuf}, time::{Duration, Instant}};
@@ -32,13 +32,6 @@ trait AxBackend {
     fn wait(&mut self, d: Duration) { std::thread::sleep(d); }
 }
 fn strip(s: &str) -> &str { s.trim() }
-fn history_continuous(before: &[Row], rows: &[Row]) -> bool {
-    let b = user_texts(before);
-    let r = user_texts(rows);
-    if b.is_empty() || r.is_empty() || r.len() > b.len()
-        || !b.ends_with(&r) { return false; }
-    b.windows(r.len()).filter(|w| *w == r.as_slice()).count() == 1
-}
 fn echo_count(rows: &[Row], m: &str) -> usize {
     rows.iter().filter(|r| r.role == "user" && strip(&r.text) == strip(m)).count()
 }
@@ -211,10 +204,10 @@ impl<B: AxBackend> Sender<B> {
         // including same-text (could be the user's own draft).
         // Same text alone never authorizes AXPress.
         if recover.is_none() && !strip(draft).is_empty() { return Err(draft_blocked("foreign_draft")); }
-        // Recovery: proof+exact draft verified above is the
-        // authority; history may have drifted since the attempt
-        // (last-5 window), suffix check would deadlock forever.
-        // Echo already increased: may be delivered, never press.
+        // Recheck after the Runtime-to-worker handoff, even for a matching draft.
+        if recover.is_some() && !history_continuous(before, &s.rows) {
+            return Err(draft_blocked("window_changed"));
+        }
         if recover.is_some()
             && echo_count(&s.rows, message) > echo_count(before, message) {
             return Err(draft_blocked("echo_suspected"));
@@ -249,7 +242,8 @@ impl<B: AxBackend> Sender<B> {
             if !self.backend.same_window(&initial.handle, &next.handle) || n.session != s.session {
                 continue; // temporary switch: never act outside original window/session
             }
-            if n.draft.as_deref() == Some(message) { eligible = true; }
+            if n.editors == 1 && n.draft.as_deref() == Some(message)
+                && self.backend.current_window(&next.handle) { eligible = true; }
             if user_texts(&n.rows) != user_texts(&s.rows) {
                 // 0115A §3.12A1/A3: judge evidence first. Exact
                 // own readback in same window/session persists
@@ -277,7 +271,6 @@ impl<B: AxBackend> Sender<B> {
             // Only a non-empty different draft is mismatch.
             // 0115A: trim equality never authorizes press/clear;
             // only byte-exact readback breaks the loop.
-            if n.draft.as_deref() == Some(message) { eligible = true; }
             if n.draft.as_deref().is_some_and(|d| !strip(d).is_empty() && d != message) {
                 return Err(postwrite("readback_mismatch"));
             }
@@ -890,12 +883,19 @@ mod tests {
         let proof=ProofIn{session:"s".into(),message_id:"gpt:7".into(),
             fingerprint:body_fingerprint("msg"),stage:"readback".into()};
         let drifted=vec![row("later"),row("reply")];
-        // Exact own draft + drifted history: recovery delivers.
-        let mut s=Sender{backend:Fake::new(vec![Ok(data("msg",drifted.clone())),
-            Ok(data("msg",drifted.clone())),
-            Ok(data("",vec![row("later"),row("reply"),row("msg")]))]),
+        // Runtime's prior scan may be obsolete by the time the worker starts.
+        for rows in [drifted.clone(), vec![row("hi"),row("B")], vec![]] {
+            let mut s=Sender{backend:Fake::new(vec![Ok(data("msg",rows.clone())),
+                Ok(data("msg",rows))]),pause:p.0.clone()};
+            assert_eq!(s.send_inner("msg",&before,"gpt:7",Some(&proof)),Err(34));
+            assert_eq!((s.backend.sets,s.backend.focuses,s.backend.presses),(0,0,0));
+        }
+        // A unique retained suffix remains usable after an old turn slides out.
+        let longer=vec![row("older"),row("hi")];
+        let mut s=Sender{backend:Fake::new(vec![Ok(data("msg",before.clone())),
+            Ok(data("msg",before.clone())),Ok(data("",vec![row("hi"),row("msg")]))]),
             pause:p.0.clone()};
-        assert!(s.send_inner("msg",&before,"gpt:7",Some(&proof)).is_ok());
+        assert!(s.send_inner("msg",&longer,"gpt:7",Some(&proof)).is_ok());
         assert_eq!((s.backend.sets,s.backend.presses),(0,1));
         // Echo already present + exact draft: never press.
         let echoed=vec![row("later"),row("msg")];

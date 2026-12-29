@@ -4,6 +4,23 @@ pub struct Turn {
     pub role: String,
     pub text: String,
 }
+/// One recovery rule for the scheduler and the final native press/clear scan.
+pub fn history_continuous(before: &[Turn], rows: &[Turn]) -> bool {
+    // Only unique continuous sliding window with NO new user
+    // input: current user texts must be a suffix of before's,
+    // occurring exactly once. New user B, no overlap, or
+    // ambiguity -> no press/clear (read-only reconcile).
+    let before_users: Vec<&str> = before.iter()
+        .filter(|r| r.role == "user").map(|r| r.text.as_str()).collect();
+    let rows_users: Vec<&str> = rows.iter()
+        .filter(|r| r.role == "user").map(|r| r.text.as_str()).collect();
+    // Anchorless on either side is never continuous.
+    if rows_users.is_empty() || before_users.is_empty() { return false; }
+    if rows_users.len() > before_users.len()
+        || !before_users.ends_with(&rows_users) { return false; }
+    before_users.windows(rows_users.len())
+        .filter(|w| *w == rows_users.as_slice()).count() == 1
+}
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum AdapterState {
     Idle,

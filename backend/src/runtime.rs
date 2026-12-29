@@ -133,6 +133,12 @@ fn classify_failed(reason: &str) -> FailedKind {
 fn recovery_ready(valid: bool, fresh: bool, last_changed_at_ms: u64, now: u64) -> bool {
     valid && fresh && now.saturating_sub(last_changed_at_ms) >= 5_000
 }
+// No scan or stale evidence must not keep the head alive past its deadline.
+// A verified draft at the retry limit can still enter safe disposal.
+fn recovery_evidence_expired(start: u64, now: u64, attempts: u32,
+                             continuous: bool, ready: bool) -> bool {
+    unknown_expired(start, now) && (!continuous || (!recovery_exhausted(attempts) && !ready))
+}
 fn recovery_exhausted(attempts: u32) -> bool {
     attempts >= RECOVERY_LIMIT
 }
@@ -141,34 +147,13 @@ fn echo_count(rows: &[Turn], body: &str) -> usize {
         .filter(|r| r.role == "user" && r.text.trim() == body.trim())
         .count()
 }
-/// 0115 fresh evidence before any recovery resubmit: ONE scan with
-/// session == proof.session. History drift (new turns since the
-/// attempt; both windows are last-5, so ends_with(before) becomes
-/// permanently false) must NOT block forever: the sender is the
-/// authority on the proof-bound exact own draft and echo increase.
-/// Only the unambiguous case is rejected here: history still ends
-/// with before yet echo count grew (already delivered; reconcile
-/// above handles confirmation). Unavailable/session mismatch:
-/// caller Waits with zero press.
+/// Check the proof-bound session and the original user-history anchor.
 fn recovery_scan_ok(scan: Option<&(Option<String>, Vec<Turn>)>,
                     session: &str, before: &[Turn], body: &str) -> bool {
     let Some((scan_session, rows)) = scan else { return false; };
     if scan_session.as_deref() != Some(session) { return false; }
     if echo_count(rows, body) > echo_count(before, body) { return false; }
-    // Only unique continuous sliding window with NO new user
-    // input: current user texts must be a suffix of before's,
-    // occurring exactly once. New user B, no overlap, or
-    // ambiguity -> no press/clear (read-only reconcile).
-    let before_users: Vec<&str> = before.iter()
-        .filter(|r| r.role == "user").map(|r| r.text.as_str()).collect();
-    let rows_users: Vec<&str> = rows.iter()
-        .filter(|r| r.role == "user").map(|r| r.text.as_str()).collect();
-    // Anchorless on either side is never continuous.
-    if rows_users.is_empty() || before_users.is_empty() { return false; }
-    if rows_users.len() > before_users.len()
-        || !before_users.ends_with(&rows_users) { return false; }
-    before_users.windows(rows_users.len())
-        .filter(|w| *w == rows_users.as_slice()).count() == 1
+    crate::gpt_adapter::history_continuous(before, rows)
 }
 /// 0115: proof file derived from the state file + sanitized id.
 fn proof_file_path(state_file: &Path, id: &str) -> PathBuf {
@@ -1727,6 +1712,7 @@ impl Runtime {
                 }
                 // New send or explicit-failure retry.
                 let attempts = match &existing {
+                    Some(State::Failed { reason, .. }) if reason == "foreign_draft_wait" => 0,
                     Some(State::Failed { attempts, .. }) => *attempts,
                     _ => 0,
                 };
@@ -1763,8 +1749,6 @@ impl Runtime {
                         return DeliverResult::Waiting;
                     }
                     // Cross-patrol: fresh_echo reconcile first, zero resend.
-                    let snap = snapshot.lock().unwrap().clone();
-                    let now = now_ms();
                     // ONE AX scan: session+history from same snapshot.
                     // Never patrol turns + separate identity read: a
                     // session switch between reads could false-ACK.
@@ -1775,7 +1759,6 @@ impl Runtime {
                     } else { None };
                     if scan.as_ref().is_some_and(|sc|
                         reconcile_confirm(&proof.session, sc, before, &body)) {
-                        drop(snap);
                         if !self.commit(&id, Some(State::Delivered)) {
                             return DeliverResult::Error("persist_delivered".into());
                         }
@@ -1787,30 +1770,37 @@ impl Runtime {
                         eprintln!("deliver {target} seq={seq} outcome Waiting reason=ack_failed_after_recovery_reconcile");
                         return DeliverResult::Waiting;
                     }
-                    // maybe_submitted: possibly sent, no unsubmitted
-                    // proof -> read-only reconcile only, never
-                    // press/clear. Park after original deadline.
-                    if proof.stage != "readback" {
-                        if unknown_expired(recover_started, now_ms()) {
-                            let parked = State::Parked {
-                                before: before.clone(),
-                                first_unknown_ms: recover_started,
-                                reason: "maybe_submitted_unconfirmed".into(),
-                                ack_confirmed: false,
-                                session: Some(proof.session.clone()),
-                                message_id: Some(proof.message_id.clone()),
-                                fingerprint: Some(proof.fingerprint.clone()),
-                                stage: Some(proof.stage.clone()),
-                                attempts: recover_attempts,
-                            };
-                            if !self.commit(&id, Some(parked)) {
-                                return DeliverResult::Error("persist_parked".into());
-                            }
-                            if Self::ack(&msg, target, &id).await {
-                                return DeliverResult::Done;
-                            }
-                        }
+                    // The AX scan awaits a worker. Sample freshness *after* it.
+                    let snap = snapshot.lock().unwrap().clone();
+                    let now = now_ms();
+                    let continuous = recovery_scan_ok(scan.as_ref(), &proof.session, before, &body);
+                    let ready = recovery_ready(snap.valid, snap.fresh(now, heartbeat_ms),
+                                               snap.last_changed_at_ms, now);
+                    let reconcile_only = proof.stage != "readback";
+                    if reconcile_only && !unknown_expired(recover_started, now) {
                         eprintln!("deliver {target} seq={seq} outcome Waiting reason=maybe_submitted_reconcile_only");
+                        return DeliverResult::Waiting;
+                    }
+                    if reconcile_only || recovery_evidence_expired(recover_started, now,
+                        recover_attempts, continuous, ready) {
+                        let parked = State::Parked {
+                            before: before.clone(),
+                            first_unknown_ms: recover_started,
+                            reason: if proof.stage == "readback" { "recovery_evidence_expired" }
+                                    else { "maybe_submitted_unconfirmed" }.into(),
+                            ack_confirmed: false,
+                            session: Some(proof.session.clone()),
+                            message_id: Some(proof.message_id.clone()),
+                            fingerprint: Some(proof.fingerprint.clone()),
+                            stage: Some(proof.stage.clone()),
+                            attempts: recover_attempts,
+                        };
+                        if !self.commit(&id, Some(parked)) {
+                            return DeliverResult::Error("persist_parked".into());
+                        }
+                        if Self::ack(&msg, target, &id).await {
+                            return DeliverResult::Done;
+                        }
                         return DeliverResult::Waiting;
                     }
                     // Bounded: 3 recovery attempts consumed and the
@@ -1835,8 +1825,7 @@ impl Runtime {
                         // history change / anchorless / echo drift
                         // = zero clear, bounded reconcile, then
                         // Parked clear_unresolved at deadline/bound.
-                        if target == "gpt" && !recovery_scan_ok(
-                            scan.as_ref(), &proof.session, before, &body) {
+                        if target == "gpt" && !continuous {
                             if unknown_expired(recover_started, now_ms())
                                 || recover_attempts >= RECOVERY_LIMIT + 3 {
                                 let parked = State::Parked {
@@ -1977,54 +1966,21 @@ impl Runtime {
                         eprintln!("deliver {target} seq={seq} outcome Waiting reason=ack_failed_after_exhausted_park");
                         return DeliverResult::Waiting;
                     }
-                    // Fresh evidence: one scan, proof session,
-                    // history ends with before, echo unchanged.
-                    // Unavailable/mismatch: Waiting, zero press.
-                    if !recovery_scan_ok(scan.as_ref(), &proof.session,
-                                         before, &body) {
-                        // Fresh evidence: unavailable scan (None,
-                        // transient busy/minimized) Waits free.
-                        // A definitive fresh scan in another
-                        // session consumes one bounded attempt, so
-                        // permanent mismatch reaches exhausted
-                        // disposal instead of Waiting forever.
-                        // Same-session history drift Waits free:
-                        // new turns may settle; sender re-verifies
-                        // exact draft before any press.
-                        // Any definitive scan (same-session
-                        // history change included) consumes one
-                        // bounded attempt; only unavailable scan
-                        // Waits free. Persistent ambiguity reaches
-                        // exhausted disposal / deadline Parked,
-                        // never infinite same-session Waiting.
-                        if scan.is_some() {
-                            {
-                                let _ = &scan;
-                                if !self.commit(&id, Some(
-                                    State::Recoverable {
-                                        before: before.clone(),
-                                        started_ms: recover_started,
-                                        session: proof.session.clone(),
-                                        message_id: proof.message_id.clone(),
-                                        fingerprint: proof.fingerprint.clone(),
-                                        stage: proof.stage.clone(),
-                                        reason:
-                                            "fresh_evidence_unresolved"
-                                                .into(),
-                                        attempts: recover_attempts + 1,
-                                    })) {
-                                    return DeliverResult::Error(
-                                        "persist_recoverable".into());
-                                }
-                            }
+                    if !continuous {
+                        if scan.is_some() && !self.commit(&id, Some(State::Recoverable {
+                            before: before.clone(), started_ms: recover_started,
+                            session: proof.session.clone(), message_id: proof.message_id.clone(),
+                            fingerprint: proof.fingerprint.clone(), stage: proof.stage.clone(),
+                            reason: "fresh_evidence_unresolved".into(), attempts: recover_attempts + 1,
+                        })) {
+                            return DeliverResult::Error("persist_recoverable".into());
                         }
                         eprintln!("deliver {target} seq={seq} outcome Waiting reason=recovery_fresh_evidence scan_present={} scan_session_match={} attempts={recover_attempts}",
                             scan.is_some(), scan.as_ref().and_then(|(s, _)| s.as_deref()) == Some(proof.session.as_str()));
                         return DeliverResult::Waiting;
                     }
                     // Resubmit only through the fresh/idle gate.
-                    if !recovery_ready(snap.valid, snap.fresh(now, heartbeat_ms),
-                                       snap.last_changed_at_ms, now) {
+                    if !ready {
                         eprintln!("deliver {target} seq={seq} outcome Waiting reason=recovery_not_ready valid={} fresh={} stable_ms={}",
                             snap.valid, snap.fresh(now, heartbeat_ms), now.saturating_sub(snap.last_changed_at_ms));
                         return DeliverResult::Waiting;
@@ -2515,6 +2471,11 @@ mod tests {
         let legacy = r#"{"v":2,"state":"recoverable","before":[],"attempt_started_at_ms":7,"session":"s","message_id":"gpt:7","fingerprint":"x","reason":"r","attempts":1}"#;
         assert!(matches!(decode(legacy, 9), Some(State::Unknown { .. })));
         // Attempts bound + fresh-scan evidence + proof path.
+        let end = 1 + UNKNOWN_LIMIT_MS;
+        assert!(!recovery_evidence_expired(1, end - 1, 0, false, false));
+        assert!(recovery_evidence_expired(1, end, 0, false, false));
+        assert!(recovery_evidence_expired(1, end, 1, true, false));
+        assert!(!recovery_evidence_expired(1, end, RECOVERY_LIMIT, true, false));
         assert!(!recovery_exhausted(2));
         assert!(recovery_exhausted(3));
         let before = vec![Turn { role: "user".into(), text: "hi".into() }];

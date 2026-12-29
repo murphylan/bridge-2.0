@@ -48,6 +48,13 @@ fn unique_tail(initial: &[Row], prepress: &[Row], obs: &[Row], m: &str) -> bool 
         && before.windows(retained.len()).filter(|w| *w == retained).count() == 1
         && echo_count(obs, m) == echo_count(prepress, m) + 1
 }
+/// 0115A §3.12A2: exit34 keeps code, structured reason only
+/// (no body): proof_mismatch|foreign_draft|window_changed|
+/// echo_suspected|draft_empty|unreadable.
+fn draft_blocked(reason: &str) -> i32 {
+    println!("{}", json!({"kind":"draft_blocked","reason":reason}));
+    34
+}
 fn postwrite(reason: &str) -> i32 {
     println!("{}", json!({"postwrite_check":reason}));
     16
@@ -70,9 +77,18 @@ fn prepress_recoverable(reason: &str, eligible: bool, session: &str,
 /// history unchanged, editors=sends=1, not busy. Never before write.
 fn write_proof_file(path: &Path, session: &str, message_id: &str,
                     message: &str) -> bool {
+    write_proof_stage(path, session, message_id, message, "readback")
+}
+/// 0115A §3.12A1: credential binds session+intent(message_id=
+/// direction:seq)+body fingerprint+stage. Stage readback is
+/// persisted on exact readback BEFORE history_changed is
+/// returned; maybe_submitted is persisted before first press so
+/// a crash never asserts zero-press from a readback credential.
+fn write_proof_stage(path: &Path, session: &str, message_id: &str,
+                    message: &str, stage: &str) -> bool {
     let tmp = PathBuf::from(format!("{}.tmp", path.display()));
     let body = json!({"session":session,"message_id":message_id,
-        "fingerprint":body_fingerprint(message),
+        "fingerprint":body_fingerprint(message),"stage":stage,
         "wrote":true,"readback":true}).to_string();
     let ok = (|| -> io::Result<()> {
         let mut f = fs::File::create(&tmp)?;
@@ -106,26 +122,26 @@ impl<B: AxBackend> Sender<B> {
     fn clear_own_draft(&mut self, message: &str, before: &[Row],
                        message_id: &str, recover: Option<&ProofIn>)
                        -> Result<&'static str, i32> {
-        let Some(p) = recover else { return Err(34); };
+        let Some(p) = recover else { return Err(draft_blocked("proof_mismatch")); };
         if !self.pause.is_absolute() || !self.pause.is_file() { return Err(17); }
         if p.message_id != message_id
-            || p.fingerprint != body_fingerprint(message) { return Err(34); }
+            || p.fingerprint != body_fingerprint(message) { return Err(draft_blocked("proof_mismatch")); }
         let initial = self.backend.scan()?;
         let s = &initial.data;
-        if s.session != p.session || s.editors != 1 { return Err(34); }
+        if s.session != p.session || s.editors != 1 { return Err(draft_blocked("window_changed")); }
         if s.busy { return Err(12); }
         let draft = s.draft.as_deref().ok_or(33)?;
-        if !self.backend.current_window(&initial.handle) { return Err(34); }
+        if !self.backend.current_window(&initial.handle) { return Err(draft_blocked("window_changed")); }
         // Already empty: nothing to submit or clear, whatever the
         // history drift/echo (delivered or manually sent). Caller
         // Parks and releases the head; never press here.
         if strip(draft).is_empty() { return Ok("already_clear"); }
-        if draft != message { return Err(34); }
+        if draft != message { return Err(draft_blocked("foreign_draft")); }
         // Exact own draft, but echo already in history beyond
         // before: may be delivered, never clear. History suffix
         // itself is not required (last-5 window slides).
         if echo_count(&s.rows, message) > echo_count(before, message) {
-            return Err(34);
+            return Err(draft_blocked("echo_suspected"));
         }
         if !self.pause.is_file() { return Err(17); }
         if !self.backend.set_value(&initial.handle, "") { return Err(16); }
@@ -171,20 +187,20 @@ impl<B: AxBackend> Sender<B> {
             // exact draft text alone never suffices.
             if p.session != s.session || p.message_id != message_id
                 || p.fingerprint != body_fingerprint(message) || !resume {
-                return Err(34);
+                return Err(draft_blocked("proof_mismatch"));
             }
         }
         // No recover_proof: ANY non-empty draft is protected,
         // including same-text (could be the user's own draft).
         // Same text alone never authorizes AXPress.
-        if recover.is_none() && !strip(draft).is_empty() { return Err(34); }
+        if recover.is_none() && !strip(draft).is_empty() { return Err(draft_blocked("foreign_draft")); }
         // Recovery: proof+exact draft verified above is the
         // authority; history may have drifted since the attempt
         // (last-5 window), suffix check would deadlock forever.
         // Echo already increased: may be delivered, never press.
         if recover.is_some()
             && echo_count(&s.rows, message) > echo_count(before, message) {
-            return Err(34);
+            return Err(draft_blocked("echo_suspected"));
         }
         if (recover.is_none() && !s.rows.ends_with(before))
             || !self.backend.current_window(&initial.handle) {
@@ -217,6 +233,20 @@ impl<B: AxBackend> Sender<B> {
                 continue; // temporary switch: never act outside original window/session
             }
             if user_texts(&n.rows) != user_texts(&s.rows) {
+                // 0115A §3.12A1/A3: judge evidence first. Exact
+                // own readback in same window/session persists
+                // the credential BEFORE history_changed returns,
+                // so Runtime reconciles (fresh echo vs original
+                // before) or recovers the proven draft instead
+                // of Unknown/Parked with an orphan draft. No
+                // press, no clear, no before overwrite here.
+                if eligible && n.editors == 1
+                    && n.draft.as_deref() == Some(message) {
+                    if let Some(path) = proof_file {
+                        let _ = write_proof_file(path, &s.session,
+                                                 message_id, message);
+                    }
+                }
                 return Err(postwrite("history_changed"));
             }
             // Minimized: AXValue commits asynchronously; early
@@ -225,11 +255,13 @@ impl<B: AxBackend> Sender<B> {
             // rescanning until prepress deadline (then Err35
             // zero-press recoverable, proof path retained).
             // Only a non-empty different draft is mismatch.
-            if n.draft.as_deref().is_some_and(|d| !strip(d).is_empty() && strip(d) != strip(message)) {
+            // 0115A: trim equality never authorizes press/clear;
+            // only byte-exact readback breaks the loop.
+            if n.draft.as_deref().is_some_and(|d| !strip(d).is_empty() && d != message) {
                 return Err(postwrite("readback_mismatch"));
             }
             if !n.busy && n.editors == 1 && n.sends == 1
-                && n.draft.as_deref().is_some_and(|d| strip(d) == strip(message))
+                && n.draft.as_deref() == Some(message)
                 && self.backend.current_window(&next.handle) {
                 break next;
             }
@@ -240,6 +272,17 @@ impl<B: AxBackend> Sender<B> {
         if eligible {
             if let Some(path) = proof_file {
                 if !write_proof_file(path, &s.session, message_id, message) {
+                    return Err(submit_not_taken(0, eligible, &s.session,
+                                                message_id, message));
+                }
+            }
+        }
+        // 0115A: persist maybe-submitted stage before first
+        // press; failure = zero press, Err35.
+        if eligible {
+            if let Some(path) = proof_file {
+                if !write_proof_stage(path, &s.session, message_id,
+                                      message, "maybe_submitted") {
                     return Err(submit_not_taken(0, eligible, &s.session,
                                                 message_id, message));
                 }
@@ -690,6 +733,37 @@ mod tests {
         let mut s=Sender{backend:f,pause:p.0.clone()};
         assert_eq!(s.send_message("msg",&before),Err(16));
         assert_eq!(s.backend.presses,0);
+    }
+    #[test]
+    fn g12_history_changed_proof_and_exact_only() {
+        let p=Pause::new(); let before=vec![row("hi")];
+        // Write + exact readback, history changed (GPT replying):
+        // proof persisted, Err16 history_changed, zero press.
+        let proof_path=std::env::temp_dir().join(format!(
+            "bridge2-proof-{}-{}",std::process::id(),
+            NEXT.fetch_add(1,Ordering::Relaxed)));
+        let changed=vec![row("hi"),row("other")];
+        let mut s=Sender{backend:Fake::new(vec![
+            Ok(data("",before.clone())),Ok(data("msg",changed))]),
+            pause:p.0.clone()};
+        assert_eq!(s.send_inner_proof("msg",&before,"gpt:9",None,
+            Some(&proof_path)),Err(16));
+        assert_eq!((s.backend.sets,s.backend.presses),(1,0));
+        let raw=fs::read_to_string(&proof_path).unwrap();
+        assert!(raw.contains("\"stage\":\"readback\""));
+        assert!(raw.contains("\"message_id\":\"gpt:9\""));
+        let _=fs::remove_file(&proof_path);
+        // Trim-only readback never authorizes press.
+        let mut s=Sender{backend:Fake::new(vec![
+            Ok(data("",before.clone())),Ok(data("msg\n",before.clone()))]),
+            pause:p.0.clone()};
+        assert_eq!(s.send_message("msg",&before),Err(16));
+        assert_eq!(s.backend.presses,0);
+        // Foreign/manual same-text draft: 34, zero touch.
+        let mut s=Sender{backend:Fake::new(vec![
+            Ok(data("msg",before.clone()))]),pause:p.0.clone()};
+        assert_eq!(s.send_message("msg",&before),Err(34));
+        assert_eq!((s.backend.sets,s.backend.presses,s.backend.focuses),(0,0,0));
     }
     #[test]
     fn g04_focus_gate_and_fresh_err35() {

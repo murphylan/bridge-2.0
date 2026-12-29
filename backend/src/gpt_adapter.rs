@@ -263,6 +263,14 @@ pub fn read_proof_file(path: &Path, message_id: &str,
         || v["readback"].as_bool() != Some(true) {
         return None;
     }
+    // 0115A: stage, when present, must be a known credential
+    // stage; legacy proofs without stage reconcile read-only
+    // via the same binding checks below.
+    if let Some(stage) = v["stage"].as_str() {
+        if !matches!(stage, "readback" | "maybe_submitted") {
+            return None;
+        }
+    }
     let session = v["session"].as_str().filter(|s| !s.is_empty())?;
     if v["message_id"].as_str() != Some(message_id) {
         return None;
@@ -600,8 +608,21 @@ impl GptAdapter {
                     }
                 })
             }
+            Err(AdapterError::WorkerFailed(34, out)) => {
+                // 0115A §3.12A2: structured draft_blocked reason,
+                // whitelisted; undivided legacy 34 = unknown.
+                let v: serde_json::Value =
+                    serde_json::from_str(&out).unwrap_or_default();
+                let reason = match v["reason"].as_str() {
+                    Some(s @ ("proof_mismatch" | "foreign_draft"
+                        | "window_changed" | "echo_suspected"
+                        | "draft_empty" | "unreadable")) => s,
+                    _ => "unknown",
+                };
+                SendOutcome::Failed(format!("prewrite_code=34:{reason}"))
+            }
             Err(AdapterError::WorkerFailed(code, _))
-                if matches!(code, 12 | 17 | 30 | 31 | 32 | 33 | 34) =>
+                if matches!(code, 12 | 17 | 30 | 31 | 32 | 33) =>
             {
                 SendOutcome::Failed(format!("prewrite_code={code}"))
             }

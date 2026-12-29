@@ -101,7 +101,13 @@ enum FailedKind {
 fn classify_failed(reason: &str) -> FailedKind {
     if let Some(code) = reason.strip_prefix("prewrite_code=") {
         return match code {
-            "12" | "32" => FailedKind::Wait, "34" => FailedKind::Wait, // draft_blocked: keep FIFO head, retry; bare 35 is never Wait
+            "12" | "32" => FailedKind::Wait,
+            // 0115A §3.12A5: code34 (incl. structured
+            // 34:<reason>) is bounded Message failure: attempts
+            // persist and Park at FAILED_LIMIT. No unconditional
+            // revoke-and-resend loop invoking the sender forever.
+            _ if code == "34" || code.starts_with("34:") =>
+                FailedKind::Message,
             "17" | "30" | "33" => FailedKind::Unavailable,
             _ => FailedKind::Message,
         };
@@ -2163,7 +2169,9 @@ mod tests {
     fn boundary_classification() {
         // Group 4: wait/unavailable/message failure are distinct.
         assert_eq!(classify_failed("prewrite_code=12"), FailedKind::Wait);
-        assert_eq!(classify_failed("prewrite_code=34"), FailedKind::Wait);
+        assert_eq!(classify_failed("prewrite_code=34"), FailedKind::Message);
+        assert_eq!(classify_failed("prewrite_code=34:foreign_draft"), FailedKind::Message);
+        assert_eq!(classify_failed("prewrite_code=34:unknown"), FailedKind::Message);
         // Bare/unproven 35 never Wait; verified submit_not_taken does.
         assert_ne!(classify_failed("prewrite_code=35"), FailedKind::Wait);
         assert_eq!(classify_failed("submit_not_taken"), FailedKind::Wait);

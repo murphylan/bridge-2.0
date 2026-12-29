@@ -239,6 +239,10 @@ pub struct RecoverProof {
     pub message_id: String,
     pub fingerprint: String,
     pub reason: String,
+    /// 0115A rework: credential stage贯穿落盘/重启/press/clear.
+    /// Only "readback" (exact readback, provably unsubmitted)
+    /// authorizes press/clear; "maybe_submitted" is reconcile-only.
+    pub stage: String,
 }
 pub fn body_fingerprint(body: &str) -> String {
     use std::collections::hash_map::DefaultHasher;
@@ -263,14 +267,10 @@ pub fn read_proof_file(path: &Path, message_id: &str,
         || v["readback"].as_bool() != Some(true) {
         return None;
     }
-    // 0115A: stage, when present, must be a known credential
-    // stage; legacy proofs without stage reconcile read-only
-    // via the same binding checks below.
-    if let Some(stage) = v["stage"].as_str() {
-        if !matches!(stage, "readback" | "maybe_submitted") {
-            return None;
-        }
-    }
+    // Legacy proof without stage: reconcile-only, never an
+    // actionable credential (return None -> Unknown path).
+    let stage = v["stage"].as_str()
+        .filter(|s| matches!(*s, "readback" | "maybe_submitted"))?;
     let session = v["session"].as_str().filter(|s| !s.is_empty())?;
     if v["message_id"].as_str() != Some(message_id) {
         return None;
@@ -284,6 +284,7 @@ pub fn read_proof_file(path: &Path, message_id: &str,
         message_id: message_id.into(),
         fingerprint: fp.into(),
         reason: "proof_file".into(),
+        stage: stage.into(),
     })
 }
 /// Exit 35 is trusted only with a structured proof bound to this
@@ -302,12 +303,15 @@ pub fn parse_35(out: &str, body: &str, message_id: &str) -> Option<SendOutcome> 
             if v["submission_not_invoked"].as_bool() == Some(true)
                 && v["presses"].as_u64() == Some(0)
                 && v["wrote"].as_bool() == Some(true)
+                && v["readback"].as_bool() == Some(true)
+                && v["stage"].as_str() == Some("readback")
                 && matches!(reason, "prepress_timeout" | "window_changed") {
                 Some(SendOutcome::Recoverable(RecoverProof {
                     session: session.into(),
                     message_id: message_id.into(),
                     fingerprint: body_fingerprint(body),
                     reason: reason.into(),
+                    stage: "readback".into(),
                 }))
             } else { None }
         }
@@ -318,12 +322,14 @@ pub fn parse_35(out: &str, body: &str, message_id: &str) -> Option<SendOutcome> 
                 // Trusted 35 + own-write evidence retains recovery
                 // state; without it plain Wait (never press a
                 // same-text draft lacking recover_proof).
-                if v["wrote"].as_bool() == Some(true) {
+                if v["wrote"].as_bool() == Some(true)
+                    && v["stage"].as_str() == Some("readback") {
                     Some(SendOutcome::Recoverable(RecoverProof {
                         session: session.into(),
                         message_id: message_id.into(),
                         fingerprint: body_fingerprint(body),
                         reason: "submit_not_taken".into(),
+                        stage: "readback".into(),
                     }))
                 } else {
                     Some(SendOutcome::Failed("submit_not_taken".into()))
@@ -526,7 +532,7 @@ impl GptAdapter {
             "clear_own_draft": true,
             "recover_proof": {"session": proof.session,
                 "message_id": proof.message_id,
-                "fingerprint": proof.fingerprint},
+                "fingerprint": proof.fingerprint, "stage": proof.stage},
             "before": before.iter().map(|t| serde_json::json!(
                 {"role": t.role, "text": t.text})).collect::<Vec<_>>()});
         match run_worker(&self.sender_bin, &self.bundle_id, &req.to_string(), 22) {
@@ -553,7 +559,7 @@ impl GptAdapter {
             "proof_file": proof_file.map(|p| p.to_string_lossy().into_owned()),
             "recover_proof": recover_proof.map(|p| serde_json::json!({
                 "session": p.session, "message_id": p.message_id,
-                "fingerprint": p.fingerprint})), "before": before.iter().map(|t| serde_json::json!({"role": t.role, "text": t.text})).collect::<Vec<_>>()});
+                "fingerprint": p.fingerprint, "stage": p.stage})), "before": before.iter().map(|t| serde_json::json!({"role": t.role, "text": t.text})).collect::<Vec<_>>()});
         let proof_recoverable = || proof_file.and_then(|p|
             read_proof_file(p, message_id, Some(&body_fingerprint(body))));
         // 8137241898: bind proof session BEFORE any fresh_echo
@@ -563,6 +569,11 @@ impl GptAdapter {
         // that session, never sessionless patrol/history confirm.
         let bound_proof = || recover_proof.cloned()
             .or_else(|| proof_recoverable());
+        // history_changed proof-write failure must not reuse a
+        // stale credential from an earlier attempt.
+        if recover_proof.is_none() {
+            if let Some(p) = proof_file { let _ = std::fs::remove_file(p); }
+        }
         match run_worker(&self.sender_bin, &self.bundle_id, &req.to_string(), 22) {
             Ok(raw) => {
                 let receipt: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
@@ -763,15 +774,18 @@ mod tests {
     #[test]
     fn parse_35_requires_trusted_proof() {
         let fp = body_fingerprint("msg");
-        let ok = format!(r#"{{"kind":"prepress_zero_press","submission_not_invoked":true,"presses":0,"wrote":true,"reason":"prepress_timeout","session":"s","message_id":"gpt:7","fingerprint":"{fp}"}}"#);
+        let ok = format!(r#"{{"kind":"prepress_zero_press","submission_not_invoked":true,"presses":0,"wrote":true,"readback":true,"stage":"readback","reason":"prepress_timeout","session":"s","message_id":"gpt:7","fingerprint":"{fp}"}}"#);
         assert!(matches!(parse_35(&ok, "msg", "gpt:7"),
             Some(SendOutcome::Recoverable(_))));
         // Same text, wrong message id / fingerprint / no proof: untrusted.
         assert!(parse_35(&ok, "msg", "gpt:8").is_none());
+        // wrote+zero_press without readback stage: no upgrade.
+        let wrote_only = format!(r#"{{"kind":"prepress_zero_press","submission_not_invoked":true,"presses":0,"wrote":true,"reason":"prepress_timeout","session":"s","message_id":"gpt:7","fingerprint":"{fp}"}}"#);
+        assert!(parse_35(&wrote_only, "msg", "gpt:7").is_none());
         assert!(parse_35(&ok, "other", "gpt:7").is_none());
         assert!(parse_35(r#"{"postwrite_check":"submit_not_taken","presses":0}"#,
             "msg", "gpt:7").is_none());
-        let taken = format!(r#"{{"kind":"submit_not_taken","draft_intact":true,"fresh":true,"presses":1,"wrote":true,"session":"s","message_id":"gpt:7","fingerprint":"{fp}"}}"#);
+        let taken = format!(r#"{{"kind":"submit_not_taken","draft_intact":true,"fresh":true,"presses":1,"wrote":true,"stage":"readback","session":"s","message_id":"gpt:7","fingerprint":"{fp}"}}"#);
         assert!(matches!(parse_35(&taken, "msg", "gpt:7"),
             Some(SendOutcome::Recoverable(_))));
         let taken_unproven = format!(r#"{{"kind":"submit_not_taken","draft_intact":true,"fresh":true,"presses":1,"session":"s","message_id":"gpt:7","fingerprint":"{fp}"}}"#);
@@ -806,7 +820,7 @@ mod tests {
             "bridge2-proof-{}-adapter.json", std::process::id()));
         let write = |session: &str, wrote: bool, readback: bool| {
             std::fs::write(&path, format!(
-                r#"{{"session":"{session}","message_id":"gpt:7","fingerprint":"{fp}","wrote":{wrote},"readback":{readback}}}"#)
+                r#"{{"session":"{session}","message_id":"gpt:7","fingerprint":"{fp}","wrote":{wrote},"readback":{readback},"stage":"readback"}}"#)
             ).unwrap();
         };
         write("s", true, true);

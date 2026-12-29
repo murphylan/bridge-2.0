@@ -147,9 +147,21 @@ pub struct GptAdapter {
 }
 /// Bounded subprocess (D05): on timeout the whole process group
 /// is killed and reaped, never just the waiting future.
+// Only forward fixed-format press diagnostics, never arbitrary worker output.
+fn press_diagnostic(line: &str) -> bool {
+    let mut parts = line.split_ascii_whitespace();
+    matches!(parts.next(), Some("sender"))
+        && matches!(parts.next(), Some("press" | "prepress"))
+        && matches!(parts.next(), Some("minimized=Some(true)" | "minimized=Some(false)" | "minimized=None"))
+        && parts.next().and_then(|s| s.strip_prefix("press_no="))
+            .is_some_and(|s| s.parse::<u32>().is_ok())
+        && parts.next().and_then(|s| s.strip_prefix("message_id=gpt:"))
+            .is_some_and(|s| s.parse::<u64>().is_ok())
+        && parts.next().is_none()
+}
 /// Worker result with stdout/stderr kept separate. Sender callers
 /// only ever see stdout bytes (original protocol, parse_35/exit16
-/// JSON untouched); only the Reader uses stderr (ax_exit12 diag).
+/// JSON untouched); stderr stays separate from receipt parsing.
 struct WorkerOut { stdout: String, stderr: String, code: Option<i32> }
 fn run_worker(
     bin: &PathBuf,
@@ -203,11 +215,16 @@ fn run_worker_split(
     });
     // 0116: capture stderr (ax_exit12 diagnostic) so exit12 can be
     // classified busy-only vs real failure; re-emitted to the log.
-    let mut stderr = child.stderr.take().ok_or(AdapterError::Unknown)?;
+    let stderr = child.stderr.take().ok_or(AdapterError::Unknown)?;
     let (etx, erx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut buf = String::new();
-        let _ = stderr.read_to_string(&mut buf);
+        use std::io::{BufRead, BufReader};
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if press_diagnostic(&line) { eprintln!("{line}"); }
+            buf.push_str(&line);
+            buf.push('\n');
+        }
         let _ = etx.send(buf);
     });
     let status = loop {
@@ -260,6 +277,12 @@ pub struct RecoverProof {
     /// Only "readback" (exact readback, provably unsubmitted)
     /// authorizes press/clear; "maybe_submitted" is reconcile-only.
     pub stage: String,
+    /// PR90 rework: REAL last pre-submit user sequence, persisted
+    /// in the proof file by the sender (initial scan users, proven
+    /// equal to the prepress scan users before any press). Empty =
+    /// no evidence: unique-tail fallback is FORBIDDEN (no downgrade
+    /// from a copied before). Never synthesized from before.
+    pub pre_submit_users: Vec<String>,
 }
 pub fn body_fingerprint(body: &str) -> String {
     use std::collections::hash_map::DefaultHasher;
@@ -296,12 +319,19 @@ pub fn read_proof_file(path: &Path, message_id: &str,
     if fingerprint.is_some_and(|f| f != fp) {
         return None;
     }
+    let pre_submit_users = v["pre_submit_users"].as_array()
+        .map(|a| a.iter().map(|x| x.as_str().map(str::to_owned))
+            .collect::<Option<Vec<_>>>().unwrap_or_default())
+        .filter(|u: &Vec<String>| !u.is_empty()
+            && u.iter().all(|x| !x.trim().is_empty()))
+        .unwrap_or_default();
     Some(RecoverProof {
         session: session.into(),
         message_id: message_id.into(),
         fingerprint: fp.into(),
         reason: "proof_file".into(),
         stage: stage.into(),
+        pre_submit_users,
     })
 }
 /// 0115A r3: the ONE submit_not_taken serialization, shared by
@@ -319,8 +349,8 @@ pub fn submit_not_taken_receipt(presses: usize, wrote: bool,
         "fingerprint":body_fingerprint(body)}).to_string()
 }
 /// Latest-stage merge for one intent: maybe_submitted always wins;
-/// conflicting session/id/fingerprint or a missing proof file when
-/// a recovery credential was supplied downgrades to reconcile-only.
+/// Identity conflicts return None. A missing file on recovery
+/// retains the original identity for read-only reconciliation.
 pub fn merge_latest_stage(recover: Option<RecoverProof>,
     file: Option<RecoverProof>, proof_file_expected: bool)
     -> Option<RecoverProof> {
@@ -328,10 +358,16 @@ pub fn merge_latest_stage(recover: Option<RecoverProof>,
         (Some(mut r), Some(f)) => {
             if r.session != f.session || r.message_id != f.message_id
                 || r.fingerprint != f.fingerprint {
-                let mut f = f; f.stage = "maybe_submitted".into();
-                Some(f)
+                // Neither session can authorize a fresh echo.
+                None
             } else {
                 if f.stage == "maybe_submitted" { r.stage = f.stage; }
+                if r.pre_submit_users.is_empty() {
+                    r.pre_submit_users = f.pre_submit_users;
+                } else if !f.pre_submit_users.is_empty()
+                    && r.pre_submit_users != f.pre_submit_users {
+                    r.pre_submit_users.clear();
+                }
                 Some(r)
             }
         }
@@ -366,7 +402,7 @@ pub fn parse_35(out: &str, body: &str, message_id: &str) -> Option<SendOutcome> 
                     message_id: message_id.into(),
                     fingerprint: body_fingerprint(body),
                     reason: reason.into(),
-                    stage: "readback".into(),
+                    stage: "readback".into(), pre_submit_users: vec![],
                 }))
             } else { None }
         }
@@ -387,7 +423,7 @@ pub fn parse_35(out: &str, body: &str, message_id: &str) -> Option<SendOutcome> 
                             message_id: message_id.into(),
                             fingerprint: body_fingerprint(body),
                             reason: "submit_not_taken".into(),
-                            stage: "readback".into(),
+                            stage: "readback".into(), pre_submit_users: vec![],
                         })),
                     (1..=3, Some("maybe_submitted"), Some(true)) =>
                         Some(SendOutcome::Recoverable(RecoverProof {
@@ -395,7 +431,7 @@ pub fn parse_35(out: &str, body: &str, message_id: &str) -> Option<SendOutcome> 
                             message_id: message_id.into(),
                             fingerprint: body_fingerprint(body),
                             reason: "submit_not_taken".into(),
-                            stage: "maybe_submitted".into(),
+                            stage: "maybe_submitted".into(), pre_submit_users: vec![],
                         })),
                     (0, Some("unproven"), _) =>
                         Some(SendOutcome::Failed(
@@ -441,6 +477,114 @@ pub fn reconcile_confirm(proof_session: &str, scan: &(Option<String>, Vec<Turn>)
     scan.0.as_deref() == Some(proof_session)
         && confirm_delivery(before, &scan.1, body)
 }
+/// PR90 rework unique-tail fallback: requires REAL persisted
+/// pre-submit user-sequence evidence (sender initial==prepress
+/// users, stored in proof file). Missing/inconsistent evidence
+/// NEVER confirms: copying before is not a second observation.
+/// Evidence must be consistent with the original before (equal,
+/// or unique continuous suffix either way: sliding window), the
+/// retained sequence is its unique non-empty continuous suffix,
+/// newest user is the exact body, exact count increases by 1
+/// against the evidence. Historical same body / duplicate
+/// anchor / extra user: false.
+pub fn unique_tail_confirm(before: &[Turn], evidence: &[String],
+                           after: &[Turn], body: &str) -> bool {
+    if body.is_empty() || evidence.is_empty()
+        || evidence.iter().any(|x| x.trim().is_empty()) {
+        return false;
+    }
+    fn users<'a>(rows: &'a [Turn]) -> Vec<&'a str> {
+        rows.iter().filter(|r| r.role == "user")
+            .map(|r| r.text.as_str()).collect()
+    }
+    let old = users(before);
+    if old.is_empty() { return false; }
+    let ev: Vec<&str> = evidence.iter().map(|x| x.as_str()).collect();
+    let suffix_unique = |big: &[&str], small: &[&str]| {
+        !small.is_empty() && big.ends_with(small)
+            && big.windows(small.len()).filter(|w| *w == small).count() == 1
+    };
+    if ev != old && !suffix_unique(&old, &ev) && !suffix_unique(&ev, &old) {
+        return false;
+    }
+    let new = users(after);
+    let Some((last, retained)) = new.split_last() else { return false; };
+    if *last != body || retained.is_empty()
+        || !suffix_unique(&ev, retained) { return false; }
+    let count = |v: &[&str]| v.iter().filter(|t| **t == body).count();
+    count(&new) == count(&ev) + 1
+}
+/// Maybe-submitted reconcile ONLY: ordinary confirm first, then
+/// unique-tail when assistant change / sliding window broke it.
+/// Never used for ordinary delivery, press, clear or nudge.
+pub fn reconcile_confirm_maybe(proof: &RecoverProof,
+    scan: &(Option<String>, Vec<Turn>), before: &[Turn], body: &str) -> bool {
+    // Strict binding before any confirm/ACK: fingerprint must
+    // match this exact body; session must match the scan.
+    if proof.fingerprint != body_fingerprint(body)
+        || proof.message_id.is_empty() || proof.session.is_empty() {
+        return false;
+    }
+    reconcile_confirm(&proof.session, scan, before, body)
+        || (scan.0.as_deref() == Some(proof.session.as_str())
+            && unique_tail_confirm(before, &proof.pre_submit_users,
+                                   &scan.1, body))
+}
+/// PR90 rework: strict Unknown/Attempting credential binding.
+/// Returns Ok(Some(session)) only when every present credential
+/// field agrees with this message id + body fingerprint + the
+/// proof-file credential; Ok(None) only for a fully credential-
+/// less legacy intent with no proof file; Err(()) on any partial
+/// or conflicting credential (caller must not confirm/ACK).
+pub fn verify_reconcile_credential(
+    session: Option<&str>, message_id: Option<&str>,
+    fingerprint: Option<&str>, stage: Option<&str>,
+    file: Option<&RecoverProof>, id: &str, body: &str)
+    -> Result<Option<String>, ()> {
+    let fp = body_fingerprint(body);
+    if let Some(p) = file {
+        if p.message_id != id || p.fingerprint != fp
+            || p.session.is_empty()
+            || !matches!(p.stage.as_str(), "readback" | "maybe_submitted") {
+            return Err(());
+        }
+    }
+    let any = session.is_some() || message_id.is_some()
+        || fingerprint.is_some() || stage.is_some();
+    if !any {
+        return Ok(file.map(|p| p.session.clone()));
+    }
+    // Partial credential is a conflict, never a downgrade.
+    let (Some(s), Some(m), Some(f)) = (session, message_id, fingerprint)
+        else { return Err(()); };
+    if s.is_empty() || m != id || f != fp
+        || stage.is_some_and(|x| !matches!(x, "readback" | "maybe_submitted")) {
+        return Err(());
+    }
+    if file.is_some_and(|p| p.session != s) { return Err(()); }
+    Ok(Some(s.to_string()))
+}
+/// Reconcile-only scan (Busy allowed). Distinct type so it can
+/// never be passed as an ordinary deliverable snapshot.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReconcileScan {
+    pub session: String,
+    pub rows: Vec<Turn>,
+    pub busy: bool,
+    pub minimized: Option<bool>,
+}
+pub fn parse_reconcile_snapshot(raw: &str) -> Option<ReconcileScan> {
+    let v: serde_json::Value = serde_json::from_str(raw).ok()?;
+    if v["reconcile"].as_bool() != Some(true) { return None; }
+    let session = v["session"].as_str()
+        .filter(|s| !s.is_empty())?.to_string();
+    let busy = v["busy"].as_bool()?;
+    let (s2, rows) = parse_snapshot(raw)?;
+    if s2.as_deref() != Some(session.as_str()) || rows.is_empty()
+        || !rows.iter().any(|r| r.role == "user") { return None; }
+    Some(ReconcileScan { session, rows, busy,
+        minimized: v["minimized"].as_bool() })
+}
 /// 0115 disposal receipt: only the sender's verified clear
 /// outcomes count; anything else is not disposal.
 /// 0115 (8137181285) disposal outcome. Retry = busy/read failure/
@@ -479,9 +623,20 @@ impl GptAdapter {
     fn reread_confirmed(&self, before: &[Turn], body: &str,
                         proof: Option<&RecoverProof>) -> bool {
         match proof {
+            // Maybe-submitted: Busy read-only reconcile + unique
+            // tail. Readback: ordinary first; Busy reconcile may
+            // only confirm echo, never authorize press/clear.
+            Some(p) if p.stage == "maybe_submitted" =>
+                self.read_reconcile_snapshot()
+                    .map(|sc| reconcile_confirm_maybe(p,
+                        &(Some(sc.session), sc.rows), before, body))
+                    .unwrap_or(false),
             Some(p) => self.read_snapshot()
                 .map(|sc| reconcile_confirm(&p.session, &sc, before, body))
-                .unwrap_or(false),
+                .unwrap_or_else(|_| self.read_reconcile_snapshot()
+                    .map(|sc| reconcile_confirm(&p.session,
+                        &(Some(sc.session), sc.rows), before, body))
+                    .unwrap_or(false)),
             None => self.read_session()
                 .map(|a| confirm_delivery(before, &a, body))
                 .unwrap_or(false),
@@ -497,6 +652,30 @@ impl GptAdapter {
         }
         let raw = run_worker(&self.ax_bin, &self.bundle_id, "{}", 5)?;
         parse_snapshot(&raw).ok_or(AdapterError::Unknown)
+    }
+    /// Explicit reconcile-only read (ax.m {"reconcile":true}):
+    /// pure Busy allowed, complete user rows, same 5s budget.
+    /// Result is confirm-only; callers must not feed it to
+    /// ordinary delivery/ready/clear/nudge gates.
+    pub fn read_reconcile_snapshot(&self)
+        -> Result<ReconcileScan, AdapterError> {
+        if self.bundle_id.split('.').count() < 2 {
+            return Err(AdapterError::Unknown);
+        }
+        let started = std::time::Instant::now();
+        let out = run_worker(&self.ax_bin, &self.bundle_id,
+                             "{\"reconcile\":true}", 5)
+            .and_then(|raw| parse_reconcile_snapshot(&raw)
+                .ok_or(AdapterError::Unknown));
+        // No body/session text: result + window flag + duration.
+        match &out {
+            Ok(sc) => eprintln!("reconcile read ok busy={} minimized={:?} rows={} duration_ms={}",
+                sc.busy, sc.minimized, sc.rows.len(),
+                started.elapsed().as_millis()),
+            Err(e) => eprintln!("reconcile read failed reason={} duration_ms={}",
+                Self::read_outcome(e), started.elapsed().as_millis()),
+        }
+        out
     }
     pub fn read_session(&self) -> Result<Vec<Turn>, AdapterError> {
         Ok(self.read_snapshot()?.1)
@@ -600,7 +779,7 @@ impl GptAdapter {
             "clear_own_draft": true,
             "recover_proof": {"session": proof.session,
                 "message_id": proof.message_id,
-                "fingerprint": proof.fingerprint, "stage": proof.stage},
+                "fingerprint": proof.fingerprint, "stage": proof.stage, "pre_submit_users": proof.pre_submit_users},
             "before": before.iter().map(|t| serde_json::json!(
                 {"role": t.role, "text": t.text})).collect::<Vec<_>>()});
         match run_worker(&self.sender_bin, &self.bundle_id, &req.to_string(), 22) {
@@ -627,7 +806,7 @@ impl GptAdapter {
             "proof_file": proof_file.map(|p| p.to_string_lossy().into_owned()),
             "recover_proof": recover_proof.map(|p| serde_json::json!({
                 "session": p.session, "message_id": p.message_id,
-                "fingerprint": p.fingerprint, "stage": p.stage})), "before": before.iter().map(|t| serde_json::json!({"role": t.role, "text": t.text})).collect::<Vec<_>>()});
+                "fingerprint": p.fingerprint, "stage": p.stage, "pre_submit_users": p.pre_submit_users})), "before": before.iter().map(|t| serde_json::json!({"role": t.role, "text": t.text})).collect::<Vec<_>>()});
         let proof_recoverable = || proof_file.and_then(|p|
             read_proof_file(p, message_id, Some(&body_fingerprint(body))));
         // 8137241898: bind proof session BEFORE any fresh_echo
@@ -639,15 +818,23 @@ impl GptAdapter {
         // press writes maybe_submitted to the proof file before
         // pressing; the stale in-memory readback must never
         // downgrade it on timeout/uncertain outcomes.
-        let bound_proof = || merge_latest_stage(
-            recover_proof.cloned(), proof_recoverable(),
-            proof_file.is_some() && recover_proof.is_some());
         // history_changed proof-write failure must not reuse a
         // stale credential from an earlier attempt.
         if recover_proof.is_none() {
             if let Some(p) = proof_file { let _ = std::fs::remove_file(p); }
         }
-        match run_worker(&self.sender_bin, &self.bundle_id, &req.to_string(), 22) {
+        let worker = run_worker(&self.sender_bin, &self.bundle_id, &req.to_string(), 22);
+        let file = proof_recoverable();
+        let bound = merge_latest_stage(
+            recover_proof.cloned(), file.clone(),
+            proof_file.is_some() && recover_proof.is_some());
+        // Never fall through to a sessionless reread on conflict,
+        // including a strong receipt or an uncertain worker exit.
+        if (recover_proof.is_some() && bound.is_none())
+            || (file.is_none() && proof_file.is_some_and(|p| p.try_exists().unwrap_or(true))) {
+            return SendOutcome::Unknown("credential_conflict".into());
+        }
+        match worker {
             Ok(raw) => {
                 let receipt: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
                 let proof = receipt["ledger_echo_proof"]
@@ -656,7 +843,6 @@ impl GptAdapter {
                     .to_string();
                 let strong = receipt["ledger_fresh_echo"].as_bool() == Some(true)
                     && matches!(proof.as_str(), "full_history" | "unique_user_tail");
-                let bound = bound_proof();
                 let reread = self.reread_confirmed(before, body, bound.as_ref());
                 let outcome = classify(
                     receipt["sent"].as_bool() == Some(true)
@@ -671,7 +857,7 @@ impl GptAdapter {
                 // never Parked awaiting restart.
                 match outcome {
                     SendOutcome::Unknown(_) if !reread => {
-                        match proof_recoverable() {
+                        match file {
                             Some(p) => SendOutcome::Recoverable(p),
                             None => outcome,
                         }
@@ -682,7 +868,6 @@ impl GptAdapter {
             Err(AdapterError::WorkerFailed(35, out)) => {
                 // No trusted proof -> Unknown (reconcile only), never Wait.
                 parse_35(&out, body, message_id).unwrap_or_else(|| {
-                    let bound = bound_proof();
                     if self.reread_confirmed(before, body, bound.as_ref()) {
                         SendOutcome::Delivered("reread".into())
                     } else if let Some(proof) = bound {
@@ -711,7 +896,6 @@ impl GptAdapter {
                 SendOutcome::Failed(format!("prewrite_code={code}"))
             }
             Err(e) => {
-                let bound = bound_proof();
                 if self.reread_confirmed(before, body, bound.as_ref()) {
                     SendOutcome::Delivered("reread".into())
                 } else if let Some(proof) = bound {
@@ -738,12 +922,15 @@ mod tests {
     use super::*;
     #[test]
     fn worker_stderr_never_pollutes_sender_stdout() {
+        let line = "sender press minimized=Some(true) press_no=1 message_id=gpt:7";
+        assert!(press_diagnostic(line));
+        assert!(!press_diagnostic(&format!("{line} extra")));
         // exit35/exit16 with non-empty stderr: stdout JSON intact.
         for code in [35, 16] {
             let path = std::env::temp_dir().join(format!(
                 "bridge2-worker-{}-{code}.sh", std::process::id()));
             std::fs::write(&path, format!(
-                "#!/bin/sh\necho '{{\"kind\":\"x\"}}'\necho diag >&2\nexit {code}\n")).unwrap();
+                "#!/bin/sh\necho '{{\"kind\":\"x\"}}'\necho diag >&2\necho '{line}' >&2\nexit {code}\n")).unwrap();
             #[cfg(unix)] { use std::os::unix::fs::PermissionsExt;
                 std::fs::set_permissions(&path,
                     std::fs::Permissions::from_mode(0o755)).unwrap(); }
@@ -879,7 +1066,16 @@ mod tests {
         // readback; missing file on recovery downgrades.
         let rec = RecoverProof { session: "s".into(),
             message_id: "gpt:7".into(), fingerprint: fp.clone(),
-            reason: "r".into(), stage: "readback".into() };
+            reason: "r".into(), stage: "readback".into(), pre_submit_users: vec!["a".into()] };
+        let mut other = rec.clone();
+        other.session = "other".into();
+        let merged = merge_latest_stage(Some(rec.clone()), Some(other), true);
+        let user = |s: &str| Turn { role: "user".into(), text: s.into() };
+        let foreign = (Some("other".into()), vec![user("a"), user("msg")]);
+        assert_eq!(rec.fingerprint, body_fingerprint("msg"));
+        assert!(!merged.as_ref().is_some_and(|p|
+            reconcile_confirm_maybe(p, &foreign, &[user("a")], "msg")));
+        assert!(merged.is_none());
         let mut file = rec.clone(); file.stage = "maybe_submitted".into();
         assert_eq!(merge_latest_stage(Some(rec.clone()), Some(file), true)
             .unwrap().stage, "maybe_submitted");
@@ -971,6 +1167,76 @@ mod tests {
         assert!(reconcile_confirm("s", &agree, &before, "msg"));
         assert!(parse_snapshot("not json").is_none());
         assert!(parse_snapshot("[]").is_none());
+    }
+    #[test]
+    fn busy_reconcile_unique_tail_and_parse() {
+        let t = |r: &str, x: &str| Turn { role: r.into(), text: x.into() };
+        let before = vec![t("user","a"), t("assistant","r1"),
+                          t("user","b"), t("assistant","r2")];
+        let after = vec![t("user","b"), t("assistant","rX"),
+                         t("user","msg")];
+        let ev = vec!["a".to_string(), "b".to_string()];
+        let proof = RecoverProof { session: "s".into(),
+            message_id: "gpt:7".into(),
+            fingerprint: body_fingerprint("msg"), reason: "r".into(),
+            stage: "maybe_submitted".into(),
+            pre_submit_users: ev.clone() };
+        assert!(unique_tail_confirm(&before, &ev, &after, "msg"));
+        assert!(reconcile_confirm_maybe(&proof,
+            &(Some("s".into()), after.clone()), &before, "msg"));
+        // Missing evidence: NO downgrade confirm, even though
+        // before alone would have matched (copied-before trap).
+        assert!(!unique_tail_confirm(&before, &[], &after, "msg"));
+        let mut noev = proof.clone(); noev.pre_submit_users.clear();
+        assert!(!reconcile_confirm_maybe(&noev,
+            &(Some("s".into()), after.clone()), &before, "msg"));
+        // Inconsistent evidence / wrong fingerprint / wrong session.
+        assert!(!unique_tail_confirm(&before,
+            &["x".to_string(), "b".to_string()], &after, "msg"));
+        let mut badfp = proof.clone();
+        badfp.fingerprint = body_fingerprint("other");
+        assert!(!reconcile_confirm_maybe(&badfp,
+            &(Some("s".into()), after.clone()), &before, "msg"));
+        assert!(!reconcile_confirm_maybe(&proof,
+            &(Some("x".into()), after.clone()), &before, "msg"));
+        // No echo / duplicate anchor / extra user.
+        assert!(!unique_tail_confirm(&before, &ev, &before, "msg"));
+        let dup = vec![t("user","b"), t("user","b")];
+        assert!(!unique_tail_confirm(&dup,
+            &["b".to_string(), "b".to_string()],
+            &[t("user","b"), t("user","msg")], "msg"));
+        assert!(!unique_tail_confirm(&before, &ev,
+            &[t("user","b"), t("user","other"), t("user","msg")], "msg"));
+        // Historical same body without increase vs evidence.
+        let hist = vec![t("user","msg"), t("user","b")];
+        assert!(!unique_tail_confirm(&hist,
+            &["msg".to_string(), "b".to_string()],
+            &[t("user","b"), t("user","msg")], "msg"));
+        // Strict credential binding: partial/conflict = Err.
+        let fp = body_fingerprint("msg");
+        assert_eq!(verify_reconcile_credential(None, None, None, None,
+            None, "gpt:7", "msg"), Ok(None));
+        assert_eq!(verify_reconcile_credential(Some("s"),
+            Some("gpt:7"), Some(&fp), Some("maybe_submitted"),
+            Some(&proof), "gpt:7", "msg"), Ok(Some("s".into())));
+        assert!(verify_reconcile_credential(Some("s"), None, None,
+            Some("maybe_submitted"), None, "gpt:7", "msg").is_err());
+        assert!(verify_reconcile_credential(Some("s"),
+            Some("gpt:8"), Some(&fp), None, None, "gpt:7", "msg").is_err());
+        assert!(verify_reconcile_credential(Some("s"),
+            Some("gpt:7"), Some("bad"), None, None, "gpt:7", "msg").is_err());
+        let mut other = proof.clone(); other.session = "x".into();
+        assert!(verify_reconcile_credential(Some("s"),
+            Some("gpt:7"), Some(&fp), None, Some(&other),
+            "gpt:7", "msg").is_err());
+        // Parse: busy+minimized, fail-closed variants.
+        let ok = parse_reconcile_snapshot(
+            r#"{"reconcile":true,"session":"s","busy":true,"minimized":true,"rows":[{"role":"user","text":"b"},{"role":"user","text":"msg"}]}"#).unwrap();
+        assert!(ok.busy && ok.minimized == Some(true));
+        assert!(parse_reconcile_snapshot(
+            r#"{"session":"s","busy":true,"rows":[{"role":"user","text":"b"}]}"#).is_none());
+        assert!(parse_reconcile_snapshot(
+            r#"{"reconcile":true,"session":"","busy":true,"rows":[{"role":"user","text":"b"}]}"#).is_none());
     }
     #[test]
     fn historical_same_body_not_delivered() {

@@ -1,5 +1,5 @@
 use crate::channel::{Channel, FETCH_BUSY};
-use crate::gpt_adapter::{body_fingerprint, confirm_delivery, merge_latest_stage, read_proof_file, reconcile_confirm, ClearOutcome, GptAdapter, RecoverProof, SendOutcome, Turn};
+use crate::gpt_adapter::{body_fingerprint, confirm_delivery, merge_latest_stage, read_proof_file, reconcile_confirm, reconcile_confirm_maybe, verify_reconcile_credential, ClearOutcome, GptAdapter, RecoverProof, SendOutcome, Turn};
 use crate::heartbeat::{Heartbeat, Tick};
 use crate::muse_adapter::MuseAdapter;
 use crate::patrol::{now_ms, Agent, Patrol, Snapshot};
@@ -1308,6 +1308,45 @@ impl Runtime {
         }
         ok
     }
+    /// 0115 A supplement: ONE Parked ACK closing for every
+    /// terminal isolation branch. Persist Parked first, then
+    /// double_ack; only on ACK success persist ack_confirmed=true
+    /// (still Parked, never Delivered/replay). Persist failure is
+    /// an explicit Error, never reported as success.
+    async fn park_and_ack(&self, msg: &async_nats::jetstream::Message,
+                          target: &str, id: &str, seq: u64,
+                          parked: State) -> DeliverResult {
+        let reason = match &parked {
+            State::Parked { reason, .. } => reason.clone(),
+            _ => return DeliverResult::Error("park_not_parked".into()),
+        };
+        let started = std::time::Instant::now();
+        if !self.commit(id, Some(parked)) {
+            eprintln!("deliver {target} seq={seq} outcome Error reason=persist_parked ack=not_attempted duration_ms={}", started.elapsed().as_millis());
+            return DeliverResult::Error("persist_parked".into());
+        }
+        eprintln!("deliver {target} seq={seq} outcome Parked reason={reason}");
+        if !Self::ack(msg, target, id).await {
+            eprintln!("deliver {target} seq={seq} outcome Waiting reason=ack_failed_after_park ack=failed duration_ms={}", started.elapsed().as_millis());
+            return DeliverResult::Waiting;
+        }
+        eprintln!("deliver {target} seq={seq} parked_ack ack=ok duration_ms={}", started.elapsed().as_millis());
+        if let Some(State::Parked { before, first_unknown_ms, reason,
+            session, message_id, fingerprint, stage, attempts, .. })
+            = self.state_of(id) {
+            if !self.commit(id, Some(State::Parked {
+                before, first_unknown_ms, reason, ack_confirmed: true,
+                session, message_id, fingerprint, stage, attempts })) {
+                eprintln!("deliver {target} seq={seq} outcome Error reason=persist_parked_ack ack=ok persist=failed duration_ms={}", started.elapsed().as_millis());
+                return DeliverResult::Error("persist_parked_ack".into());
+            }
+        } else {
+            eprintln!("deliver {target} seq={seq} outcome Error reason=parked_state_lost ack=ok persist=failed duration_ms={}", started.elapsed().as_millis());
+            return DeliverResult::Error("parked_state_lost".into());
+        }
+        eprintln!("deliver {target} seq={seq} parked_ack ack=ok persist=ok duration_ms={}", started.elapsed().as_millis());
+        DeliverResult::Done
+    }
     /// Highest local delivery-state sequence for a target
     /// (Attempting/Unknown/Failed/Delivered/Parked), for the
     /// Issue42 broker-watermark conflict check. Nudge intents use
@@ -1493,7 +1532,7 @@ impl Runtime {
                 ..
             }) => {
                 if Self::ack(&msg, target, &id).await {
-                    self.commit(
+                    if self.commit(
                         &id,
                         Some(State::Parked {
                             before,
@@ -1506,10 +1545,15 @@ impl Runtime {
                             stage,
                             attempts,
                         }),
-                    );
-                    DeliverResult::Done
+                    ) {
+                        eprintln!("deliver {target} seq={seq} parked_ack ack=ok persist=ok");
+                        DeliverResult::Done
+                    } else {
+                        eprintln!("deliver {target} seq={seq} outcome Error reason=persist_parked_ack ack=ok persist=failed");
+                        DeliverResult::Error("persist_parked_ack".into())
+                    }
                 } else {
-                    eprintln!("deliver {target} seq={seq} outcome Waiting reason=ack_failed state=parked");
+                    eprintln!("deliver {target} seq={seq} outcome Waiting reason=ack_failed state=parked ack=failed");
                     DeliverResult::Waiting
                 }
             }
@@ -1548,27 +1592,55 @@ impl Runtime {
                         &proof_file_path(&self.state_file, &id),
                         &id, Some(&body_fingerprint(&body)))
                 } else { None };
-                let bound_session = match (&session, &file_proof) {
-                    (Some(s), Some(p)) if *s != p.session => None,
-                    (Some(s), _) => Some(s.clone()),
-                    (None, Some(p)) => Some(p.session.clone()),
-                    (None, None) => None,
-                };
-                let proof_bound = session.is_some() || file_proof.is_some();
+                // PR90 rework: strict ID/fingerprint/session
+                // binding before reconcile; partial/conflicting
+                // credential never confirms or ACKs.
+                let binding = verify_reconcile_credential(
+                    session.as_deref(), message_id.as_deref(),
+                    fingerprint.as_deref(), stage.as_deref(),
+                    file_proof.as_ref(), &id, &body);
+                let credential_conflict = binding.is_err() || (target == "gpt"
+                    && file_proof.is_none() && self.proof_file(&id).try_exists().unwrap_or(true));
+                if credential_conflict {
+                    eprintln!("deliver {target} seq={seq} outcome Waiting reason=credential_conflict reconcile=skipped");
+                }
+                let bound_session = binding.ok().flatten().filter(|_| !credential_conflict);
+                let proof_bound = credential_conflict
+                    || session.is_some() || message_id.is_some()
+                    || fingerprint.is_some() || stage.is_some()
+                    || file_proof.is_some();
+                let maybe = stage.as_deref() == Some("maybe_submitted")
+                    || file_proof.as_ref().is_some_and(
+                        |p| p.stage == "maybe_submitted");
+                let reconcile_started = std::time::Instant::now();
                 let confirmed = if let (Some(session), "gpt") =
                     (&bound_session, target) {
+                    // Busy read-only reconcile replaces this read
+                    // for bound intents; unique-tail only if
+                    // maybe_submitted. Never feeds ready/clear.
                     let g = gpt.clone();
-                    tokio::task::spawn_blocking(move || g.read_snapshot())
-                        .await
-                        .ok()
-                        .and_then(|r| r.ok())
-                        .is_some_and(|sc| reconcile_confirm(session, &sc, &before, &body))
+                    let sc = tokio::task::spawn_blocking(
+                        move || g.read_reconcile_snapshot())
+                        .await.ok().and_then(|r| r.ok())
+                        .map(|r| (Some(r.session), r.rows));
+                    sc.as_ref().is_some_and(|sc| if maybe {
+                        // Evidence only from the verified proof
+                        // file; state alone carries none.
+                        match &file_proof {
+                            Some(p) => reconcile_confirm_maybe(p, sc, &before, &body),
+                            None => reconcile_confirm(session, sc, &before, &body),
+                        }
+                    } else {
+                        reconcile_confirm(session, sc, &before, &body)
+                    })
                 } else if proof_bound {
                     false
                 } else {
                     let snap = snapshot.lock().unwrap();
                     snap.fresh(now, heartbeat_ms) && confirm_delivery(&before, &snap.turns, &body)
                 };
+                eprintln!("deliver {target} seq={seq} reconcile confirmed={confirmed} maybe={maybe} credential_conflict={credential_conflict} duration_ms={}",
+                    reconcile_started.elapsed().as_millis());
                 if confirmed {
                     if !self.commit(&id, Some(State::Delivered)) {
                         return DeliverResult::Error("persist_delivered".into());
@@ -1584,7 +1656,7 @@ impl Runtime {
                         eprintln!("deliver {target} seq={seq} outcome Waiting reason=ack_failed_after_reconcile");
                         DeliverResult::Waiting
                     }
-                } else if target == "gpt"
+                } else if target == "gpt" && !credential_conflict
                     && matches!(self.state_of(&id),
                                 Some(State::Unknown { .. }
                                      | State::Attempting { .. }))
@@ -1628,43 +1700,7 @@ impl Runtime {
                         stage: stage.clone(),
                         attempts,
                     };
-                    if !self.commit(&id, Some(parked)) {
-                        return DeliverResult::Error("persist_parked".into());
-                    }
-                    eprintln!("deliver {target} seq={seq} outcome Parked reason={reason}");
-                    if Self::ack(&msg, target, &id).await {
-                        if let Some(State::Parked {
-                            before,
-                            first_unknown_ms,
-                            reason,
-                            session,
-                            message_id,
-                            fingerprint,
-                            stage,
-                            attempts,
-                        ..
-                        }) = self.state_of(&id)
-                        {
-                            self.commit(
-                                &id,
-                                Some(State::Parked {
-                                    before,
-                                    first_unknown_ms,
-                                    reason,
-                                    ack_confirmed: true,
-                                    session,
-                                    message_id,
-                                    fingerprint,
-                                    stage,
-                                    attempts,
-                                }),
-                            );
-                        }
-                        DeliverResult::Done
-                    } else {
-                        eprintln!("deliver {target} seq={seq} outcome Waiting reason=ack_failed_after_park");
-                        DeliverResult::Waiting
-                    }
+                    self.park_and_ack(&msg, target, &id, seq, parked).await
                 } else {
                     eprintln!("deliver {target} seq={seq} outcome Waiting reason=unknown_unconfirmed state_reason={reason:?} age_ms={} proof_bound={proof_bound} session_bound={} attempts={attempts}",
                         now.saturating_sub(first_unknown_ms), bound_session.is_some());
@@ -1717,10 +1753,23 @@ impl Runtime {
                     _ => 0,
                 };
                 let recover_proof = match &existing {
-                    Some(State::Recoverable { session, message_id, fingerprint, stage, reason, .. }) =>
-                        Some(RecoverProof { session: session.clone(),
+                    Some(State::Recoverable { session, message_id, fingerprint, stage, reason, .. }) => {
+                        // Evidence/conflict from the persisted
+                        // proof file only; mismatch voids evidence
+                        // and downgrades stage, never ACKs on it.
+                        let file = if target == "gpt" {
+                            read_proof_file(&self.proof_file(&id), &id,
+                                Some(&body_fingerprint(&body)))
+                        } else { None };
+                        let base = RecoverProof { session: session.clone(),
                             message_id: message_id.clone(),
-                            fingerprint: fingerprint.clone(), stage: stage.clone(), reason: reason.clone() }),
+                            fingerprint: fingerprint.clone(), stage: stage.clone(),
+                            reason: reason.clone(), pre_submit_users: vec![] };
+                        let invalid = target == "gpt" && file.is_none()
+                            && self.proof_file(&id).try_exists().unwrap_or(true);
+                        merge_latest_stage(Some(base), file, target == "gpt")
+                            .filter(|_| !invalid)
+                    }
                     _ => None,
                 };
                 let recover_attempts = match &existing {
@@ -1731,6 +1780,18 @@ impl Runtime {
                     Some(State::Recoverable { started_ms, .. }) => *started_ms,
                     _ => 0,
                 };
+                if let (None, Some(State::Recoverable { before, session,
+                    message_id, fingerprint, .. })) = (&recover_proof, &existing) {
+                    // Retain the original identity and deadline. Never let a
+                    // conflicting file turn a recovery into a new send.
+                    if !self.commit(&id, Some(State::Unknown {
+                        before: before.clone(), first_unknown_ms: recover_started,
+                        reason: "credential_conflict".into(), session: Some(session.clone()),
+                        message_id: Some(message_id.clone()), fingerprint: Some(fingerprint.clone()),
+                        stage: Some("maybe_submitted".into()), attempts: recover_attempts,
+                    })) { return DeliverResult::Error("persist_unknown".into()); }
+                    return DeliverResult::Waiting;
+                }
                 let before = if let (Some(proof), Some(State::Recoverable { before, .. })) =
                     (&recover_proof, &existing) {
                     if proof.message_id != id
@@ -1752,13 +1813,35 @@ impl Runtime {
                     // ONE AX scan: session+history from same snapshot.
                     // Never patrol turns + separate identity read: a
                     // session switch between reads could false-ACK.
-                    let scan = if target == "gpt" {
+                    let scan = if target == "gpt"
+                        && proof.stage == "readback" {
                         let g = gpt.clone();
                         tokio::task::spawn_blocking(move || g.read_snapshot())
                             .await.ok().and_then(|r| r.ok())
                     } else { None };
-                    if scan.as_ref().is_some_and(|sc|
+                    // Busy reconcile: maybe -> unique-tail;
+                    // readback ordinary failure -> echo confirm
+                    // only, scan below stays ordinary for
+                    // continuous/ready/clear gates.
+                    let busy_confirmed = if scan.as_ref().is_some_and(|sc|
                         reconcile_confirm(&proof.session, sc, before, &body)) {
+                        true
+                    } else if target == "gpt" {
+                        let g = gpt.clone();
+                        let rsc = tokio::task::spawn_blocking(
+                            move || g.read_reconcile_snapshot())
+                            .await.ok().and_then(|r| r.ok())
+                            .map(|r| (Some(r.session), r.rows));
+                        rsc.as_ref().is_some_and(|sc|
+                            if proof.stage == "maybe_submitted" {
+                                reconcile_confirm_maybe(
+                                    proof, sc, before, &body)
+                            } else {
+                                reconcile_confirm(
+                                    &proof.session, sc, before, &body)
+                            })
+                    } else { false };
+                    if busy_confirmed {
                         if !self.commit(&id, Some(State::Delivered)) {
                             return DeliverResult::Error("persist_delivered".into());
                         }
@@ -1795,13 +1878,7 @@ impl Runtime {
                             stage: Some(proof.stage.clone()),
                             attempts: recover_attempts,
                         };
-                        if !self.commit(&id, Some(parked)) {
-                            return DeliverResult::Error("persist_parked".into());
-                        }
-                        if Self::ack(&msg, target, &id).await {
-                            return DeliverResult::Done;
-                        }
-                        return DeliverResult::Waiting;
+                        return self.park_and_ack(&msg, target, &id, seq, parked).await;
                     }
                     // Bounded: 3 recovery attempts consumed and the
                     // reconcile above did not confirm delivery ->
@@ -1839,13 +1916,7 @@ impl Runtime {
                                     stage: Some(proof.stage.clone()),
                                     attempts: recover_attempts,
                                 };
-                                if !self.commit(&id, Some(parked)) {
-                                    return DeliverResult::Error("persist_parked".into());
-                                }
-                                if Self::ack(&msg, target, &id).await {
-                                    return DeliverResult::Done;
-                                }
-                                return DeliverResult::Waiting;
+                                return self.park_and_ack(&msg, target, &id, seq, parked).await;
                             }
                             if scan.is_some() {
                                 if !self.commit(&id, Some(State::Recoverable {
@@ -1888,13 +1959,7 @@ impl Runtime {
                                     stage: Some(proof.stage.clone()),
                                     attempts: recover_attempts,
                                 };
-                                if !self.commit(&id, Some(parked)) {
-                                    return DeliverResult::Error("persist_parked".into());
-                                }
-                                if Self::ack(&msg, target, &id).await {
-                                    return DeliverResult::Done;
-                                }
-                                return DeliverResult::Waiting;
+                                return self.park_and_ack(&msg, target, &id, seq, parked).await;
                             }
                             ClearOutcome::Retry => {
                                 if !self.commit(&id, Some(
@@ -1947,24 +2012,7 @@ impl Runtime {
                             stage: Some(proof.stage.clone()),
                             attempts: recover_attempts,
                         };
-                        if !self.commit(&id, Some(parked)) {
-                            return DeliverResult::Error("persist_parked".into());
-                        }
-                        if Self::ack(&msg, target, &id).await {
-                            if let Some(State::Parked {
-                                before, first_unknown_ms, reason, session,
-                                message_id, fingerprint, stage, attempts, ..
-                            }) = self.state_of(&id) {
-                                self.commit(&id, Some(State::Parked {
-                                    before, first_unknown_ms, reason,
-                                    ack_confirmed: true, session,
-                                    message_id, fingerprint, stage, attempts,
-                                }));
-                            }
-                            return DeliverResult::Done;
-                        }
-                        eprintln!("deliver {target} seq={seq} outcome Waiting reason=ack_failed_after_exhausted_park");
-                        return DeliverResult::Waiting;
+                        return self.park_and_ack(&msg, target, &id, seq, parked).await;
                     }
                     if !continuous {
                         if scan.is_some() && !self.commit(&id, Some(State::Recoverable {
@@ -2130,10 +2178,12 @@ impl Runtime {
                         // outcome credential (pressed -> maybe).
                         let proof = if target == "gpt"
                             && !id.starts_with("nudge:") {
-                            merge_latest_stage(Some(proof),
+                            merge_latest_stage(Some(proof.clone()),
                                 read_proof_file(&self.proof_file(&id), &id,
                                     Some(&body_fingerprint(&body))),
-                                is_recovery).unwrap()
+                                is_recovery).unwrap_or_else(|| RecoverProof {
+                                    stage: "maybe_submitted".into(), ..proof
+                                })
                         } else { proof };
                         if proof.message_id != id
                             || proof.fingerprint != body_fingerprint(&body)
@@ -2259,42 +2309,7 @@ impl Runtime {
                                         stage: None,
                                         attempts: 0,
                                     };
-                                    if !self.commit(&id, Some(parked)) {
-                                        return DeliverResult::Error("persist_parked".into());
-                                    }
-                                    if Self::ack(&msg, target, &id).await {
-                                        if let Some(State::Parked {
-                                            before,
-                                            first_unknown_ms,
-                                            reason,
-                                            session,
-                                            message_id,
-                                            fingerprint,
-                                            stage,
-                                            attempts,
-                        ..
-                                        }) = self.state_of(&id)
-                                        {
-                                            self.commit(
-                                                &id,
-                                                Some(State::Parked {
-                                                    before,
-                                                    first_unknown_ms,
-                                                    reason,
-                                                    ack_confirmed: true,
-                                                    session,
-                                                    message_id,
-                                                    fingerprint,
-                                                    stage,
-                                                    attempts,
-                                                }),
-                                            );
-                                        }
-                                        DeliverResult::Done
-                                    } else {
-                                        eprintln!("deliver {target} seq={seq} outcome Waiting reason=ack_failed_after_failed_park");
-                                        DeliverResult::Waiting
-                                    }
+                                    self.park_and_ack(&msg, target, &id, seq, parked).await
                                 } else if !self
                                     .commit(&id, Some(State::Failed { attempts, reason }))
                                 {
@@ -2884,6 +2899,31 @@ mod tests {
             Some(State::Parked { .. })));
         let _ = std::fs::remove_file(&file);
         for p in proofs { let _ = std::fs::remove_file(&p); }
+    }
+    #[test]
+    fn parked_ack_persist_and_restart() {
+        // ACK success path persists ack_confirmed=true and a
+        // restart reloads Parked (never Delivered/replay).
+        let file = tmp_state("parked-ack");
+        let _ = std::fs::remove_file(&file);
+        let rt = Runtime::load(file.clone());
+        let parked = |ack: bool| State::Parked {
+            before: vec![], first_unknown_ms: 1, reason: "x".into(),
+            ack_confirmed: ack, session: Some("s".into()),
+            message_id: Some("gpt:7".into()),
+            fingerprint: Some(body_fingerprint("msg")),
+            stage: Some("maybe_submitted".into()), attempts: 0 };
+        assert!(rt.commit("gpt:7", Some(parked(false))));
+        assert!(rt.commit("gpt:7", Some(parked(true))));
+        let rt = Runtime::load(file.clone());
+        assert!(matches!(rt.state_of("gpt:7"),
+            Some(State::Parked { ack_confirmed: true, .. })));
+        // Persist failure is explicit: unwritable state path
+        // commit returns false and memory stays uncommitted.
+        let bad = Runtime::load(file.with_file_name("no-such-dir-0115/state.txt"));
+        assert!(!bad.commit("gpt:7", Some(parked(true))));
+        assert!(bad.state_of("gpt:7").is_none());
+        let _ = std::fs::remove_file(&file);
     }
     #[test]
     fn pending_read_hard_timeout() {

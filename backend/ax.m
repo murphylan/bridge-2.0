@@ -285,6 +285,32 @@ static NSArray *collectRows(NSUInteger limit, BOOL allowPartial){
     return rows;
 }
 static NSArray *collect(void){return collectRows(5,NO);}
+// 0115 A supplement: reconcile-only rows. Complete user rows are
+// mandatory; only a generating trailing assistant may be omitted.
+// No middle row is ever skipped.
+static NSArray *collectReconcile(void){
+    NSMutableArray *rows=[NSMutableArray array];
+    cleanedRows=cleanedParts=0;
+    for(NSUInteger i=0;i<turns.count;i++){
+        NSDictionary *turn=turns[i];
+        NSUInteger removed=0;
+        NSString *text=cleanMessageParts(turn[@"role"],turn[@"parts"],&removed);
+        if(removed){cleanedRows++;cleanedParts+=removed;}
+        BOOL invalid=turn[@"invalid"] || ![text stringByTrimmingCharactersInSet:
+              NSCharacterSet.whitespaceAndNewlineCharacterSet].length;
+        if(invalid){
+            if(busy && i==turns.count-1 &&
+               [turn[@"role"] isEqual:@"assistant"])continue;
+            return nil;
+        }
+        if(busy && i==turns.count-1 &&
+           [turn[@"role"] isEqual:@"assistant"])continue;
+        [rows addObject:@{@"role":turn[@"role"],@"text":text}];
+    }
+    BOOL hasUser=NO;
+    for(NSDictionary *r in rows) if([r[@"role"] isEqual:@"user"])hasUser=YES;
+    return hasUser?rows:nil;
+}
 // Match the proven Python ChatGPTAdapter draft.strip() policy.
 // The Unicode whitespace set is Python str.isspace(): do not treat zero-width
 // characters, placeholder text, or unreadable values as an empty composer.
@@ -450,7 +476,8 @@ int main(int argc, const char *argv[]){
 
         if(![req isKindOfClass:NSDictionary.class])return 17;
         BOOL probe=[req[@"probe"] isEqual:@YES];
-        BOOL readOnly=probe || [req[@"trace"] isEqual:@YES];
+        BOOL reconcile=[req[@"reconcile"] isEqual:@YES] && !probe;
+        BOOL readOnly=probe || reconcile || [req[@"trace"] isEqual:@YES];
         // This CLI is read-only. The single Rust ChatGPTAdapter owns sending.
         if(req[@"send"])return 17;
         if(!AXIsProcessTrusted())return 10;
@@ -463,9 +490,32 @@ int main(int argc, const char *argv[]){
         id win=window(app);
         if(!win)return 11;
         resetScan();walk(win,NO,0);
-        if(broken || busy || regions!=1 || !turns.count){
+        if(broken || regions!=1 || !turns.count || (busy && !reconcile)){
             exit12Diagnostic(@"cli_read",win,YES);
             return 12;
+        }
+        if(reconcile){
+            // Pure-Busy (or idle) read-only echo reconcile: same
+            // window/session rechecked, complete user rows, no
+            // AXEnhanced/focus/press/clear/restore. Result must
+            // never feed ordinary delivery/nudge/publish gates.
+            if(!sessionTitle.length)return 12;
+            NSArray *rrows=collectReconcile();
+            if(!rrows.count)return 13;
+            if(![win isEqual:window(app)])return 23;
+            id min=attr(win,@"AXMinimized");
+            BOOL minKnown=[min isKindOfClass:NSNumber.class] &&
+                CFGetTypeID((__bridge CFTypeRef)min)==CFBooleanGetTypeID();
+            NSDictionary *snap=@{@"session":sessionTitle,@"rows":rrows,
+                @"busy":@(busy),
+                @"minimized":minKnown?@([min boolValue]):NSNull.null,
+                @"reconcile":@YES};
+            NSData *json=[NSJSONSerialization dataWithJSONObject:snap options:0 error:NULL];
+            fprintf(stderr,"ax_reconcile busy=%d rows=%lu minimized=%s\n",
+                busy,(unsigned long)rrows.count,
+                minKnown?([min boolValue]?"true":"false"):"null");
+            [NSFileHandle.fileHandleWithStandardOutput writeData:json];
+            return 0;
         }
         BOOL expanded=[req[@"expanded"] isEqual:@YES] && !probe;
         NSArray *rows=expanded?collectRows(0,NO):collect();

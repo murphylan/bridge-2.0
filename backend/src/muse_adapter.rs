@@ -166,7 +166,14 @@ impl MuseAdapter {
     pub fn send(&self, body: &str, before: &[Turn]) -> SendOutcome {
         // Absolute 30s budget starts before status checks.
         let started = std::time::Instant::now();
-        if body.trim().is_empty() || !self.status_ok() {
+        if body.trim().is_empty() {
+            return SendOutcome::Failed("identity".into());
+        }
+        // status+threads is a transient CLI probe, not identity
+        // proof: under backlog load it intermittently exceeds its
+        // budget and seq head looped Failed identity. Retry once;
+        // explicit --thread on send remains the identity binding.
+        if !self.status_ok() && !self.status_ok() {
             return SendOutcome::Failed("identity".into());
         }
         let mut extra = vec!["--wait", "15"];

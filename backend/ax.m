@@ -427,8 +427,19 @@ void *bridge_ax_scan(int *status){
         *status=23;
         if(![win isEqual:window(app)])return NULL;
         id draft=editors==1?attr(editor,@"AXValue"):nil;
+        // 0115 press diagnostics: identity of the unique send
+        // button in THIS snapshot (label + enabled only).
+        id sendLabel=nil, sendEnabled=nil;
+        if(sends==1 && sendButton){
+            sendLabel=attr(sendButton,@"AXTitle");
+            if(![sendLabel isKindOfClass:NSString.class] || ![sendLabel length])
+                sendLabel=attr(sendButton,@"AXDescription");
+            sendEnabled=attr(sendButton,@"AXEnabled");
+        }
         NSDictionary *data=@{@"session":sessionTitle?:@"", @"busy":@(busy),
             @"editors":@(editors), @"sends":@(sends), @"rows":rows,
+            @"send_label":[sendLabel isKindOfClass:NSString.class]?sendLabel:NSNull.null,
+            @"send_enabled":[sendEnabled isKindOfClass:NSNumber.class]?@([sendEnabled boolValue]):NSNull.null,
             @"draft":[draft isKindOfClass:NSString.class]?draft:NSNull.null};
         NSData *json=[NSJSONSerialization dataWithJSONObject:data options:0 error:NULL];
         if(!json){*status=13;return NULL;}

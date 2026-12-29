@@ -378,6 +378,29 @@ pub fn merge_latest_stage(recover: Option<RecoverProof>,
         (None, f) => f,
     }
 }
+/// 0115 restore10: sender-facing credential for the ONE
+/// deadline-gated maybe_submitted resubmit (and, at the attempt
+/// bound, own-draft disposal). This NEVER downgrades the
+/// persisted proof/state, which stay maybe_submitted until the
+/// sender writes a fresh proof: it only lets the existing
+/// recover path run, where the sender re-proves session +
+/// message id + fingerprint + byte-exact own draft +
+/// history_continuous + no echo increase before any press or
+/// clear. Foreign/edited/empty draft, echo, or history drift
+/// is draft_blocked with zero press/clear. The caller (Runtime)
+/// must already have gated on reconcile deadline expiry,
+/// unconfirmed/no-echo reconcile evidence, and the attempt
+/// bound; this helper only binds identity.
+pub fn maybe_resubmit_proof(proof: &RecoverProof, message_id: &str,
+                            body: &str) -> Option<RecoverProof> {
+    if proof.stage != "maybe_submitted" || proof.session.is_empty()
+        || proof.message_id != message_id
+        || proof.fingerprint != body_fingerprint(body) {
+        return None;
+    }
+    Some(RecoverProof { stage: "readback".into(),
+        reason: "maybe_resubmit_authorized".into(), ..proof.clone() })
+}
 /// Exit 35 is trusted only with a structured proof bound to this
 /// exact message id + body fingerprint + session. Anything else
 /// returns None (caller maps to Unknown, never Wait).
@@ -514,10 +537,16 @@ pub fn unique_tail_confirm(before: &[Turn], evidence: &[String],
     let count = |v: &[&str]| v.iter().filter(|t| **t == body).count();
     count(&new) == count(&ev) + 1
 }
-/// Maybe-submitted reconcile ONLY: ordinary confirm first, then
-/// unique-tail when assistant change / sliding window broke it.
-/// Never used for ordinary delivery, press, clear or nudge.
-pub fn reconcile_confirm_maybe(proof: &RecoverProof,
+/// Proof-bound reconcile confirm, any stage: ordinary confirm
+/// first, then unique-tail when assistant/history change or a
+/// sliding window broke it. A history_changed outcome alone
+/// never vetoes valid delivery evidence, but the unique tail
+/// still requires REAL persisted pre-submit evidence, the
+/// exact body as newest user, and an exact count increase of
+/// one against that evidence; missing evidence never confirms
+/// on a copied before. Never used for ordinary (proof-less)
+/// delivery, press, clear or nudge authorization.
+pub fn reconcile_confirm_proof(proof: &RecoverProof,
     scan: &(Option<String>, Vec<Turn>), before: &[Turn], body: &str) -> bool {
     // Strict binding before any confirm/ACK: fingerprint must
     // match this exact body; session must match the scan.
@@ -529,6 +558,11 @@ pub fn reconcile_confirm_maybe(proof: &RecoverProof,
         || (scan.0.as_deref() == Some(proof.session.as_str())
             && unique_tail_confirm(before, &proof.pre_submit_users,
                                    &scan.1, body))
+}
+/// Maybe-submitted reconcile ONLY (see reconcile_confirm_proof).
+pub fn reconcile_confirm_maybe(proof: &RecoverProof,
+    scan: &(Option<String>, Vec<Turn>), before: &[Turn], body: &str) -> bool {
+    reconcile_confirm_proof(proof, scan, before, body)
 }
 /// PR90 rework: strict Unknown/Attempting credential binding.
 /// Returns Ok(Some(session)) only when every present credential
@@ -631,10 +665,13 @@ impl GptAdapter {
                     .map(|sc| reconcile_confirm_maybe(p,
                         &(Some(sc.session), sc.rows), before, body))
                     .unwrap_or(false),
+            // Readback (incl. history_changed proof): unique
+            // tail with real evidence may confirm; the
+            // history_changed reason alone is not a veto.
             Some(p) => self.read_snapshot()
-                .map(|sc| reconcile_confirm(&p.session, &sc, before, body))
+                .map(|sc| reconcile_confirm_proof(p, &sc, before, body))
                 .unwrap_or_else(|_| self.read_reconcile_snapshot()
-                    .map(|sc| reconcile_confirm(&p.session,
+                    .map(|sc| reconcile_confirm_proof(p,
                         &(Some(sc.session), sc.rows), before, body))
                     .unwrap_or(false)),
             None => self.read_session()
@@ -1237,6 +1274,86 @@ mod tests {
             r#"{"session":"s","busy":true,"rows":[{"role":"user","text":"b"}]}"#).is_none());
         assert!(parse_reconcile_snapshot(
             r#"{"reconcile":true,"session":"","busy":true,"rows":[{"role":"user","text":"b"}]}"#).is_none());
+    }
+    #[test]
+    fn maybe_resubmit_proof_binds_identity_only() {
+        let proof = RecoverProof { session: "s".into(),
+            message_id: "gpt:7".into(),
+            fingerprint: body_fingerprint("msg"), reason: "r".into(),
+            stage: "maybe_submitted".into(),
+            pre_submit_users: vec!["a".into(), "b".into()] };
+        let sender = maybe_resubmit_proof(&proof, "gpt:7", "msg").unwrap();
+        // Sender-facing readback; original persisted proof and
+        // its evidence are retained unchanged.
+        assert_eq!(sender.stage, "readback");
+        assert_eq!(proof.stage, "maybe_submitted");
+        assert_eq!(sender.session, "s");
+        assert_eq!(sender.pre_submit_users, proof.pre_submit_users);
+        // Wrong id/body, empty session, readback stage: none.
+        assert!(maybe_resubmit_proof(&proof, "gpt:8", "msg").is_none());
+        assert!(maybe_resubmit_proof(&proof, "gpt:7", "other").is_none());
+        let mut empty = proof.clone(); empty.session.clear();
+        assert!(maybe_resubmit_proof(&empty, "gpt:7", "msg").is_none());
+        let mut readback = proof.clone();
+        readback.stage = "readback".into();
+        assert!(maybe_resubmit_proof(&readback, "gpt:7", "msg").is_none());
+    }
+    #[test]
+    fn history_changed_unique_tail_confirms_readback_proof() {
+        let t = |r: &str, x: &str| Turn { role: r.into(), text: x.into() };
+        let before = vec![t("user","a"), t("assistant","r1"),
+                          t("user","b"), t("assistant","r2")];
+        // Assistant history changed + window slid; exact echo
+        // is newest user with a unique retained anchor.
+        let after = vec![t("user","b"), t("assistant","rX"),
+                         t("user","msg")];
+        let scan = (Some("s".to_string()), after.clone());
+        let proof = RecoverProof { session: "s".into(),
+            message_id: "gpt:7".into(),
+            fingerprint: body_fingerprint("msg"),
+            reason: "history_changed".into(),
+            stage: "readback".into(),
+            pre_submit_users: vec!["a".into(), "b".into()] };
+        assert!(reconcile_confirm_proof(&proof, &scan, &before, "msg"));
+        // No real evidence / wrong session / extra user / no
+        // echo: history change alone never confirms.
+        let mut noev = proof.clone(); noev.pre_submit_users.clear();
+        assert!(!reconcile_confirm_proof(&noev, &scan, &before, "msg"));
+        assert!(!reconcile_confirm_proof(&proof,
+            &(Some("x".into()), after.clone()), &before, "msg"));
+        let extra = (Some("s".to_string()),
+            vec![t("user","b"), t("user","other"), t("user","msg")]);
+        assert!(!reconcile_confirm_proof(&proof, &extra, &before, "msg"));
+        assert!(!reconcile_confirm_proof(&proof,
+            &(Some("s".into()), before.clone()), &before, "msg"));
+        // End to end in the adapter: sender Err16
+        // history_changed must not veto the reread echo proof.
+        let dir = std::env::temp_dir();
+        let sender = dir.join(format!(
+            "bridge2-hist-sender-{}.sh", std::process::id()));
+        let ax = dir.join(format!(
+            "bridge2-hist-ax-{}.sh", std::process::id()));
+        std::fs::write(&sender, "#!/bin/sh\ncat >/dev/null\n\
+            echo '{\"postwrite_check\":\"history_changed\"}'\nexit 16\n")
+            .unwrap();
+        std::fs::write(&ax, "#!/bin/sh\ncat >/dev/null\n\
+            echo '{\"reconcile\":true,\"session\":\"s\",\"busy\":false,\
+            \"rows\":[{\"role\":\"user\",\"text\":\"b\"},{\"role\":\
+            \"assistant\",\"text\":\"rX\"},{\"role\":\"user\",\
+            \"text\":\"msg\"}]}'\n").unwrap();
+        #[cfg(unix)] { use std::os::unix::fs::PermissionsExt;
+            for f in [&sender, &ax] {
+                std::fs::set_permissions(f,
+                    std::fs::Permissions::from_mode(0o755)).unwrap();
+            } }
+        let ad = GptAdapter { ax_bin: ax.clone(),
+            sender_bin: sender.clone(),
+            bundle_id: "com.example.app".into() };
+        assert_eq!(ad.send_recover_proof("msg", &before, "gpt:7",
+            Some(&proof), None),
+            SendOutcome::Delivered("reread".into()));
+        let _ = std::fs::remove_file(&sender);
+        let _ = std::fs::remove_file(&ax);
     }
     #[test]
     fn historical_same_body_not_delivered() {

@@ -90,7 +90,7 @@ pub fn check_send(
     Ok(())
 }
 pub fn confirm_delivery(before: &[Turn], after: &[Turn], body: &str) -> bool {
-    // Exact, uniquely continuous history. The initial snapshot must
+    // Uniquely continuous history. The initial snapshot must
     // establish a real boundary; visible historical text is not an echo.
     if before.is_empty() || before == after || body.trim().is_empty() {
         return false;
@@ -100,9 +100,7 @@ pub fn confirm_delivery(before: &[Turn], after: &[Turn], body: &str) -> bool {
     // uniqueness: contains-count +1 and exactly one new user.
     let count = |rows: &[Turn]| rows.iter()
         .filter(|r| r.role == "user" && r.text.contains(body.trim())).count();
-    if count(after) != count(before) + 1 {
-        return false;
-    }
+    let mut prefix = 0;
     let mut overlaps = (1..=before.len().min(after.len()))
         .filter(|&n| before[before.len()-n..] == after[..n]);
     let overlap = overlaps.next();
@@ -118,6 +116,9 @@ pub fn confirm_delivery(before: &[Turn], after: &[Turn], body: &str) -> bool {
             if overlap.is_some() || expanded.next().is_some() {
                 return false;
             }
+            // The reader may expose older rows outside the original
+            // patrol window. Compare only the uniquely aligned interval.
+            prefix = i;
             i + before.len()
         } else if let Some(n) = overlap {
             n
@@ -129,6 +130,7 @@ pub fn confirm_delivery(before: &[Turn], after: &[Turn], body: &str) -> bool {
     } else {
         return false;
     };
+    if count(&after[prefix..]) != count(before) + 1 { return false; }
     let mut users = after[boundary..].iter().filter(|r| r.role == "user");
     users.next().is_some_and(|r| r.text.contains(body.trim())) && users.next().is_none()
 }
@@ -156,7 +158,7 @@ fn press_diagnostic(line: &str) -> bool {
     // Fixed keys only, message_id required, never body text.
     let mut parts = line.split_ascii_whitespace();
     if parts.next() != Some("sender") { return false; }
-    if !matches!(parts.next(), Some("press"|"prepress"|"press_result"|"postpress"|"history_changed_proceed"|"fresh_scan_failed"|"fresh_scan_mismatch")) { return false; }
+    if !matches!(parts.next(), Some("async_maybe"|"prepress_scan"|"press"|"prepress"|"press_result"|"postpress"|"history_changed_proceed"|"fresh_scan_failed"|"fresh_scan_mismatch")) { return false; }
     let rest: Vec<&str> = parts.collect();
     rest.iter().any(|t| t.strip_prefix("message_id=")
         .is_some_and(|id| id.starts_with("gpt:") || id.starts_with("nudge:gpt:")))
@@ -276,8 +278,8 @@ pub struct RecoverProof {
     pub fingerprint: String,
     pub reason: String,
     /// 0115A rework: credential stage贯穿落盘/重启/press/clear.
-    /// Only "readback" (exact readback, provably unsubmitted)
-    /// authorizes press/clear; "maybe_submitted" is reconcile-only.
+    /// write_pending needs a fresh exact readback before a first press.
+    /// Only readback permits disposal. maybe_submitted is reconcile-only.
     pub stage: String,
     /// PR90 rework: REAL last pre-submit user sequence, persisted
     /// in the proof file by the sender (initial scan users, proven
@@ -294,9 +296,8 @@ pub fn body_fingerprint(body: &str) -> String {
     body.hash(&mut h);
     format!("{:016x}", h.finish())
 }
-/// 0115: sender-persisted ownership proof, written only after
-/// AXValue + same-session exact readback, before press. Valid only
-/// with wrote+readback, non-empty session, exact message id, and
+/// Sender evidence distinguishes a delayed write from exact readback
+/// and a possible press. Each requires a non-empty session, exact id, and
 /// (when the caller knows it) exact body fingerprint. Runtime
 /// load() passes fingerprint=None (body not yet fetched); the
 /// adopted fingerprint is then bound against the real body in
@@ -305,20 +306,23 @@ pub fn read_proof_file(path: &Path, message_id: &str,
                        fingerprint: Option<&str>) -> Option<RecoverProof> {
     let raw = std::fs::read_to_string(path).ok()?;
     let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    // Async maybe: wrote + async_write + maybe_submitted may
-    // carry readback=false; every other stage needs exact
-    // readback. Checked with stage below.
+    // A deferred first press requires an explicit, persisted zero-press proof.
     if v["wrote"].as_bool() != Some(true) {
         return None;
     }
     // Legacy proof without stage: reconcile-only, never an
     // actionable credential (return None -> Unknown path).
     let stage = v["stage"].as_str()
-        .filter(|s| matches!(*s, "readback" | "maybe_submitted"))?;
-    let async_ok = stage == "maybe_submitted"
-        && v["async_write"].as_bool() == Some(true);
-    if v["readback"].as_bool() != Some(true) && !async_ok {
-        return None;
+        .filter(|s| matches!(*s, "readback" | "write_pending" | "maybe_submitted"))?;
+    let async_write = v["async_write"].as_bool() == Some(true);
+    let readback = v["readback"].as_bool();
+    match stage {
+        "write_pending" if async_write && readback == Some(false)
+            && v["presses"].as_u64() == Some(0)
+            && v["submission_not_invoked"].as_bool() == Some(true) => {}
+        "readback" if readback == Some(true) && !async_write => {}
+        "maybe_submitted" if readback == Some(true) || async_write => {}
+        _ => return None,
     }
     let session = v["session"].as_str().filter(|s| !s.is_empty())?;
     if v["message_id"].as_str() != Some(message_id) {
@@ -334,6 +338,7 @@ pub fn read_proof_file(path: &Path, message_id: &str,
         .filter(|u: &Vec<String>| !u.is_empty()
             && u.iter().all(|x| !x.trim().is_empty()))
         .unwrap_or_default();
+    if stage == "write_pending" && pre_submit_users.is_empty() { return None; }
     Some(RecoverProof {
         session: session.into(),
         message_id: message_id.into(),
@@ -370,7 +375,7 @@ pub fn merge_latest_stage(recover: Option<RecoverProof>,
                 // Neither session can authorize a fresh echo.
                 None
             } else {
-                if f.stage == "maybe_submitted" { r.stage = f.stage; }
+                if r.stage != "maybe_submitted" { r.stage = f.stage; }
                 if r.pre_submit_users.is_empty() {
                     r.pre_submit_users = f.pre_submit_users;
                 } else if !f.pre_submit_users.is_empty()
@@ -386,29 +391,6 @@ pub fn merge_latest_stage(recover: Option<RecoverProof>,
         }
         (None, f) => f,
     }
-}
-/// 0115 restore10: sender-facing credential for the ONE
-/// deadline-gated maybe_submitted resubmit (and, at the attempt
-/// bound, own-draft disposal). This NEVER downgrades the
-/// persisted proof/state, which stay maybe_submitted until the
-/// sender writes a fresh proof: it only lets the existing
-/// recover path run, where the sender re-proves session +
-/// message id + fingerprint + byte-exact own draft +
-/// history_continuous + no echo increase before any press or
-/// clear. Foreign/edited/empty draft, echo, or history drift
-/// is draft_blocked with zero press/clear. The caller (Runtime)
-/// must already have gated on reconcile deadline expiry,
-/// unconfirmed/no-echo reconcile evidence, and the attempt
-/// bound; this helper only binds identity.
-pub fn maybe_resubmit_proof(proof: &RecoverProof, message_id: &str,
-                            body: &str) -> Option<RecoverProof> {
-    if proof.stage != "maybe_submitted" || proof.session.is_empty()
-        || proof.message_id != message_id
-        || proof.fingerprint != body_fingerprint(body) {
-        return None;
-    }
-    Some(RecoverProof { stage: "readback".into(),
-        reason: "maybe_resubmit_authorized".into(), ..proof.clone() })
 }
 /// Exit 35 is trusted only with a structured proof bound to this
 /// exact message id + body fingerprint + session. Anything else
@@ -521,7 +503,7 @@ pub fn reconcile_confirm(proof_session: &str, scan: &(Option<String>, Vec<Turn>)
 /// anchor / extra user: false.
 pub fn unique_tail_confirm(before: &[Turn], evidence: &[String],
                            after: &[Turn], body: &str) -> bool {
-    if body.is_empty() || evidence.is_empty()
+    if body.trim().is_empty() || evidence.is_empty()
         || evidence.iter().any(|x| x.trim().is_empty()) {
         return false;
     }
@@ -563,10 +545,28 @@ pub fn reconcile_confirm_proof(proof: &RecoverProof,
         || proof.message_id.is_empty() || proof.session.is_empty() {
         return false;
     }
-    reconcile_confirm(&proof.session, scan, before, body)
-        || (scan.0.as_deref() == Some(proof.session.as_str())
-            && unique_tail_confirm(before, &proof.pre_submit_users,
-                                   &scan.1, body))
+    if scan.0.as_deref() != Some(proof.session.as_str()) {
+        eprintln!("reconcile rejected reason=session_mismatch");
+        return false;
+    }
+    if confirm_delivery(before, &scan.1, body)
+        || unique_tail_confirm(before, &proof.pre_submit_users, &scan.1, body) {
+        return true;
+    }
+    let users = scan.1.iter().filter(|r| r.role == "user");
+    let reason = if !users.clone().last().is_some_and(|r| r.text.contains(body.trim())) {
+        "no_tail_echo"
+    } else if proof.pre_submit_users.is_empty() {
+        "missing_anchor"
+    } else if users.clone().filter(|r| r.text.contains(body.trim())).count()
+        != proof.pre_submit_users.iter().filter(|t| t.contains(body.trim())).count() + 1 {
+        "echo_delta"
+    } else {
+        "history_or_anchor_ambiguous"
+    };
+    eprintln!("reconcile rejected reason={reason} before_rows={} pre_users={} observed_users={}",
+        before.len(), proof.pre_submit_users.len(), users.count());
+    false
 }
 /// Maybe-submitted reconcile ONLY (see reconcile_confirm_proof).
 pub fn reconcile_confirm_maybe(proof: &RecoverProof,
@@ -588,7 +588,7 @@ pub fn verify_reconcile_credential(
     if let Some(p) = file {
         if p.message_id != id || p.fingerprint != fp
             || p.session.is_empty()
-            || !matches!(p.stage.as_str(), "readback" | "maybe_submitted") {
+            || !matches!(p.stage.as_str(), "readback" | "write_pending" | "maybe_submitted") {
             return Err(());
         }
     }
@@ -601,7 +601,7 @@ pub fn verify_reconcile_credential(
     let (Some(s), Some(m), Some(f)) = (session, message_id, fingerprint)
         else { return Err(()); };
     if s.is_empty() || m != id || f != fp
-        || stage.is_some_and(|x| !matches!(x, "readback" | "maybe_submitted")) {
+        || stage.is_some_and(|x| !matches!(x, "readback" | "write_pending" | "maybe_submitted")) {
         return Err(());
     }
     if file.is_some_and(|p| p.session != s) { return Err(()); }
@@ -976,6 +976,17 @@ mod tests {
         let ok = mk("ok", format!(r#"{{"session":"s","message_id":"gpt:9","fingerprint":"{fp}","stage":"maybe_submitted","pre_submit_users":["hi"],"wrote":true,"readback":false,"async_write":true}}"#));
         let p = read_proof_file(&ok, "gpt:9", Some(&fp)).unwrap();
         assert_eq!(p.stage, "maybe_submitted");
+        let mut v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&ok).unwrap()).unwrap();
+        v["stage"] = "write_pending".into();
+        for (presses, not_invoked, accepted) in [(0,false,false), (1,true,false), (0,true,true)] {
+            v["presses"] = presses.into();
+            v["submission_not_invoked"] = not_invoked.into();
+            std::fs::write(&ok, v.to_string()).unwrap();
+            assert_eq!(read_proof_file(&ok, "gpt:9", Some(&fp)).is_some(), accepted);
+        }
+        let pending = read_proof_file(&ok, "gpt:9", Some(&fp)).unwrap();
+        assert_eq!(merge_latest_stage(Some(p.clone()), Some(pending.clone()), true).unwrap().stage, "maybe_submitted");
+        assert_eq!(merge_latest_stage(Some(pending), Some(p), true).unwrap().stage, "maybe_submitted");
         // readback stage without exact readback: rejected.
         let bad = mk("bad", format!(r#"{{"session":"s","message_id":"gpt:9","fingerprint":"{fp}","stage":"readback","pre_submit_users":["hi"],"wrote":true,"readback":false,"async_write":true}}"#));
         assert!(read_proof_file(&bad, "gpt:9", Some(&fp)).is_none());
@@ -988,6 +999,8 @@ mod tests {
     fn worker_stderr_never_pollutes_sender_stdout() {
         let line = "sender press minimized=Some(true) press_no=1 message_id=gpt:7";
         assert!(press_diagnostic(line));
+        assert!(press_diagnostic("sender async_maybe stage=write_pending message_id=gpt:7"));
+        assert!(press_diagnostic("sender prepress_scan code=12 message_id=gpt:7"));
         assert!(!press_diagnostic(&format!("{line} extra")));
         // PR91 new formats + nudge id accepted, body rejected.
         assert!(press_diagnostic("sender press press_no=1 message_id=gpt:7 button_label=Some(\"Send\") draft_before=exact"));
@@ -1308,29 +1321,6 @@ mod tests {
             r#"{"reconcile":true,"session":"","busy":true,"rows":[{"role":"user","text":"b"}]}"#).is_none());
     }
     #[test]
-    fn maybe_resubmit_proof_binds_identity_only() {
-        let proof = RecoverProof { session: "s".into(),
-            message_id: "gpt:7".into(),
-            fingerprint: body_fingerprint("msg"), reason: "r".into(),
-            stage: "maybe_submitted".into(),
-            pre_submit_users: vec!["a".into(), "b".into()] };
-        let sender = maybe_resubmit_proof(&proof, "gpt:7", "msg").unwrap();
-        // Sender-facing readback; original persisted proof and
-        // its evidence are retained unchanged.
-        assert_eq!(sender.stage, "readback");
-        assert_eq!(proof.stage, "maybe_submitted");
-        assert_eq!(sender.session, "s");
-        assert_eq!(sender.pre_submit_users, proof.pre_submit_users);
-        // Wrong id/body, empty session, readback stage: none.
-        assert!(maybe_resubmit_proof(&proof, "gpt:8", "msg").is_none());
-        assert!(maybe_resubmit_proof(&proof, "gpt:7", "other").is_none());
-        let mut empty = proof.clone(); empty.session.clear();
-        assert!(maybe_resubmit_proof(&empty, "gpt:7", "msg").is_none());
-        let mut readback = proof.clone();
-        readback.stage = "readback".into();
-        assert!(maybe_resubmit_proof(&readback, "gpt:7", "msg").is_none());
-    }
-    #[test]
     fn history_changed_unique_tail_confirms_readback_proof() {
         let t = |r: &str, x: &str| Turn { role: r.into(), text: x.into() };
         let before = vec![t("user","a"), t("assistant","r1"),
@@ -1405,6 +1395,20 @@ mod tests {
         assert!(confirm_delivery(&b,&a,"hi"));
         assert!(!confirm_delivery(&[],&a,"hi"));
         assert!(!confirm_delivery(&a,&a,"hi"));
+        let mut expanded = vec![Turn {role:"user".into(), text:"old hi".into()}];
+        expanded.extend(a.clone());
+        assert!(confirm_delivery(&b,&expanded,"hi"));
+        assert!(!confirm_delivery(&b,&expanded[..2],"hi"));
+        let repeat = Turn { role:"user".into(), text:"继续".into() };
+        let old = vec![repeat.clone(), b[0].clone(), repeat.clone()];
+        let mut changed = old.clone();
+        changed[1].text = "rerendered".into();
+        changed.push(a[1].clone());
+        assert!(!confirm_delivery(&old,&changed,"hi"));
+        assert!(!unique_tail_confirm(&old,&["继续".into(),"继续".into()],
+            &[repeat,a[1].clone()],"hi"));
+        expanded.push(a[1].clone());
+        assert!(!confirm_delivery(&b,&expanded,"hi"));
     }
     #[test]
     fn echo() {

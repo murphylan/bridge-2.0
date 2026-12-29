@@ -1,5 +1,5 @@
 use crate::channel::{Channel, FETCH_BUSY};
-use crate::gpt_adapter::{body_fingerprint, confirm_delivery, maybe_resubmit_proof, merge_latest_stage, read_proof_file, reconcile_confirm, reconcile_confirm_proof, verify_reconcile_credential, ClearOutcome, GptAdapter, RecoverProof, SendOutcome, Turn};
+use crate::gpt_adapter::{body_fingerprint, confirm_delivery, merge_latest_stage, read_proof_file, reconcile_confirm, reconcile_confirm_proof, verify_reconcile_credential, ClearOutcome, GptAdapter, RecoverProof, SendOutcome, Turn};
 use crate::heartbeat::{Heartbeat, Tick};
 use crate::muse_adapter::MuseAdapter;
 use crate::patrol::{now_ms, Agent, Patrol, Snapshot};
@@ -142,40 +142,6 @@ fn recovery_evidence_expired(start: u64, now: u64, attempts: u32,
 fn recovery_exhausted(attempts: u32) -> bool {
     attempts >= RECOVERY_LIMIT
 }
-/// 0115 restore10: maybe_submitted after the reconcile
-/// deadline. Resubmit only on continuous no-echo evidence
-/// (recovery_scan_ok: same session, unique continuous user
-/// history, echo not increased) plus the fresh/idle ready
-/// gate; the sender then re-proves the byte-exact own draft
-/// before any press, so a foreign draft is never touched and
-/// this is never a blind resend. GateWait is bounded by
-/// attempts (one increment per extra UNKNOWN_LIMIT window,
-/// see maybe_gate_wait_due); Exhausted (attempt bound or the
-/// one resubmit already consumed) goes to proof-bound
-/// own-draft disposal, then Parked retaining proof.
-#[derive(Debug, PartialEq)]
-enum MaybeResubmit { Resubmit, GateWait, Exhausted }
-fn maybe_resubmit_decision(attempts: u32, continuous: bool,
-                           ready: bool, consumed: bool)
-                           -> MaybeResubmit {
-    if consumed || recovery_exhausted(attempts) {
-        MaybeResubmit::Exhausted
-    } else if continuous && ready {
-        // Uncertain submission: reconcile only, never auto-repress
-        // based on draft state (0115 ruling). Bounded GateWait
-        // then proof-bound own-draft disposal/Parked.
-        MaybeResubmit::GateWait
-    } else {
-        MaybeResubmit::GateWait
-    }
-}
-fn maybe_gate_wait_due(started_ms: u64, attempts: u32, now: u64) -> bool {
-    now >= started_ms.saturating_add(
-        UNKNOWN_LIMIT_MS.saturating_mul(u64::from(attempts) + 2))
-}
-fn maybe_resubmit_consumed(reason: &str) -> bool {
-    reason.starts_with("maybe_resubmit_consumed")
-}
 fn echo_count(rows: &[Turn], body: &str) -> usize {
     rows.iter()
         .filter(|r| r.role == "user" && r.text.contains(body.trim()))
@@ -310,7 +276,7 @@ fn decode(value: &str, now: u64) -> Option<State> {
         .filter(|s| !s.is_empty()).map(str::to_owned);
     let attempts = v["attempts"].as_u64().unwrap_or(0) as u32;
     let stage = || v["stage"].as_str()
-        .filter(|s| matches!(*s, "readback" | "maybe_submitted"))
+        .filter(|s| matches!(*s, "readback" | "write_pending" | "maybe_submitted"))
         .map(str::to_owned);
     match v["state"].as_str()? {
         "attempting" => {
@@ -375,7 +341,7 @@ fn decode(value: &str, now: u64) -> Option<State> {
                 v["session"].as_str().filter(|s| !s.is_empty()),
                 v["message_id"].as_str().filter(|s| !s.is_empty()),
                 v["fingerprint"].as_str().filter(|s| !s.is_empty()),
-                v["stage"].as_str().filter(|s| matches!(*s, "readback" | "maybe_submitted")),
+                v["stage"].as_str().filter(|s| matches!(*s, "readback" | "write_pending" | "maybe_submitted")),
             ) else {
                 // Proof lost: reconcile only, never resubmit.
                 return Some(State::Unknown {
@@ -602,7 +568,7 @@ impl Runtime {
                         let stage = if stage == "maybe_submitted"
                             || p.stage == "maybe_submitted" {
                             "maybe_submitted".into()
-                        } else { stage };
+                        } else { p.stage };
                         State::Recoverable {
                             before, started_ms, session, message_id,
                             fingerprint, stage, reason, attempts,
@@ -1839,7 +1805,6 @@ impl Runtime {
                     })) { return DeliverResult::Error("persist_unknown".into()); }
                     return DeliverResult::Waiting;
                 }
-                let mut maybe_resubmit = false;
                 let before = if let (Some(proof), Some(State::Recoverable { before, .. })) =
                     (&recover_proof, &existing) {
                     if proof.message_id != id
@@ -1862,21 +1827,13 @@ impl Runtime {
                     // Never patrol turns + separate identity read: a
                     // session switch between reads could false-ACK.
                     let scan = if target == "gpt"
-                        && proof.stage == "readback" {
+                        && matches!(proof.stage.as_str(), "readback" | "write_pending") {
                         let g = gpt.clone();
                         tokio::task::spawn_blocking(move || g.read_snapshot())
                             .await.ok().and_then(|r| r.ok())
                     } else { None };
-                    // Busy reconcile: proof-bound unique-tail
-                    // for either stage (history_changed alone
-                    // never vetoes valid echo evidence). The
-                    // reconcile scan is retained: for
-                    // maybe_submitted it is the no-echo /
-                    // continuous evidence for the one bounded
-                    // resubmit; readback continuous/clear gates
-                    // below stay on the ordinary scan.
-                    let mut reconcile_scan = None;
-                    let busy_confirmed = if scan.as_ref().is_some_and(|sc|
+                    // Busy snapshots are only for confirmation, never for actions.
+                    let confirmed = if scan.as_ref().is_some_and(|sc|
                         reconcile_confirm_proof(proof, sc, before, &body)) {
                         true
                     } else if target == "gpt" {
@@ -1885,16 +1842,15 @@ impl Runtime {
                             move || g.read_reconcile_snapshot())
                             .await.ok().and_then(|r| r.ok())
                             .map(|r| (Some(r.session), r.rows));
-                        let confirmed = rsc.as_ref().is_some_and(|sc|
-                            reconcile_confirm_proof(
-                                proof, sc, before, &body));
-                        reconcile_scan = rsc;
-                        confirmed
+                        rsc.as_ref().is_some_and(|sc|
+                            reconcile_confirm_proof(proof, sc, before, &body))
                     } else { false };
-                    if busy_confirmed {
+                    eprintln!("deliver {target} seq={seq} reconcile stage={} confirmed={confirmed}", proof.stage);
+                    if confirmed {
                         if !self.commit(&id, Some(State::Delivered)) {
                             return DeliverResult::Error("persist_delivered".into());
                         }
+                        eprintln!("deliver {target} seq={seq} outcome Delivered recovery_reconciled");
                         if !is_shell_receipt(&body) { self.note_delivered(target); }
                         if Self::ack(&msg, target, &id).await {
                             self.commit(&id, None);
@@ -1906,71 +1862,26 @@ impl Runtime {
                     // The AX scan awaits a worker. Sample freshness *after* it.
                     let snap = snapshot.lock().unwrap().clone();
                     let now = now_ms();
-                    let continuous = if proof.stage == "maybe_submitted" {
-                        recovery_scan_ok(reconcile_scan.as_ref(),
-                            &proof.session, before, &body)
-                    } else {
-                        recovery_scan_ok(scan.as_ref(),
-                            &proof.session, before, &body)
-                    };
+                    let continuous = recovery_scan_ok(scan.as_ref(), &proof.session, before, &body);
                     let ready = recovery_ready(snap.valid, snap.fresh(now, heartbeat_ms),
                                                snap.last_changed_at_ms, now);
-                    let reconcile_only = proof.stage != "readback";
-                    if reconcile_only && !unknown_expired(recover_started, now) {
+                    let uncertain = !matches!(proof.stage.as_str(), "readback" | "write_pending");
+                    if uncertain && !unknown_expired(recover_started, now) {
                         eprintln!("deliver {target} seq={seq} outcome Waiting reason=maybe_submitted_reconcile_only");
                         return DeliverResult::Waiting;
                     }
-                    // 0115 restore10: deadline expired and the
-                    // reconcile above did not confirm. Instead
-                    // of parking with our exact draft orphaned
-                    // in the editor, allow ONE bounded resubmit
-                    // through the existing recover path when
-                    // continuous no-echo evidence + ready gate
-                    // hold (sender re-proves the own exact
-                    // draft before pressing; foreign untouched).
-                    // Otherwise bounded gate-wait, then the
-                    // exhausted disposal below. Proof retained
-                    // in every branch; never a blind resend.
-                    let maybe_consumed = reconcile_only
-                        && maybe_resubmit_consumed(&proof.reason);
-                    if reconcile_only && target == "gpt" {
-                        match maybe_resubmit_decision(recover_attempts,
-                            continuous, ready, maybe_consumed) {
-                            MaybeResubmit::Resubmit => {
-                                maybe_resubmit = true;
-                                eprintln!("deliver {target} seq={seq} outcome Waiting reason=maybe_resubmit_authorized attempts={recover_attempts}");
-                            }
-                            MaybeResubmit::GateWait => {
-                                if maybe_gate_wait_due(recover_started,
-                                    recover_attempts, now)
-                                    && !self.commit(&id, Some(
-                                        State::Recoverable {
-                                            before: before.clone(),
-                                            started_ms: recover_started,
-                                            session: proof.session.clone(),
-                                            message_id: proof.message_id.clone(),
-                                            fingerprint: proof.fingerprint.clone(),
-                                            stage: proof.stage.clone(),
-                                            reason: "maybe_resubmit_gate_wait".into(),
-                                            attempts: recover_attempts + 1,
-                                        })) {
-                                    return DeliverResult::Error(
-                                        "persist_recoverable".into());
-                                }
-                                eprintln!("deliver {target} seq={seq} outcome Waiting reason=maybe_resubmit_gate_wait continuous={continuous} ready={ready} scan_present={} attempts={recover_attempts}",
-                                    reconcile_scan.is_some());
-                                return DeliverResult::Waiting;
-                            }
-                            MaybeResubmit::Exhausted => {}
-                        }
-                    } else if reconcile_only
-                        || recovery_evidence_expired(recover_started, now,
-                            recover_attempts, continuous, ready) {
+                    // Zero-press evidence permits a guarded first submit only.
+                    // It never authorizes disposal of a draft we did not read back.
+                    if uncertain || (proof.stage == "write_pending" && recovery_exhausted(recover_attempts))
+                        || recovery_evidence_expired(recover_started, now, recover_attempts, continuous, ready) {
                         let parked = State::Parked {
                             before: before.clone(),
                             first_unknown_ms: recover_started,
-                            reason: if proof.stage == "readback" { "recovery_evidence_expired" }
-                                    else { "maybe_submitted_unconfirmed" }.into(),
+                            reason: match proof.stage.as_str() {
+                                "write_pending" => "write_pending_unresolved",
+                                "readback" => "recovery_evidence_expired",
+                                _ => "maybe_submitted_unconfirmed",
+                            }.into(),
                             ack_confirmed: false,
                             session: Some(proof.session.clone()),
                             message_id: Some(proof.message_id.clone()),
@@ -1983,7 +1894,7 @@ impl Runtime {
                     // Bounded: 3 recovery attempts consumed and the
                     // reconcile above did not confirm delivery ->
                     // Parked retaining proof, ack/release head.
-                    if recovery_exhausted(recover_attempts) || maybe_consumed {
+                    if recovery_exhausted(recover_attempts) {
                         // 0115 safe disposal: clear the proof-bound
                         // own draft (sender fresh exact-draft/
                         // history/echo evidence; foreign draft
@@ -2034,14 +1945,9 @@ impl Runtime {
                             return DeliverResult::Waiting;
                         }
                         let outcome = if target == "gpt" {
-                            // Maybe proof at the bound: sender
-                            // re-proves exact own draft/history/
-                            // no-echo before clearing; foreign
-                            // draft untouched, never presses.
+                            // Only a proven readback can reach cleanup.
                             let (g, b, bf, i, p) = (gpt.clone(),
-                                body.clone(), before.clone(), id.clone(),
-                                maybe_resubmit_proof(proof, &id, &body)
-                                    .unwrap_or_else(|| proof.clone()));
+                                body.clone(), before.clone(), id.clone(), proof.clone());
                             tokio::task::spawn_blocking(move ||
                                 g.clear_own_draft(&b, &bf, &i, &p))
                                 .await.unwrap_or(ClearOutcome::Retry)
@@ -2153,30 +2059,7 @@ impl Runtime {
                 let started_ms = now_ms();
                 let attempt_session = recover_proof.as_ref().map(|p| p.session.clone());
                 let is_recovery = recover_proof.is_some();
-                // The one maybe resubmit consumes the whole
-                // recovery budget in the persisted Attempting
-                // state: a crash mid-send can never authorize
-                // a second resubmit. Zero-press outcomes
-                // (Failed prewrite / readback Recoverable)
-                // restore the ordinary increment below.
-                let attempt_no = if maybe_resubmit {
-                    RECOVERY_LIMIT
-                } else if is_recovery {
-                    recover_attempts + 1
-                } else { 0 };
-                // Sender-facing credential only; attempt_stage/
-                // session/fingerprint below stay on the original
-                // maybe_submitted proof, retained in state.
-                let send_proof = if maybe_resubmit {
-                    recover_proof.as_ref().and_then(|p|
-                        maybe_resubmit_proof(p, &id, &body))
-                } else { recover_proof.clone() };
-                if maybe_resubmit && send_proof.is_none() {
-                    // Fail closed: never fall through to a
-                    // proof-less normal send.
-                    eprintln!("deliver {target} seq={seq} outcome Waiting reason=maybe_resubmit_credential_missing");
-                    return DeliverResult::Waiting;
-                }
+                let attempt_no = if is_recovery { recover_attempts + 1 } else { 0 };
                 let prior_fingerprint = recover_proof.as_ref()
                     .map(|p| p.fingerprint.clone());
                 let attempt_stage = recover_proof.as_ref()
@@ -2186,7 +2069,7 @@ impl Runtime {
                 // -> Recoverable, fresh-scan gated). Normal sends
                 // persist NO proof: ownership proof is written by
                 // the sender to the proof file only after AXValue
-                // write + exact readback, before press.
+                // write. Any possible press must first persist maybe_submitted.
                 if !self.commit(
                     &id,
                     Some(State::Attempting {
@@ -2204,7 +2087,7 @@ impl Runtime {
                     // Intent not persisted: zero send.
                     return DeliverResult::Error("persist_attempting".into());
                 }
-                let Some(outcome) = self.send_bounded(&id, target, &body, &before, gpt, muse, send_proof).await
+                let Some(outcome) = self.send_bounded(&id, target, &body, &before, gpt, muse, recover_proof).await
                 else {
                     eprintln!("deliver {target} seq={seq} outcome Waiting reason=send_bounded_none is_recovery={is_recovery} attempt_no={attempt_no}");
                     return DeliverResult::Waiting;
@@ -2223,22 +2106,6 @@ impl Runtime {
                         _ => attempt_stage.clone(),
                     }
                 } else { attempt_stage.clone() };
-                // Maybe-resubmit outcome accounting: a maybe
-                // stage (press may have happened) consumes the
-                // budget and marks the one resubmit consumed;
-                // a readback stage proves zero press in this
-                // attempt, so only the ordinary increment is
-                // charged and normal recovery may continue.
-                let outcome_attempts = |stage: &str| {
-                    if maybe_resubmit && stage != "maybe_submitted" {
-                        recover_attempts + 1
-                    } else { attempt_no }
-                };
-                let outcome_reason = |reason: String, stage: &str| {
-                    if maybe_resubmit && stage == "maybe_submitted" {
-                        format!("maybe_resubmit_consumed:{reason}")
-                    } else { reason }
-                };
                 match outcome {
                     SendOutcome::Delivered(reason) => {
                         eprintln!("deliver {target} seq={seq} outcome Delivered {reason}");
@@ -2270,7 +2137,6 @@ impl Runtime {
                                     .map_or(true, |s| s == p.session))
                         } else { None };
                         if let Some(p) = file_proof {
-                            let stage = p.stage.clone();
                             if !self.commit(&id, Some(State::Recoverable {
                                 before,
                                 started_ms: if is_recovery {
@@ -2280,8 +2146,8 @@ impl Runtime {
                                 message_id: p.message_id,
                                 fingerprint: p.fingerprint,
                                 stage: p.stage,
-                                reason: outcome_reason(reason, &stage),
-                                attempts: outcome_attempts(&stage),
+                                reason,
+                                attempts: attempt_no,
                             })) {
                                 return DeliverResult::Error(
                                     "persist_recoverable".into());
@@ -2294,9 +2160,7 @@ impl Runtime {
                             Some(State::Unknown {
                                 before,
                                 first_unknown_ms: now_ms(),
-                                reason: outcome_reason(reason,
-                                    if is_recovery { "maybe_submitted" }
-                                    else { "" }),
+                                reason,
                                 session: attempt_session,
                                 message_id: if is_recovery {
                                     Some(id.clone())
@@ -2345,7 +2209,6 @@ impl Runtime {
                             eprintln!("deliver {target} seq={seq} outcome Waiting reason=recoverable_outcome_proof_mismatch");
                             return DeliverResult::Waiting;
                         }
-                        let stage = proof.stage.clone();
                         if !self.commit(&id, Some(State::Recoverable {
                             before,
                             started_ms: if is_recovery {
@@ -2355,8 +2218,8 @@ impl Runtime {
                             message_id: proof.message_id,
                             fingerprint: proof.fingerprint,
                             stage: proof.stage.clone(),
-                            reason: outcome_reason(proof.reason, &stage),
-                            attempts: outcome_attempts(&stage),
+                            reason: proof.reason,
+                            attempts: attempt_no,
                         })) { return DeliverResult::Error("persist_recoverable".into()); }
                         eprintln!("deliver {target} seq={seq} outcome Waiting reason=recoverable_next_patrol");
                         DeliverResult::Waiting
@@ -2364,15 +2227,6 @@ impl Runtime {
                     SendOutcome::Failed(reason) => {
                         eprintln!("deliver {target} seq={seq} outcome Failed {reason}");
                         if is_recovery {
-                            // Failed is prewrite (zero press
-                            // proven): a maybe resubmit rejected
-                            // here (foreign/echo/history/busy)
-                            // charges only the ordinary increment
-                            // and may retry within the bound;
-                            // the draft was never touched.
-                            let attempt_no = if maybe_resubmit {
-                                recover_attempts + 1
-                            } else { attempt_no };
                             // Each recovery attempt increments, even
                             // Wait/Unavailable (draft_blocked): no
                             // infinite loop. At bound: Parked
@@ -2920,7 +2774,7 @@ mod tests {
     }
     #[test]
     fn recovery_press_crash_restart_never_downgrades() {
-        // Attempting(readback) persisted, sender wrote
+        // Attempting(write_pending) persisted, sender wrote
         // maybe_submitted + pressed, crash before echo: restart
         // must yield maybe_submitted reconcile-only, zero press.
         let file = tmp_state("press-crash");
@@ -2931,7 +2785,7 @@ mod tests {
         let attempting = encode(&State::Attempting {
             before: before.clone(), started_ms: 7,
             session: Some("s".into()), message_id: Some("gpt:7".into()),
-            fingerprint: Some(fp.clone()), stage: Some("readback".into()),
+            fingerprint: Some(fp.clone()), stage: Some("write_pending".into()),
             attempts: 1,
         });
         std::fs::write(&file, format!("gpt:7\t{attempting}\n")).unwrap();
@@ -3088,45 +2942,16 @@ mod tests {
         assert!(pending_read_expired(600_000));
     }
     #[test]
-    fn maybe_resubmit_gate_bounded_and_consumed_once() {
-        use MaybeResubmit::*;
-        // Uncertain: reconcile only, never auto-repress.
-        assert_eq!(maybe_resubmit_decision(0, true, true, false),
-                   GateWait);
-        assert_eq!(maybe_resubmit_decision(2, true, true, false),
-                   GateWait);
-        // Any gate missing: bounded wait, never blind resend.
-        assert_eq!(maybe_resubmit_decision(0, false, true, false),
-                   GateWait);
-        assert_eq!(maybe_resubmit_decision(0, true, false, false),
-                   GateWait);
-        assert_eq!(maybe_resubmit_decision(0, false, false, false),
-                   GateWait);
-        // Attempt bound or consumed marker: disposal/Parked.
-        assert_eq!(maybe_resubmit_decision(3, true, true, false),
-                   Exhausted);
-        assert_eq!(maybe_resubmit_decision(0, true, true, true),
-                   Exhausted);
-        assert!(maybe_resubmit_consumed(
-            "maybe_resubmit_consumed:echo_missing"));
-        assert!(!maybe_resubmit_consumed("maybe_resubmit_gate_wait"));
-        // Gate-wait increments at most once per extra window.
-        assert!(!maybe_gate_wait_due(1_000, 0, 60_999));
-        assert!(maybe_gate_wait_due(1_000, 0, 61_000));
-        assert!(!maybe_gate_wait_due(1_000, 1, 90_999));
-        assert!(maybe_gate_wait_due(1_000, 1, 91_000));
-        // Consumed marker + maybe stage + bound survive a
-        // restart round-trip with the proof retained.
-        let state = State::Recoverable {
-            before: vec![Turn { role: "user".into(), text: "a".into() }],
-            started_ms: 1_000, session: "s".into(),
-            message_id: "gpt:7".into(),
-            fingerprint: body_fingerprint("msg"),
-            stage: "maybe_submitted".into(),
-            reason: "maybe_resubmit_consumed:echo_missing".into(),
-            attempts: RECOVERY_LIMIT,
-        };
-        assert_eq!(decode(&encode(&state), 99_000).unwrap(), state);
+    fn recoverable_stage_restart_keeps_press_boundary() {
+        for stage in ["write_pending", "maybe_submitted"] {
+            let state = State::Recoverable {
+                before: vec![Turn { role: "user".into(), text: "a".into() }],
+                started_ms: 1_000, session: "s".into(), message_id: "gpt:7".into(),
+                fingerprint: body_fingerprint("msg"), stage: stage.into(),
+                reason: "proof_file".into(), attempts: 1,
+            };
+            assert_eq!(decode(&encode(&state), 99_000).unwrap(), state);
+        }
     }
     #[test]
     fn historical_same_body_protection() {

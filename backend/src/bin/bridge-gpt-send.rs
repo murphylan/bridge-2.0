@@ -1,5 +1,5 @@
 //! Bridge 2.0 GPT sender: bounded worker, 8s prepress rescan recovery (3.9.6).
-use bridge_backend::gpt_adapter::{body_fingerprint, confirm_delivery, history_continuous, submit_not_taken_receipt, Turn as Row};
+use bridge_backend::gpt_adapter::{read_proof_file, body_fingerprint, confirm_delivery, history_continuous, submit_not_taken_receipt, Turn as Row};
 use serde::Deserialize;
 use serde_json::json;
 use std::{fs, io::{self, Read, Write}, path::{Path, PathBuf}, time::{Duration, Instant}};
@@ -111,7 +111,9 @@ fn write_proof_stage(path: &Path, session: &str, message_id: &str,
         "fingerprint":body_fingerprint(message),"stage":stage,
         "pre_submit_users":evidence,
         "wrote":true,"readback":readback,
-        "async_write":!readback}).to_string();
+        "async_write":!readback,
+        "presses": if stage == "write_pending" { Some(0) } else { None },
+        "submission_not_invoked":stage == "write_pending"}).to_string();
     let ok = (|| -> io::Result<()> {
         let mut f = fs::File::create(&tmp)?;
         f.write_all(body.as_bytes())?;
@@ -129,22 +131,21 @@ fn submit_not_taken(presses: usize, wrote: bool, session: &str, message_id: &str
         message_id, message));
     35
 }
-/// 0115 async confirm: own AXValue succeeded but exact
-/// readback never observed (minimized async commit), or echo
-/// already rose: possible-submit evidence. Persist
-/// maybe_submitted (readback=false, async_write=true) and
-/// return Err16; patrol reconcile settles on real body
-/// appearance, zero resubmit. No proof file: plain Err16.
+/// Only an unobserved write timeout before the first press is
+/// recoverable. An echo increase is always reconcile-only.
 fn async_maybe(proof_file: Option<&Path>, session: &str,
                message_id: &str, message: &str,
-               evidence: &[&str]) -> i32 {
+               evidence: &[&str], timeout: bool) -> i32 {
+    let stage = if timeout && !evidence.is_empty() {
+        "write_pending"
+    } else { "maybe_submitted" };
     if let Some(path) = proof_file {
         if !write_proof_stage(path, session, message_id, message,
-                              "maybe_submitted", evidence, false) {
+                              stage, evidence, false) {
             let _ = std::fs::remove_file(path);
         }
     }
-    eprintln!("sender async_maybe message_id={message_id}");
+    eprintln!("sender async_maybe stage={stage} message_id={message_id}");
     postwrite("readback_mismatch")
 }
 struct Sender<B> { backend: B, pause: PathBuf }
@@ -225,27 +226,40 @@ impl<B: AxBackend> Sender<B> {
         if s.busy { return Err(12); }
         if s.editors != 1 { return Err(30); }
         let draft = s.draft.as_deref().ok_or(33)?;
-        // Own-draft resume: exact match is provably our unsubmitted body.
+        // Same text alone never authorizes a recovery.
         // Foreign draft is never touched.
         let resume = draft == message;
         if let Some(p) = recover {
-            // Ownership = persisted proof bound to session+id+body;
-            // exact draft text alone never suffices.
             if p.session != s.session || p.message_id != message_id
-                || p.stage != "readback"
-                || p.fingerprint != body_fingerprint(message) || !resume {
+                || !matches!(p.stage.as_str(), "readback" | "write_pending")
+                || p.fingerprint != body_fingerprint(message) {
                 return Err(draft_blocked("proof_mismatch"));
             }
+            if p.stage == "write_pending" {
+                // A stale request must not cross a newer press marker.
+                let stored = proof_file.and_then(|path|
+                    read_proof_file(path, message_id, Some(&p.fingerprint)));
+                if !stored.is_some_and(|v| v.stage == p.stage && v.session == p.session
+                    && v.pre_submit_users == p.pre_submit_users) {
+                    return Err(draft_blocked("proof_mismatch"));
+                }
+                if user_texts(&s.rows) != p.pre_submit_users {
+                    return Err(draft_blocked("echo_suspected"));
+                }
+                if strip(draft).is_empty() { return Err(draft_blocked("draft_empty")); }
+            }
+            if !resume { return Err(draft_blocked("proof_mismatch")); }
         }
         // No recover_proof: ANY non-empty draft is protected,
         // including same-text (could be the user's own draft).
-        // Same text alone never authorizes AXPress.
         if recover.is_none() && !strip(draft).is_empty() { return Err(draft_blocked("foreign_draft")); }
         // Recheck after the Runtime-to-worker handoff, even for a matching draft.
-        if recover.is_some() && !history_continuous(before, &s.rows) {
+        let pending = recover.is_some_and(|p| p.stage == "write_pending");
+        if recover.is_some() && !history_continuous(before, &s.rows)
+            && !(pending && s.rows.ends_with(before) && !user_texts(before).is_empty()) {
             return Err(draft_blocked("window_changed"));
         }
-        if recover.is_some()
+        if recover.is_some() && !pending
             && echo_count(&s.rows, message) > echo_count(before, message) {
             return Err(draft_blocked("echo_suspected"));
         }
@@ -264,31 +278,44 @@ impl<B: AxBackend> Sender<B> {
         if own_write && !self.backend.set_value(&initial.handle, message) { return Err(postwrite("input_failed")); }
         let mut eligible = recover.is_some(); // exact recover draft proven; own_write until exact readback observed
 
+        let write_timeout = || async_maybe(proof_file, &s.session, message_id,
+            message, &user_texts(&s.rows), true);
         let mut history_changed = false;
         let next = loop {
             if !self.pause.is_file() { return Err(postwrite("pause_lost")); }
             let remaining = prepress_deadline.saturating_duration_since(self.backend.now());
             if remaining.is_zero() {
-                if own_write && !eligible { return Err(async_maybe(proof_file, &s.session, message_id, message, &user_texts(&s.rows))); }
+                if own_write && !eligible { return Err(write_timeout()); }
                 return Err(prepress_recoverable("prepress_timeout", eligible, own_write || recover.is_some(), &s.session, message_id, message)); }
             self.backend.wait(STEP.min(remaining));
             if !self.pause.is_file() { return Err(postwrite("pause_lost")); }
             if self.backend.now() >= prepress_deadline {
-                if own_write && !eligible { return Err(async_maybe(proof_file, &s.session, message_id, message, &user_texts(&s.rows))); }
+                if own_write && !eligible { return Err(write_timeout()); }
                 return Err(prepress_recoverable("prepress_timeout", eligible, own_write || recover.is_some(), &s.session, message_id, message)); }
             let result = self.backend.scan();
             if self.backend.now() >= prepress_deadline {
-                if own_write && !eligible { return Err(async_maybe(proof_file, &s.session, message_id, message, &user_texts(&s.rows))); }
+                if own_write && !eligible { return Err(write_timeout()); }
                 return Err(prepress_recoverable("prepress_timeout", eligible, own_write || recover.is_some(), &s.session, message_id, message)); }
             if !self.pause.is_file() { return Err(postwrite("pause_lost")); }
-            let Ok(next) = result else { continue; };
+            let next = match result {
+                Ok(next) => next,
+                Err(code) => {
+                    eprintln!("sender prepress_scan code={code} message_id={message_id}");
+                    continue;
+                }
+            };
             let n = &next.data;
-            if !self.backend.same_window(&initial.handle, &next.handle) || n.session != s.session {
+            let same_window = self.backend.same_window(&initial.handle, &next.handle);
+            let same_session = n.session == s.session;
+            eprintln!("sender prepress_scan message_id={message_id} same_window={same_window} same_session={same_session} draft={} sends={} editors={} busy={}",
+                draft_state(n.draft.as_deref(), message), n.sends, n.editors, n.busy);
+            if !same_window || !same_session {
                 continue; // temporary switch: never act outside original window/session
             }
             if n.editors == 1 && n.draft.as_deref() == Some(message)
                 && self.backend.current_window(&next.handle) { eligible = true; }
             if user_texts(&n.rows) != user_texts(&s.rows) {
+                if pending { return Err(draft_blocked("window_changed")); }
                 // 0115 restore10: history_changed alone no longer
                 // vetoes. Same window/session was re-proven above
                 // (other windows `continue`); with the exact own
@@ -305,7 +332,7 @@ impl<B: AxBackend> Sender<B> {
                     > echo_count(&s.rows, message) {
                     if own_write && !eligible {
                         return Err(async_maybe(proof_file, &s.session,
-                            message_id, message, &user_texts(&s.rows)));
+                            message_id, message, &user_texts(&s.rows), false));
                     }
                     if eligible && n.editors == 1
                         && n.draft.as_deref() == Some(message) {
@@ -329,8 +356,7 @@ impl<B: AxBackend> Sender<B> {
             // Minimized: AXValue commits asynchronously; early
             // readback may still show empty/placeholder ("\n")
             // draft. That is transient, not mismatch: keep
-            // rescanning until prepress deadline (then Err35
-            // zero-press recoverable, proof path retained).
+            // rescanning until the deadline, then persist zero-press evidence.
             // Only a non-empty different draft is mismatch.
             // 0115A: trim equality never authorizes press/clear;
             // only byte-exact readback breaks the loop.
@@ -341,7 +367,7 @@ impl<B: AxBackend> Sender<B> {
                 if own_write && echo_count(&n.rows, message)
                     > echo_count(&s.rows, message) {
                     return Err(async_maybe(proof_file, &s.session,
-                        message_id, message, &user_texts(&s.rows)));
+                        message_id, message, &user_texts(&s.rows), false));
                 }
                 return Err(postwrite("readback_mismatch"));
             }
@@ -351,10 +377,10 @@ impl<B: AxBackend> Sender<B> {
                 break next;
             }
         };
-        // 0115: readback proven above; persist proof BEFORE the
-        // press. Persist failure: zero press, Err35
-        // submit_not_taken (fresh intact draft, provably unsubmitted).
-        if eligible {
+        // A pending write already has durable zero-press evidence.
+        // Keep it through disabled buttons and stale final scans, then
+        // atomically replace it at the actual pre-press boundary.
+        if eligible && !pending {
             if let Some(path) = proof_file {
                 if !write_proof_file(path, &s.session, message_id, message,
                                      &user_texts(&next.data.rows)) {
@@ -371,9 +397,7 @@ impl<B: AxBackend> Sender<B> {
         let base_echo = echo_count(&n.rows, message);
         // 0115 restore10: exactly ONE AXPress per send call, no
         // focus / AXMinimized gate, no re-press. A no-op press
-        // with the draft still intact at the deadline is Err35
-        // submit_not_taken(1) for the next patrol to retry from
-        // the retained proof; it is never clicked again here.
+        // with the draft still intact yields Err35 and read-only reconciliation.
         if !self.pause.is_file() { return Err(postwrite("pause_lost")); }
         if !self.backend.current_window(&next.handle)
             || self.backend.now() >= echo_deadline {
@@ -397,7 +421,8 @@ impl<B: AxBackend> Sender<B> {
         let f = &fresh.data;
         if !self.backend.same_window(&initial.handle, &fresh.handle)
             || f.session != s.session || f.busy
-            || f.editors != 1 || f.sends != 1
+            || f.editors != 1 || f.sends != 1 || f.send_enabled == Some(false)
+            || (pending && user_texts(&f.rows) != user_texts(&s.rows))
             || f.draft.as_deref() != Some(message)
             || echo_count(&f.rows, message) != base_echo
             || !self.backend.current_window(&fresh.handle)
@@ -459,7 +484,7 @@ impl<B: AxBackend> Sender<B> {
                 && user_texts(rows) == prepress_users.iter().map(|t| t.as_str()).collect::<Vec<_>>();
             if !postpress_logged {
                 postpress_logged = true;
-                eprintln!("sender postpress draft_after={} echo={} press_no=1 message_id={message_id}",
+                eprintln!("sender postpress draft_after={} echo={} base_echo={base_echo} press_no=1 message_id={message_id}",
                     draft_state(obs.data.draft.as_deref(), message),
                     echo_count(rows, message));
             }
@@ -467,7 +492,7 @@ impl<B: AxBackend> Sender<B> {
                 && self.backend.now() >= press_at {
                 Some(self.backend.now())
             } else { None };
-            if echo_count(rows, message) == base_echo + 1 {
+            if echo_count(rows, message) > base_echo {
                 let full = confirm_delivery(&s.rows, rows, message) && confirm_delivery(&n.rows, rows, message);
                 let proof = if full { Some("full_history") }
                     else if unique_tail(&s.rows, &n.rows, rows, message) { Some("unique_user_tail") }
@@ -480,8 +505,8 @@ impl<B: AxBackend> Sender<B> {
             }
             // No re-press: keep observing for echo / Err35 only.
         }
-        // Only a fresh (<=1s) valid observation after the press
-        // proves unsubmitted; anything else stays Unknown.
+        // A fresh intact observation may return Err35, but a press
+        // still leaves the durable stage at maybe_submitted.
         if fresh_intact_at.is_some_and(|t| t >= press_at
             && self.backend.now() <= t + Duration::from_secs(1)) {
             return Err(submit_not_taken(1, eligible, &s.session, message_id, message));
@@ -741,15 +766,53 @@ mod tests {
     fn g14_async_maybe_proof() {
         let p=Pause::new(); let before=vec![row("hi")];
         let mk=||std::env::temp_dir().join(format!("bridge2-proof-{}-{}",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)));
-        // Never commits + proof file: Err16, async maybe proof.
+        // A late AX write never authorizes a second write or a second press.
         let pp=mk();
         let mut s=Sender{backend:Fake::new(vec![Ok(data("",before.clone()))]),pause:p.0.clone()};
         assert_eq!(s.send_inner_proof("msg",&before,"gpt:9",None,Some(&pp)),Err(16));
         assert_eq!(s.backend.presses,0);
         let raw=fs::read_to_string(&pp).unwrap();
-        assert!(raw.contains("\"stage\":\"maybe_submitted\""));
-        assert!(raw.contains("\"readback\":false"));
-        assert!(raw.contains("\"async_write\":true"));
+        let proof: ProofIn = serde_json::from_str(&raw).unwrap();
+        assert_eq!(proof.stage, "write_pending");
+        let invoke = |draft: &str, history: Vec<Row>| {
+            let mut s=Sender{backend:Fake::new(vec![
+                Ok(data(draft,history)), Ok(data("msg",before.clone())),
+                Ok(data("msg",before.clone())),Ok(data("",vec![row("hi"),row("msg")]))
+            ]),pause:p.0.clone()};
+            let result=s.send_inner_proof("msg",&before,"gpt:9",Some(&proof),Some(&pp));
+            assert_eq!(s.backend.sets,0);
+            (result,s.backend.presses)
+        };
+        assert_eq!(invoke("",before.clone()),(Err(34),0));
+        assert_eq!(invoke("edited",before.clone()),(Err(34),0));
+        assert_eq!(invoke("msg",vec![row("hi"),row("msg")]),(Err(34),0));
+        assert_eq!(fs::read_to_string(&pp).unwrap(),raw);
+        // AX exposes a longer window than the original patrol baseline.
+        let full = vec![row("earlier"),row("hi")];
+        let mut v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        v["pre_submit_users"] = json!(["earlier","hi"]);
+        fs::write(&pp,v.to_string()).unwrap();
+        let extended: ProofIn = serde_json::from_value(v).unwrap();
+        let mut a = data("msg",full.clone());
+        a.data.send_enabled = Some(false);
+        let mut test=Sender{backend:Fake::new(vec![Ok(data("msg",full.clone())),
+            Ok(data("msg",full.clone())),Ok(a)]),pause:p.0.clone()};
+        assert_eq!(test.send_inner_proof("msg",&before,"gpt:9",Some(&extended),Some(&pp)),Err(35));
+        assert_eq!((test.backend.sets,test.backend.presses),(0,0));
+        assert_eq!(read_proof_file(&pp,"gpt:9",None).unwrap().stage,"write_pending");
+        let mut outcome = full.clone();
+        outcome.push(row("msg"));
+        let mut retry=Sender{backend:Fake::new(vec![Ok(data("msg",full.clone())),
+            Ok(data("msg",full.clone())),Ok(data("msg",full)),Ok(data("",outcome))]),
+            pause:p.0.clone()};
+        assert_eq!(retry.send_inner_proof("msg",&before,"gpt:9",Some(&extended),Some(&pp)),
+            Ok("full_history"));
+        assert_eq!((retry.backend.sets,retry.backend.presses),(0,1));
+        assert_eq!(read_proof_file(&pp,"gpt:9",None).unwrap().stage,"maybe_submitted");
+        let mut stale=Sender{backend:Fake::new(vec![Ok(data("msg",vec![row("earlier"),row("hi")]))]),
+            pause:p.0.clone()};
+        assert_eq!(stale.send_inner_proof("msg",&before,"gpt:9",Some(&extended),Some(&pp)),Err(34));
+        assert_eq!((stale.backend.sets,stale.backend.presses),(0,0));
         let _=fs::remove_file(&pp);
         // Edited mismatch, no echo rise: Err16, NO proof.
         let pp=mk();

@@ -358,3 +358,16 @@ Muse 报告 scanner 静态库存在，但没有 set_value/press 符号。核对1
 - 复用现有测试覆盖空读后精确回读、写后历史变化、同文人工草稿、迟到 echo、无 proof、34 有界退出、清理复核及下一队头。无真实归属时零写入。
 - 隔离 JetStream 验证正常多条不合并、阻塞恢复 1/2/11 条、相同正文不同序号、跨方向/截止后新消息、未确认及部分 ACK 重启。验证同一批仅一次实际提交，所有成员 ACK，未修改生产消费者。
 - 0115 实机连续 5 轮，Muse 每轮只发一条带唯一轮号的测试消息，GPT 只回对应轮号一次。Muse 收到相同轮号回复且双向 fresh_echo 与 ACK 均确认才可发下一条；首个失败即停，保留序号、实际窗口标志、读写阶段、确认和 ACK，杜绝重复。测试全程同窗 AXMinimized=true，恢复前台后补送不算通过。保留 1/5/15 分钟与前台回归要求。此前连发五条不计五轮。
+
+
+### 3.12 A 补充：seq58 已见回复但对账超时（659978b 基线）
+
+**现场裁决**：首轮未通过，停在第1轮。seq58 与 seq60 本地状态均为 Parked/maybe_submitted_unconfirmed，ack_confirmed=false；同段日志有纯 busy 的 cli_read exit12，minimized=false。seq59 发往 Muse 后有 history_fresh_echo。缺少原始提交时刻窗口标志与 seq59 的帧关联证据，不能断言最小化期间已按键或把恢复后 pending 归零计为通过。现有隔离分支 double_ack 成功即返回，未统一回写标记，不能把 false 断言为 broker 未 ACK。保留原状态、日志、凭证和队列，禁止重发、清理、补造历史送达或修改生产旧记录。
+
+**方法及边界（仅确认链路，复用原有 5 秒读取预算、Unknown 期限和同目标互斥）**
+
+1. backend/ax.m CLI 在现有单次扫描内支持仅供对账的显式只读请求；普通读取仍拒绝 Busy，既有 probe 不变。禁止写 AXEnhancedUserInterface、focus、press、清稿、恢复窗口。先核实同一目标窗口、有效唯一会话、单 region、无 broken，复扫窗口身份；仅纯 Busy 可用现有 collectRows 读取完整用户行，允许排除生成中未完成的末尾 assistant。不得漏掉不可读用户行或任意跳过中间行；无锚点、结构不完整或身份不明返回不可确认。返回同次 session、rows、busy 与可空 minimized，脱敏记录是否命中、拒绝原因；此结果绝不作为可投递、可重按、可清理、可催办或可发布的普通快照。
+2. GptAdapter::read_snapshot / reread_confirmed、Runtime::deliver_one。仅对绑定原消息、正文指纹和会话的可能已提交意图使用上述只读模式，替换该次现有对账读取，不加定时器或额外消费者。ordinary readback 恢复若读到 Busy，同轮只对账，不向 recovery_ready、clear_own_draft 传递放宽结果。原 worker 未退出不得另发。复用 reconcile_confirm，先同会话原 before + confirm_delivery；若因 assistant 变更或滑窗不完整，才允许复用 Sender 的 unique_tail 判定。后备条件必须有可信提交前锚点，禁止把相同 before 复制成两次独立观测；原始基线与最后提交前用户序列一致或有持久化的同等证据，新增最后一条 user 全文精确匹配，保留用户序列为原序列唯一非空连续后缀，正文出现次数精确增加1。缺证据保持不确定。历史同文、其他会话、草稿消失、assistant 引用、收到回复本身均不能作为 ACK。
+3. 仅确证后先持久化 Delivered，沿原路径更新 note_delivered、telemetry 及 double_ack；ACK 失败只补 ACK。未确认继续原期限只读对账，maybe_submitted 任何时候禁止再按键或清稿。所有终态隔离分支复用同一 Parked ACK 收尾：先持久隔离，再 double_ack，成功才持久写 ack_confirmed=true，保持 Parked；写失败明确报告持久化错误，不能假报成功、不能重发。不要改旧账本。记录实际 press 前窗口标志、对账结果、ACK 结果与单调耗时，不记录正文。
+4. GPT 回复捕获与入站 ACK 分开验证。按原巡检记录首个有效 GPT 快照、合法完整帧捕获、publish 确认、Muse 送达及 ACK。对账只读模式不得把生成中的 assistant 片段当成完整帧。若正常读取长期受 busy 阻断，独立报告阻塞时刻及原因，不借此放开普通读取门禁。
+5. 在现有用例中验证纯 Busy+新增 user 可确认、纯 Busy 无 echo/重复/跨窗/错会话/坏结构零操作、末尾生成变化与窗口滑动、过期隔离及 ACK 成败/重启。仅独立测试与PR审查，未批准前不部署。实机重新开始使用新的唯一轮次标识，先确认前台，再连续最小化一发一回五轮，双方 fresh_echo 与 ACK 均齐且窗口持续最小化才能进入下一轮；恢复窗口后补送不通过。批量恢复 B 独立进行，不用于五轮测试。

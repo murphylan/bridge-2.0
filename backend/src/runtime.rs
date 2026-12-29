@@ -1810,7 +1810,6 @@ impl Runtime {
                     let snap = snapshot.lock().unwrap();
                     let now = now_ms();
                     if !snap.fresh(now, heartbeat_ms)
-                        || now.saturating_sub(snap.last_changed_at_ms) < 5_000
                     {
                         eprintln!("deliver {target} seq={seq} outcome Waiting reason=fresh_stable_gate valid={} fresh={} stable_ms={} turns={}",
                             snap.valid, snap.fresh(now, heartbeat_ms), now.saturating_sub(snap.last_changed_at_ms), snap.turns.len());

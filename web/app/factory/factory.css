@@ -155,3 +155,7 @@
 .factory .dur-yellow{background:#ffc06a}
 .factory .dur-popover{position:absolute;bottom:calc(100% + .9em);left:50%;transform:translateX(-50%);background:#12283f;border:1px solid var(--line);border-radius:8px;padding:.35em .7em;font-size:.72em;font-weight:400;color:#dbe7f5;white-space:nowrap;opacity:0;pointer-events:none;transition:opacity .15s;z-index:30}
 .factory .dur-pop:hover .dur-popover,.factory .bottom button:focus-visible .dur-popover{opacity:1}
+
+.factory .runtime-panel .spread{gap:.08em}
+.factory .runtime-panel .rule{padding-top:.45vh}
+.factory .runtime-panel .readfail-row{row-gap:.1em}

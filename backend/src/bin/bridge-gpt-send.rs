@@ -12,7 +12,7 @@ struct Request { send: String, before: Vec<Row>,
     #[serde(default)] proof_file: Option<String>,
     #[serde(default)] clear_own_draft: bool }
 #[derive(Clone, Deserialize)]
-struct ProofIn { session: String, message_id: String, fingerprint: String, #[serde(default)] stage: String }
+struct ProofIn { session: String, message_id: String, fingerprint: String, #[serde(default)] stage: String, #[serde(default)] pre_submit_users: Vec<String> }
 #[derive(Clone, Deserialize)]
 struct ScanData { session: String, busy: bool, editors: usize, sends: usize, rows: Vec<Row>, draft: Option<String> }
 struct Snapshot<H> { handle: H, data: ScanData }
@@ -79,8 +79,8 @@ fn prepress_recoverable(reason: &str, eligible: bool, wrote: bool, session: &str
 /// prepress loop break: same session/window, exact draft readback,
 /// history unchanged, editors=sends=1, not busy. Never before write.
 fn write_proof_file(path: &Path, session: &str, message_id: &str,
-                    message: &str) -> bool {
-    write_proof_stage(path, session, message_id, message, "readback")
+                    message: &str, evidence: &[&str]) -> bool {
+    write_proof_stage(path, session, message_id, message, "readback", evidence)
 }
 /// 0115A §3.12A1: credential binds session+intent(message_id=
 /// direction:seq)+body fingerprint+stage. Stage readback is
@@ -88,10 +88,15 @@ fn write_proof_file(path: &Path, session: &str, message_id: &str,
 /// returned; maybe_submitted is persisted before first press so
 /// a crash never asserts zero-press from a readback credential.
 fn write_proof_stage(path: &Path, session: &str, message_id: &str,
-                    message: &str, stage: &str) -> bool {
+                    message: &str, stage: &str, evidence: &[&str]) -> bool {
     let tmp = PathBuf::from(format!("{}.tmp", path.display()));
+    // PR90 rework: persist the REAL last pre-submit user sequence
+    // (initial scan users; prepress loop proved them unchanged
+    // before any press). Empty evidence never authorizes the
+    // unique-tail fallback downstream.
     let body = json!({"session":session,"message_id":message_id,
         "fingerprint":body_fingerprint(message),"stage":stage,
+        "pre_submit_users":evidence,
         "wrote":true,"readback":true}).to_string();
     let ok = (|| -> io::Result<()> {
         let mut f = fs::File::create(&tmp)?;
@@ -256,7 +261,8 @@ impl<B: AxBackend> Sender<B> {
                     && n.draft.as_deref() == Some(message) {
                     if let Some(path) = proof_file {
                         if !write_proof_file(path, &s.session,
-                                             message_id, message) {
+                                             message_id, message,
+                                             &user_texts(&s.rows)) {
                             let _ = std::fs::remove_file(path);
                         }
                     }
@@ -285,7 +291,8 @@ impl<B: AxBackend> Sender<B> {
         // submit_not_taken (fresh intact draft, provably unsubmitted).
         if eligible {
             if let Some(path) = proof_file {
-                if !write_proof_file(path, &s.session, message_id, message) {
+                if !write_proof_file(path, &s.session, message_id, message,
+                                     &user_texts(&s.rows)) {
                     return Err(submit_not_taken(0, eligible, &s.session,
                                                 message_id, message));
                 }
@@ -313,7 +320,9 @@ impl<B: AxBackend> Sender<B> {
                 // Err35 wait (proof retained, retry next patrol).
                 // Prepress scan just proved draft intact, so provably
                 // unsubmitted in every non-press branch.
-                match self.backend.minimized(&next.handle) {
+                let minimized = self.backend.minimized(&next.handle);
+                eprintln!("sender prepress minimized={minimized:?} press_no=1 message_id={message_id}");
+                match minimized {
                     Some(true) => {}
                     Some(false) => {
                         if !self.backend.focus(&next.handle) {
@@ -334,12 +343,14 @@ impl<B: AxBackend> Sender<B> {
                 if eligible {
                     if let Some(path) = proof_file {
                         if !write_proof_stage(path, &s.session, message_id,
-                                              message, "maybe_submitted") {
+                                              message, "maybe_submitted",
+                                              &user_texts(&s.rows)) {
                             return Err(submit_not_taken(0, eligible, &s.session,
                                                         message_id, message));
                         }
                     }
                 }
+                eprintln!("sender press minimized={minimized:?} press_no=1 message_id={message_id}");
                 pressed = self.backend.press(&next.handle);
                 presses += 1;
                 last_press = Some(self.backend.now());
@@ -388,7 +399,9 @@ impl<B: AxBackend> Sender<B> {
                 // minimized presses directly, confirmed normal must
                 // focus first, unknown/focus-failure never clicks;
                 // keep observing for Err35/echo (bounded wait).
-                let gate_ok = match self.backend.minimized(&obs.handle) {
+                let minimized = self.backend.minimized(&obs.handle);
+                eprintln!("sender prepress minimized={minimized:?} press_no={} message_id={message_id}", presses + 1);
+                let gate_ok = match minimized {
                     Some(true) => true,
                     Some(false) => self.backend.focus(&obs.handle),
                     None => false,
@@ -400,6 +413,7 @@ impl<B: AxBackend> Sender<B> {
                         fresh_intact_at = None;
                         break;
                     }
+                    eprintln!("sender press minimized={minimized:?} press_no={} message_id={message_id}", presses + 1);
                     pressed = self.backend.press(&obs.handle) || pressed;
                     presses += 1;
                     last_press = Some(self.backend.now());
@@ -573,7 +587,7 @@ mod tests {
     #[test]
     fn g05_cross_patrol_recovery() {
         let p=Pause::new(); let before=vec![row("hi")];
-        let proof=ProofIn{session:"s".into(),message_id:"gpt:7".into(),
+        let proof=ProofIn{session:"s".into(),message_id:"gpt:7".into(),pre_submit_users:vec![],
             fingerprint:body_fingerprint("msg"),stage:"readback".into()};
         // Recovery: proven own draft, zero AXValue, one press, delivered.
         let mut s=Sender{backend:Fake::new(vec![Ok(data("msg",before.clone())),
@@ -686,7 +700,7 @@ mod tests {
         assert_eq!(s.send_message("msg",&before),Err(35));
         assert_eq!((s.backend.sets,s.backend.focuses,s.backend.presses),(1,0,3));
         // Minimized recovery with proof: zero AXValue, direct press.
-        let proof=ProofIn{session:"s".into(),message_id:"gpt:7".into(),
+        let proof=ProofIn{session:"s".into(),message_id:"gpt:7".into(),pre_submit_users:vec![],
             fingerprint:body_fingerprint("msg"),stage:"readback".into()};
         let mut f=Fake::new(vec![Ok(data("msg",before.clone())),
             Ok(data("msg",before.clone())),Ok(data("",after.clone()))]);
@@ -768,7 +782,7 @@ mod tests {
         assert!(raw.contains("\"message_id\":\"gpt:9\""));
         let _=fs::remove_file(&proof_path);
         // Next round: maybe_submitted credential never presses.
-        let proof=ProofIn{session:"s".into(),message_id:"gpt:9".into(),
+        let proof=ProofIn{session:"s".into(),message_id:"gpt:9".into(),pre_submit_users:vec![],
             fingerprint:body_fingerprint("msg"),stage:"maybe_submitted".into()};
         let mut s=Sender{backend:Fake::new(vec![
             Ok(data("msg",before.clone()))]),pause:p.0.clone()};
@@ -819,7 +833,7 @@ mod tests {
     #[test]
     fn g07_clear_own_draft_then_next_sends() {
         let p=Pause::new(); let before=vec![row("hi")];
-        let proof=ProofIn{session:"s".into(),message_id:"gpt:7".into(),
+        let proof=ProofIn{session:"s".into(),message_id:"gpt:7".into(),pre_submit_users:vec![],
             fingerprint:body_fingerprint("msg"),stage:"readback".into()};
         // Exhausted own draft: cleared, zero press/focus.
         let mut s=Sender{backend:Fake::new(vec![Ok(data("msg",before.clone())),
@@ -855,7 +869,7 @@ mod tests {
     #[test]
     fn g08_clear_busy_or_read_failure_zero_touch() {
         let p=Pause::new(); let before=vec![row("hi")];
-        let proof=ProofIn{session:"s".into(),message_id:"gpt:7".into(),
+        let proof=ProofIn{session:"s".into(),message_id:"gpt:7".into(),pre_submit_users:vec![],
             fingerprint:body_fingerprint("msg"),stage:"readback".into()};
         // Busy: Err12, draft untouched, zero set/focus/press;
         // caller retains intent+proof and retries next patrol.
@@ -880,7 +894,7 @@ mod tests {
     #[test]
     fn g10_recovery_history_drift() {
         let p=Pause::new(); let before=vec![row("hi")];
-        let proof=ProofIn{session:"s".into(),message_id:"gpt:7".into(),
+        let proof=ProofIn{session:"s".into(),message_id:"gpt:7".into(),pre_submit_users:vec![],
             fingerprint:body_fingerprint("msg"),stage:"readback".into()};
         let drifted=vec![row("later"),row("reply")];
         // Runtime's prior scan may be obsolete by the time the worker starts.

@@ -49,6 +49,9 @@ function Num({value,format,animate=true}:{value?:number|null;format?:(v:number)=
  const stale=useFactoryStore(s=>s.stale),reset=useFactoryStore(s=>s.epochReset);
  return <AnimatedNumber value={value} format={format} animate={animate&&!stale} reset={reset}/>;
 }
+function DurPop({level,text,children}:{level:number;text:string;children:ReactNode}){
+ return <span className="dur-pop">{children}{level>0&&<><span className={'dur-icon '+(level===2?'dur-red':'dur-yellow')} aria-hidden="true">!</span><span className="dur-popover" role="tooltip">{text}</span></>}</span>;
+}
 type MetricSource='taskMetrics'|'communication'|'channel'|'system'|'patrol';
 type MetricDefinition={label:string;source:MetricSource;read:(s:Snapshot)=>number|null|undefined;meaning:string;format?:(v:number)=>string};
 const metricDefs={
@@ -165,8 +168,6 @@ function Scene(){
  // Pending no-progress duration is shown on the home bottom bar
  // too (1-2 stuck items must not hide until the drawer); the
  // 0-2 number style itself is unchanged, badge is separate.
- const pendDurLevel=chanFresh?Math.max(alarms.gpt.pending.level,alarms.muse.pending.level):0;
- const pendBlockedMs=Math.max(alarms.gpt.pending.blockedMs??0,alarms.muse.pending.blockedMs??0);
  const hbCount=heartbeatCountdown(stale?undefined:hb,now);
  const flowPaused=stale||hbState!=='fresh'||hb?.value?.running!==true||hbCount.overdue;
  const patrolMs={gpt:snap?.agents?.value?.gpt?.lastObservedMs??null,muse:snap?.agents?.value?.muse?.lastObservedMs??null};
@@ -204,7 +205,7 @@ function Scene(){
   <text x="588" y="272" fontSize="19">Muse</text><text x="588" y="292" fontSize="12" fill="#92a8c3">开发与测试</text>
  </g>
  </svg></div>
- <div className="bottom"><button onClick={activate('heartbeat')} title="真实 Heartbeat 下次触发倒计时"><em>心跳</em><b className={hbCount.overdue||hbCount.secs===null?'a':''}>{hbCount.secs===null?'—':hbCount.overdue?'过期':hbCount.secs+' s'}</b></button><button onClick={()=>inspect({kind:'metric',id:'pending'})} title="分方向待消费独立分级：0–2 正常、3–4 正红、5–10 正红闪烁、11+ 阈值超限"><em>待消费</em><b className="bottom-small"><span className={pLevels.gpt===3?'alarm-threshold':pLevels.gpt===2?'alarm-flash':pLevels.gpt===1?'alarm-red':''}>GPT <Num value={chan?.value?.gpt?.pending}/>{pLevels.gpt===3?' 超限':''}</span> · <span className={pLevels.muse===3?'alarm-threshold':pLevels.muse===2?'alarm-flash':pLevels.muse===1?'alarm-red':''}>Muse <Num value={chan?.value?.muse?.pending}/>{pLevels.muse===3?' 超限':''}</span>{!chanFresh?<span className="alarm-badge">过期/不可得</span>:pendDurLevel>0&&<span className="alarm-badge">{pendDurLevel===2?'待消费时长红色':'待消费时长黄色'} {blockedText(pendBlockedMs)}</span>}</b></button><button onClick={()=>inspect({kind:'metric',id:'ackPending'})} title="未 ACK 独立展示；时长告警与待消费分级分离"><em>未 ACK</em><b><Num value={ack}/>{!chanFresh?<span className="alarm-badge">过期/不可得</span>:durLevel>0&&<span className="alarm-badge">{durLevel===2?'未ACK时长红色':'未ACK时长黄色'} {blockedText(blockedMs)}</span>}</b></button><button onClick={()=>inspect({kind:'metric',id:'patrolOk'})} title="最近巡检成功相对时间（任一方向缺失即不可得）"><em>最近巡检</em><b className={patrolStale?'a':'g'}>{patrolMissing?'不可得':relText(lastPatrolMs,now)}</b></button></div></section>;
+ <div className="bottom"><button onClick={activate('heartbeat')} title="真实 Heartbeat 下次触发倒计时"><em>心跳</em><b className={hbCount.overdue||hbCount.secs===null?'a':''}>{hbCount.secs===null?'—':hbCount.overdue?'过期':hbCount.secs+' s'}</b></button><button onClick={()=>inspect({kind:'metric',id:'pending'})} title="分方向待消费独立分级：0–2 正常、3–4 正红、5–10 正红闪烁、11+ 阈值超限"><em>待消费</em><b className="bottom-small"><span className={pLevels.gpt===3?'alarm-threshold':pLevels.gpt===2?'alarm-flash':pLevels.gpt===1?'alarm-red':''}>GPT <DurPop level={chanFresh?alarms.gpt.pending.level:0} text={(alarms.gpt.pending.level===2?'待消费时长红色 ':'待消费时长黄色 ')+blockedText(alarms.gpt.pending.blockedMs)}><Num value={chan?.value?.gpt?.pending}/></DurPop>{pLevels.gpt===3?' 超限':''}</span> · <span className={pLevels.muse===3?'alarm-threshold':pLevels.muse===2?'alarm-flash':pLevels.muse===1?'alarm-red':''}>Muse <DurPop level={chanFresh?alarms.muse.pending.level:0} text={(alarms.muse.pending.level===2?'待消费时长红色 ':'待消费时长黄色 ')+blockedText(alarms.muse.pending.blockedMs)}><Num value={chan?.value?.muse?.pending}/></DurPop>{pLevels.muse===3?' 超限':''}</span>{!chanFresh&&<span className="alarm-badge">过期/不可得</span>}</b></button><button onClick={()=>inspect({kind:'metric',id:'ackPending'})} title="未 ACK 独立展示；时长告警与待消费分级分离"><em>未 ACK</em><b><DurPop level={durLevel} text={(durLevel===2?'未ACK时长红色 ':'未ACK时长黄色 ')+blockedText(blockedMs)}><Num value={ack}/></DurPop>{!chanFresh&&<span className="alarm-badge">过期/不可得</span>}</b></button><button onClick={()=>inspect({kind:'metric',id:'patrolOk'})} title="最近巡检成功相对时间（任一方向缺失即不可得）"><em>最近巡检</em><b className={patrolStale?'a':'g'}>{patrolMissing?'不可得':relText(lastPatrolMs,now)}</b></button></div></section>;
 }
 function Current({onOpen,selected}:{onOpen:(id:string)=>void;selected:string}){
  const activeTask=useFactoryStore(s=>s.snapshot?.activeTask),legacy=useFactoryStore(s=>s.snapshot?.currentTask),generated=useFactoryStore(s=>s.snapshot?.generatedAtMs),projects=useFactoryStore(s=>s.snapshot?.projects),projectId=useFactoryStore(s=>s.snapshot?.selectedProjectId);

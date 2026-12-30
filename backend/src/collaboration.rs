@@ -1,22 +1,43 @@
 //! BRIDGE-2-0121 global collaboration start/stop gate.
-//! Desired state persists in <data_dir>/collaboration-state.json,
-//! decoupled from bridge.toml (0119 stamp) and nudge preference.
-//! Missing file = running (first upgrade keeps original behavior);
-//! corrupt file = stopped (fail-closed, never read agents first).
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 static STOPPED: AtomicBool = AtomicBool::new(false);
+static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+static WRITE_LOCK: Mutex<()> = Mutex::new(());
 
-pub fn state_path(data_dir: &Path) -> PathBuf {
-    data_dir.join("collaboration-state.json")
+pub fn state_path(data_dir: &Path) -> PathBuf { data_dir.join("collaboration-state.json") }
+pub fn is_stopped() -> bool { STOPPED.load(Ordering::SeqCst) }
+pub fn in_flight() -> usize { IN_FLIGHT.load(Ordering::SeqCst) }
+pub fn effective() -> &'static str {
+    if !is_stopped() { "running" }
+    else if in_flight() > 0 { "stopping" } else { "stopped" }
 }
-pub fn is_stopped() -> bool {
-    STOPPED.load(Ordering::SeqCst)
+pub struct Guard;
+impl Drop for Guard { fn drop(&mut self) { IN_FLIGHT.fetch_sub(1, Ordering::SeqCst); } }
+/// Enter a new collaboration operation; None when stopping/stopped.
+pub fn enter() -> Option<Guard> {
+    if is_stopped() { return None; }
+    IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+    if is_stopped() { IN_FLIGHT.fetch_sub(1, Ordering::SeqCst); return None; }
+    Some(Guard)
 }
 pub fn load(data_dir: &Path) -> bool {
     let stopped = match std::fs::read_to_string(state_path(data_dir)) {
-        Ok(text) => !text.contains("\"running\""),
+        Ok(text) => {
+            let v: Result<serde_json::Value, _> = serde_json::from_str(&text);
+            match v {
+                Ok(v) if v.get("version").and_then(|x| x.as_u64()) == Some(1) => {
+                    match v.get("desired").and_then(|x| x.as_str()) {
+                        Some("running") => false,
+                        Some("stopped") => true,
+                        _ => true,
+                    }
+                }
+                _ => true,
+            }
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
         Err(_) => true,
     };
@@ -24,9 +45,10 @@ pub fn load(data_dir: &Path) -> bool {
     stopped
 }
 pub fn set(data_dir: &Path, stopped: bool) -> std::io::Result<bool> {
+    let _lock = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let desired = if stopped { "stopped" } else { "running" };
-    let body = format!("{{\"version\":1,\"desired\":\"{desired}\"}}\n");
-    let tmp = data_dir.join(".collaboration-state.tmp");
+    let body = serde_json::json!({"version":1,"desired":desired}).to_string() + "\n";
+    let tmp = data_dir.join(format!(".collaboration-state.{}.tmp", std::process::id()));
     {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
@@ -50,10 +72,19 @@ mod tests {
         assert!(!load(&dir));
         set(&dir, true).unwrap();
         assert!(load(&dir) && is_stopped());
+        assert!(enter().is_none());
         set(&dir, false).unwrap();
         assert!(!load(&dir));
-        std::fs::write(state_path(&dir), "garbage").unwrap();
-        assert!(load(&dir));
+        let g = enter().expect("running enter");
+        set(&dir, true).unwrap();
+        assert_eq!(effective(), "stopping");
+        drop(g);
+        assert_eq!(effective(), "stopped");
+        for bad in ["garbage", "{\"version\":2,\"desired\":\"running\"}",
+                    "{\"version\":1,\"desired\":\"x\"}", "{\"desired\":\"running\"}"] {
+            std::fs::write(state_path(&dir), bad).unwrap();
+            assert!(load(&dir), "{bad}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
         STOPPED.store(false, Ordering::SeqCst);
     }

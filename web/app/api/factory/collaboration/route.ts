@@ -29,7 +29,7 @@ async function proxy(req:NextRequest,write:boolean){
   });
   if(!r.ok)return bad(r.status,'collaboration_backend_rejected');
   const data=await r.json();
-  if(!data||!['running','stopped'].includes(data.desired)||!['running','stopped'].includes(data.effective))return bad(502,'invalid_collaboration_response');
+  if(!data||!['running','stopped'].includes(data.desired)||!['running','stopping','stopped'].includes(data.effective))return bad(502,'invalid_collaboration_response');
   return NextResponse.json({desired:data.desired,effective:data.effective},{headers:{'Cache-Control':'no-store'}});
  }catch{return bad(502,'backend_unavailable');}
 }

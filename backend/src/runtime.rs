@@ -1021,7 +1021,7 @@ impl Runtime {
                         ok = next_tick(&mut rx) => if !ok { break; }
                     }
                     done += 1;
-                    if crate::collaboration::is_stopped() { continue; }
+                    let Some(_collab_guard) = crate::collaboration::enter() else { continue; };
                     if agent == Agent::Muse {
                         // Old state unusable from before this cycle's
                         // history read until the new watch sample.
@@ -1211,7 +1211,7 @@ impl Runtime {
                     if !watch_wake {
                         done += 1;
                     }
-                    if crate::collaboration::is_stopped() { continue; }
+                    let Some(_collab_guard) = crate::collaboration::enter() else { continue; };
                     // Drain what is ready this tick; each step bounded.
                     // Normal messages always before any nudge.
                     let mut idle = false;

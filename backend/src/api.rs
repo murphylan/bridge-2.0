@@ -640,7 +640,7 @@ async fn factory_snapshot(
   "skill":sample("unavailable",None,"skill",serde_json::Value::Null),
   "knowledge":knowledge,
   "system":sys,"alerts":alerts,"events":events,"recentCommunications":recent,
-  "collaboration":{"desired":if crate::collaboration::is_stopped(){"stopped"}else{"running"},"effective":if crate::collaboration::is_stopped(){"stopped"}else{"running"}},"version":env!("CARGO_PKG_VERSION"),"pid":std::process::id(),"uptimeMs":now-started
+  "collaboration":{"desired":if crate::collaboration::is_stopped(){"stopped"}else{"running"},"effective":crate::collaboration::effective(),"inFlight":crate::collaboration::in_flight()},"version":env!("CARGO_PKG_VERSION"),"pid":std::process::id(),"uptimeMs":now-started
  })).into_response()
 }
 
@@ -745,7 +745,8 @@ fn collab_json() -> Response {
     let stopped = crate::collaboration::is_stopped();
     ([(header::CACHE_CONTROL, "no-store")], Json(serde_json::json!({
         "desired": if stopped {"stopped"} else {"running"},
-        "effective": if stopped {"stopped"} else {"running"},
+        "effective": crate::collaboration::effective(),
+        "inFlight": crate::collaboration::in_flight(),
     }))).into_response()
 }
 async fn collab_get(State(_st): State<ApiState>) -> Response { collab_json() }

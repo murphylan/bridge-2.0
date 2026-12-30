@@ -225,19 +225,22 @@ function statusItems(snap:Snapshot|null,stale:boolean,now:number):StatusItem[]{
 }
 function StatusBar(){
  const snap=useFactoryStore(s=>s.snapshot),stale=useFactoryStore(s=>s.stale);
- const [busy,setBusy]=useState(false),[err,setErr]=useState('');
- const stopped=snap?.collaboration?.effective==='stopped';
+ const [busy,setBusy]=useState(false),[err,setErr]=useState(''),[local,setLocal]=useState<string|null>(null);
+ const effective=local??snap?.collaboration?.effective;
+ const stopped=effective==='stopped',stopping=effective==='stopping';
  const toggle=async()=>{
   if(busy||!snap?.collaboration)return;setBusy(true);setErr('');
   try{
    const r=await fetch('/api/factory/collaboration',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:stopped?'start':'stop'}),cache:'no-store'});
-   if(!r.ok)throw new Error('切换失败 '+r.status);
-   await r.json();
-  }catch(e){setErr(e instanceof Error?e.message:'切换失败');}
+   const data=await r.json().catch(()=>null);
+   if(!r.ok||!data?.effective)throw new Error('切换失败 '+(data?.error??r.status));
+   setLocal(data.effective);
+  }catch(e){setErr(e instanceof Error?e.message:'切换失败');setLocal(null);}
   finally{setBusy(false);}
  };
  const inspect=useContext(OpenDetail),now=useNow();
- const items=statusItems(snap,stale,now);
+ const rawItems=statusItems(snap,stale,now);
+ const items=(stopped||stopping)?rawItems.map((it,i)=>i<3?{...it,label:stopping?'停止中':'已停止',tone:'unknown' as const}:it):rawItems;
  return <nav className="status-bar" aria-label="核心功能运行状态">
   {items.map((it,i)=><button key={it.id} type="button"
    className={'status-item tone-'+it.tone+(i<3?' status-pm':'')}
@@ -248,10 +251,10 @@ function StatusBar(){
    <span className="status-name">{it.name}</span>
    <span className="status-label">{it.label}</span>
   </button>)}
-  <button type="button" className="collab-toggle" disabled={busy||!snap?.collaboration}
+  <button type="button" className="collab-toggle" disabled={busy||stopping||!snap?.collaboration||stale}
    title={err||(stopped?'启动 Agent 协作':'停止 Agent 协作')} onClick={toggle}>
-   <span>{snap?.collaboration?(stopped?'已停止':'运行中'):'未知'}</span>
-   <b>{busy?'切换中':stopped?'启动':'停止'}</b>
+   <span>{snap?.collaboration?(stopped?'已停止':stopping?'停止中':'运行中'):'未知'}{err?' · '+err:''}</span>
+   <b>{busy||stopping?'切换中':stopped?'启动':'停止'}</b>
   </button>
  </nav>;
 }

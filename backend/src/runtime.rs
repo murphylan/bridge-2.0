@@ -866,10 +866,22 @@ impl Runtime {
             },
         }
     }
+    // 0118 display-only mirror of existing nudge state into
+    // telemetry; never influences gating, sending or recovery.
+    fn project_nudge(&self, f: impl FnOnce(&mut crate::telemetry::NudgeStatus)) {
+        if let Some(t) = crate::telemetry::global() {
+            t.nudge_update(f);
+        }
+    }
     /// Normal delivered (incl. Unknown reconciliation) activates
     /// the receiver as awaiting-reply nudge object (1.6.2/1.6.3).
     fn note_delivered(&self, target: &str) {
         *self.awaiting_reply.lock().expect("awaiting lock") = Some(target.to_string());
+        let target = target.to_string();
+        self.project_nudge(|n| {
+            n.awaiting = Some(target);
+            n.stop_reason = None;
+        });
     }
     /// A new legal frame from an agent is its reply: clears it as
     /// awaiting object even if the peer queue is still backlogged.
@@ -877,6 +889,15 @@ impl Runtime {
         let mut awaiting = self.awaiting_reply.lock().expect("awaiting lock");
         if awaiting.as_deref() == Some(source) {
             *awaiting = None;
+            drop(awaiting);
+            self.project_nudge(|n| {
+                n.awaiting = None;
+                n.stage = Some("standby".into());
+                n.stop_reason = Some("legal_reply".into());
+                if n.consecutive_failures.is_some() {
+                    n.consecutive_failures = Some(0);
+                }
+            });
         }
     }
     fn nudge_unknown_blocking(&self, target: &str, now: u64) -> bool {
@@ -1326,6 +1347,11 @@ impl Runtime {
         let enabled = std::env::var("BRIDGE_PM_NUDGE").as_deref() == Ok("1");
         if !enabled {
             eprintln!("nudge {target} outcome Waiting reason=disabled");
+            self.project_nudge(|n| {
+                n.enabled = Some(false);
+                n.stage = Some("disabled".into());
+                n.stop_reason = Some("disabled".into());
+            });
             return;
         }
         let eligibility = self.nudge_eligibility(target).await;
@@ -1333,6 +1359,17 @@ impl Runtime {
             let awaiting = self.awaiting_reply.lock()
                 .expect("awaiting lock").clone();
             eprintln!("nudge {target} outcome Waiting reason=not_eligible eligibility=none awaiting={awaiting:?}");
+            self.project_nudge(|n| {
+                n.enabled = Some(true);
+                // The other direction may be the awaiting one;
+                // never overwrite its waiting projection.
+                if n.awaiting.is_none()
+                    || n.awaiting.as_deref() == Some(target) {
+                    n.eligibility = Some("none".into());
+                    n.stage = Some("standby".into());
+                    n.stop_reason = Some("not_eligible".into());
+                }
+            });
             return;
         }
         // Consumer network query first; its pending value is
@@ -1349,6 +1386,12 @@ impl Runtime {
         let eligibility = self.nudge_eligibility(target).await;
         if eligibility == "none" {
             eprintln!("nudge {target} outcome Waiting reason=eligibility_lost eligibility=none");
+            self.project_nudge(|n| {
+                n.enabled = Some(true);
+                n.eligibility = Some("none".into());
+                n.stage = Some("standby".into());
+                n.stop_reason = Some("eligibility_lost".into());
+            });
             return;
         }
         // Normal priority is re-read after the eligibility wait
@@ -1363,6 +1406,15 @@ impl Runtime {
         let now = now_ms();
         if self.nudge_intent_blocking(target, &snap, heartbeat_ms) {
             eprintln!("nudge {target} outcome Waiting reason=intent_blocking");
+            let (target_owned, eligibility_owned) =
+                (target.to_string(), eligibility.to_string());
+            self.project_nudge(|n| {
+                n.enabled = Some(true);
+                n.awaiting = Some(target_owned);
+                n.eligibility = Some(eligibility_owned);
+                n.stage = Some("waiting".into());
+                n.stop_reason = Some("intent_blocking".into());
+            });
             return;
         }
         let unknown = self.nudge_unknown_blocking(target, now);
@@ -1382,6 +1434,28 @@ impl Runtime {
                 snap.agent_state,
                 now.saturating_sub(snap.state_observed_at_ms),
                 now.saturating_sub(last_nudge));
+            let (target_owned, eligibility_owned) =
+                (target.to_string(), eligibility.to_string());
+            let idle_since =
+                snap.last_changed_at_ms.max(snap.idle_since_ms) as i64;
+            let gate_reason = if pending {
+                "pending"
+            } else if unknown {
+                "unknown_blocking"
+            } else if target == "muse"
+                && snap.agent_state != crate::gpt_adapter::AdapterState::Idle {
+                "agent_busy"
+            } else {
+                "idle_timing"
+            };
+            self.project_nudge(|n| {
+                n.enabled = Some(true);
+                n.awaiting = Some(target_owned);
+                n.eligibility = Some(eligibility_owned);
+                n.stage = Some("waiting".into());
+                n.idle_since_ms = Some(idle_since);
+                n.stop_reason = Some(gate_reason.into());
+            });
             return;
         }
         // No await since the latest snapshot/gates above:
@@ -1411,6 +1485,42 @@ impl Runtime {
             return;
         };
         eprintln!("nudge {target} outcome={outcome:?} eligibility={eligibility}");
+        {
+            let (outcome_name, reason) = match &outcome {
+                SendOutcome::Delivered(_) => ("delivered", None),
+                SendOutcome::Unknown(r) =>
+                    ("unknown", Some(r.chars().take(120).collect::<String>())),
+                SendOutcome::Failed(r) =>
+                    ("failed", Some(r.chars().take(120).collect::<String>())),
+                SendOutcome::Recoverable(_) => ("recoverable", None),
+            };
+            let (target_owned, eligibility_owned) =
+                (target.to_string(), eligibility.to_string());
+            self.project_nudge(|n| {
+                n.enabled = Some(true);
+                n.awaiting = Some(target_owned);
+                n.eligibility = Some(eligibility_owned);
+                // F01: stage reflects the outcome itself; a failed
+                // send is never projected as in-progress "sent".
+                n.stage = Some(match outcome_name {
+                    "delivered" => "sent",
+                    "unknown" => "unknown",
+                    _ => "failed",
+                }.into());
+                // F02: real consecutive failure count from outcomes.
+                // Unknown preserves the known count (or its
+                // unavailability); never converts None to 0.
+                n.consecutive_failures = match outcome_name {
+                    "delivered" => Some(0),
+                    "unknown" => n.consecutive_failures,
+                    _ => Some(n.consecutive_failures.unwrap_or(0) + 1),
+                };
+                n.last_outcome = Some(outcome_name.into());
+                n.last_outcome_at_ms = Some(now_ms() as i64);
+                n.last_reason = reason;
+                n.stop_reason = None;
+            });
+        }
         match outcome {
             SendOutcome::Delivered(_) => {
                 if self.commit(&id, None) {

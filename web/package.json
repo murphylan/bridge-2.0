@@ -5,7 +5,7 @@
     "dev": "next dev -H 127.0.0.1",
     "build": "next build",
     "start": "next start -H 127.0.0.1",
-    "test": "node lib/alarm.test.ts && node lib/readfail.test.ts"
+    "test": "node lib/alarm.test.ts && node lib/readfail.test.ts && node lib/status.test.ts"
   },
   "dependencies": {
     "next": "15.5.31",

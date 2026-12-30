@@ -2296,7 +2296,6 @@ impl Runtime {
                 }
                 // New send or explicit-failure retry.
                 let attempts = match &existing {
-                    Some(State::Failed { reason, .. }) if reason == "foreign_draft_wait" => 0,
                     Some(State::Failed { attempts, .. }) => *attempts,
                     _ => 0,
                 };
@@ -2837,7 +2836,7 @@ impl Runtime {
                                     "prewrite_code=34:foreign_draft"
                                     | "prewrite_code=34:unknown"
                                     | "prewrite_code=34") {
-                                    Some(State::Failed { attempts: 0,
+                                    Some(State::Failed { attempts: attempts + 1,
                                         reason: "foreign_draft_wait".into() })
                                 } else { existing };
                                 if !self.commit(&id, next) {

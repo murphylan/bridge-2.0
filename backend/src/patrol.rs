@@ -72,12 +72,17 @@ impl Snapshot {
     /// Watch state observation: Busy/Unknown interrupt idle
     /// timing; entering Idle restarts the continuous-idle clock.
     /// Text changes reset it through observe() as before.
-    /// History updated, watch sample pending: previous state is
-    /// no longer usable for nudge until the new sample lands,
-    /// without resetting the continuous-idle clock.
-    pub fn mark_state_pending(&mut self) {
-        self.state_observed_at_ms = 0;
-    }
+    /// Next patrol cycle started, watch sample pending. The
+    /// previous sample stays usable while it is fresh: the
+    /// nudge gate already bounds state age to one heartbeat,
+    /// content changes reset idle_since via observe(), a
+    /// failed history closes valid/fresh, and a failed watch
+    /// overwrites the state with Unknown. Zeroing the
+    /// timestamp here raced slow cycles (history+watch longer
+    /// than the heartbeat): the next cycle erased a just-landed
+    /// Idle sample before the woken deliver task reached the
+    /// gate, so continuous idle never produced a nudge.
+    pub fn mark_state_pending(&mut self) {}
     pub fn observe_state(&mut self, state: AdapterState, now: u64) {
         // Only the nudge idle clock moves here. The content
         // stability clock (last_changed_at_ms) is observe()'s
@@ -857,7 +862,9 @@ mod tests {
         s.observe(vec![turn("new")], 120_000);
         assert_eq!(s.last_changed_at_ms, 120_000);
         s.mark_state_pending();
-        assert_eq!(s.state_observed_at_ms, 0);
+        // Pending next cycle must not erase the landed sample;
+        // freshness at the nudge gate bounds its usable age.
+        assert_eq!(s.state_observed_at_ms, 110_000);
         assert_eq!(s.last_changed_at_ms, 120_000);
     }
     #[test]

@@ -144,13 +144,18 @@ impl MuseAdapter {
             .any(|t| t["session_id"].as_str() == Some(self.session_id.as_str()))
     }
     /// Finite watch snapshot (PM-NUDGE-WATCH-DECISION): bounded
-    /// sampling, no resident subscription. Any failure or
-    /// conflict maps to Unknown; never affects history/send.
-    pub fn watch_state(&self, budget_secs: u64) -> AdapterState {
+    /// sampling, no resident subscription. Watch has its OWN
+    /// fixed timeout, independent of history: history elapsed
+    /// time is never deducted from it (no shared cycle budget).
+    /// The CLI window stays 3s; the process bound is the same
+    /// 5s every non-send op already uses, leaving connect and
+    /// stdout headroom. Any failure or conflict maps to
+    /// Unknown; never affects history/send.
+    pub fn watch_state(&self) -> AdapterState {
         match self.run_bounded(
             "watch",
             &["--all", "--timeout", "3", "--n", "4"],
-            budget_secs.max(1),
+            WATCH_TIMEOUT_SECS,
         ) {
             Ok(raw) => parse_watch_state(&raw),
             Err(_) => AdapterState::Unknown,
@@ -194,6 +199,12 @@ impl MuseAdapter {
         }
     }
 }
+/// Watch's own process timeout (seconds), independent of the
+/// history read in the same patrol cycle. Must exceed the CLI
+/// --timeout 3 window so connect/stdout fit inside it; equals
+/// the existing 5s bound for non-send ops.
+pub const WATCH_TIMEOUT_SECS: u64 = 5;
+
 /// running -> Busy; completed + agent online -> Idle;
 /// anything else, missing or conflicting -> Unknown.
 pub fn parse_watch_state(raw: &str) -> AdapterState {
@@ -285,6 +296,21 @@ mod tests {
         assert_eq!(parse_watch_state("not json"), AdapterState::Unknown);
         let agent_conflict = "{\"event\":\"agent.status\",\"activity_text\":\"online\"}\n{\"event\":\"agent.status\",\"activity_text\":\"Waiting\"}\n{\"event\":\"task.status\",\"status\":\"completed\"}";
         assert_eq!(parse_watch_state(agent_conflict), AdapterState::Unknown);
+    }
+    #[test]
+    fn watch_own_timeout_not_shared_with_history() {
+        // Own fixed bound, strictly above the CLI 3s window: a
+        // slow history read can no longer shrink watch to the
+        // 1-2s floor that structurally killed it.
+        assert_eq!(WATCH_TIMEOUT_SECS, 5);
+        assert!(WATCH_TIMEOUT_SECS > 3);
+        // No budget argument exists to deduct from; a failing
+        // CLI still maps to Unknown, never Idle.
+        let a = MuseAdapter {
+            cli: vec!["/bin/false".into()],
+            session_id: "s".into(),
+        };
+        assert_eq!(a.watch_state(), AdapterState::Unknown);
     }
     #[test]
     fn identity_failed() {

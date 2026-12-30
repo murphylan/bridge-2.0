@@ -416,7 +416,16 @@ impl<B: AxBackend> Sender<B> {
         let own_write = strip(draft).is_empty() && recover.is_none();
         if let Some(code) = self.signal_err() { return Err(code); }
         if own_write && !self.backend.set_value(&initial.handle, message) { return Err(postwrite("input_failed")); }
-        if own_write { if let Some(path)=proof_file { if !write_proof_stage(path,&s.session,message_id,message,"write_pending",&user_texts(&s.rows),false) { return Err(postwrite("proof_persist_failed")); } } }
+        if own_write {
+            if let Some(path) = proof_file {
+                let evidence = user_texts(&s.rows);
+                if evidence.is_empty()
+                    || !write_proof_stage(path, &s.session, message_id, message,
+                                          "write_pending", &evidence, false) {
+                    return Err(postwrite("proof_persist_failed"));
+                }
+            }
+        }
         let mut eligible = recover.is_some(); // exact recover draft proven; own_write until exact readback observed
 
         let write_timeout = || async_maybe(proof_file, &s.session, message_id,
@@ -1259,7 +1268,7 @@ mod tests {
         assert!(raw.contains("\"wrote\":true"));
         assert!(raw.contains("\"readback\":true"));
         let _=fs::remove_file(&proof_path);
-        // Persist failure (missing dir): zero press, Err35.
+        // Persist failure (missing dir): zero press, Err16.
         let bad=PathBuf::from(format!("{}.no-dir/proof.json",p.0.display()));
         let mut s=Sender{backend:Fake::new(vec![Ok(data("",before.clone())),Ok(data("msg",before.clone()))]),pause:p.0.clone()};
         assert_eq!(s.send_inner_proof("msg",&before,"gpt:7",None,Some(&bad)),Err(16));

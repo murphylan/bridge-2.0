@@ -583,6 +583,14 @@ impl<B: AxBackend> Sender<B> {
             history_changed = true;
             eprintln!("sender history_changed_proceed draft=exact stage=fresh message_id={message_id}");
         }
+        // A signal landing during the prepress wait can surface
+        // only here: the loop break and fresh scan do not poll,
+        // so without this check writes=1/presses=0 would still
+        // upgrade the durable proof to maybe_submitted. Abort
+        // BEFORE the upgrade; stage stays readback/write_pending
+        // (zero-press evidence). The pre-press check below stays
+        // for a signal landing between here and the press.
+        if let Some(code) = self.signal_err() { return Err(code); }
         // Persist maybe_submitted immediately before the press;
         // failure = zero press Err35. Evidence is the fresh
         // scan's real last pre-submit user sequence.
@@ -598,7 +606,10 @@ impl<B: AxBackend> Sender<B> {
         }
         let prepress_users: Vec<String> =
             user_texts(&f.rows).iter().map(|t| t.to_string()).collect();
-        eprintln!("sender press press_no=1 message_id={message_id} button_label={:?} button_enabled={:?} draft_before={} history_changed={history_changed}",
+        // Intent only: no press has happened yet (signal check
+        // below can still abort with presses=0). The actual
+        // outcome is the press_result line after the press.
+        eprintln!("sender press_intent press_no=1 message_id={message_id} button_label={:?} button_enabled={:?} draft_before={} history_changed={history_changed}",
             f.send_label, f.send_enabled, draft_state(f.draft.as_deref(), message));
         if let Some(code) = self.signal_err() { return Err(code); }
         let code = self.backend.press(&fresh.handle);
@@ -1405,6 +1416,47 @@ mod tests {
         assert_eq!(s.send_message("msg",&before),Err(143));
         assert_eq!(s.backend.presses,1);
         assert_eq!(s.backend.events.last(),Some(&"restore_state"));
+    }
+    #[test]
+    fn signal_proof_stage_before_and_after_press() {
+        // Durable proof stage must match whether the press
+        // actually happened when a signal interrupts.
+        let p = Pause::new();
+        let before = vec![row("hi")];
+        let after = vec![row("hi"), row("msg")];
+        let proof_path = PathBuf::from(format!("{}.proof", p.0.display()));
+        let _ = fs::remove_file(&proof_path);
+        // Interrupt BEFORE press: signal during prepress wait,
+        // three valid scans (initial/prepress/fresh) reach the
+        // maybe_submitted boundary. writes=1, presses=0, and
+        // the persisted stage must stay readback, never
+        // maybe_submitted.
+        let mut f = Fake::new(vec![Ok(data("",before.clone())),
+            Ok(data("msg",before.clone())), Ok(data("msg",before.clone()))]);
+        f.sig_on_wait = true;
+        let mut s = Sender{backend:f,pause:p.0.clone()};
+        assert_eq!(s.send_inner_proof("msg",&before,"gpt:7",None,
+            Some(&proof_path)),Err(143));
+        assert_eq!((s.backend.sets,s.backend.presses),(1,0));
+        assert_eq!(s.backend.events.last(),Some(&"restore_state"));
+        assert_eq!(read_proof_file(&proof_path,"gpt:7",None)
+            .unwrap().stage,"readback");
+        let _ = fs::remove_file(&proof_path);
+        // Interrupt AFTER press: exactly one press happened, so
+        // the persisted stage must be maybe_submitted (reconcile
+        // only, never zero-press), exit still 143.
+        let mut f = Fake::new(vec![Ok(data("",before.clone())),
+            Ok(data("msg",before.clone())), Ok(data("msg",before.clone())),
+            Ok(data("",after.clone()))]);
+        f.sig_after_press = true;
+        let mut s = Sender{backend:f,pause:p.0.clone()};
+        assert_eq!(s.send_inner_proof("msg",&before,"gpt:7",None,
+            Some(&proof_path)),Err(143));
+        assert_eq!((s.backend.sets,s.backend.presses),(1,1));
+        assert_eq!(s.backend.events.last(),Some(&"restore_state"));
+        assert_eq!(read_proof_file(&proof_path,"gpt:7",None)
+            .unwrap().stage,"maybe_submitted");
+        let _ = fs::remove_file(&proof_path);
     }
     #[test]
     fn fr3_refuse_reason_classification() {

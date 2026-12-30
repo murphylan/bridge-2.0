@@ -153,7 +153,7 @@ pub struct GptAdapter {
 /// is killed and reaped, never just the waiting future.
 // Only forward fixed-format press diagnostics, never arbitrary worker output.
 fn press_diagnostic(line: &str) -> bool {
-    // Accept PR91 sender formats (press/press_result/postpress/
+    // Accept PR91 sender formats (press_intent/press_result/postpress/
     // history_changed_proceed/fresh_scan_*/refuse/force_restore_*/
     // restore_state_done) and legacy prepress. Fixed keys only,
     // message_id required, never body text. ax.m force_restore/
@@ -166,7 +166,7 @@ fn press_diagnostic(line: &str) -> bool {
     if matches!(name, Some("force_restore"|"force_restore_rollback"|"restore_state")) {
         return !rest.is_empty() && rest.iter().all(|t| t.contains('='));
     }
-    if !matches!(name, Some("async_maybe"|"prepress_scan"|"press"|"prepress"|"press_result"|"postpress"|"history_changed_proceed"|"fresh_scan_failed"|"fresh_scan_mismatch"|"refuse"|"force_restore_ok"|"force_restore_failed"|"restore_state_done")) { return false; }
+    if !matches!(name, Some("async_maybe"|"prepress_scan"|"press"|"press_intent"|"prepress"|"press_result"|"postpress"|"history_changed_proceed"|"fresh_scan_failed"|"fresh_scan_mismatch"|"refuse"|"force_restore_ok"|"force_restore_failed"|"restore_state_done")) { return false; }
     rest.iter().any(|t| t.strip_prefix("message_id=")
         .is_some_and(|id| id.starts_with("gpt:") || id.starts_with("nudge:gpt:")))
         && rest.iter().all(|t| t.contains('='))
@@ -1037,6 +1037,8 @@ mod tests {
         assert!(!press_diagnostic(&format!("{line} extra")));
         // PR91 new formats + nudge id accepted, body rejected.
         assert!(press_diagnostic("sender press press_no=1 message_id=gpt:7 button_label=Some(\"Send\") draft_before=exact"));
+        // Intent (pre-press, may still abort) vs result (actual).
+        assert!(press_diagnostic("sender press_intent press_no=1 message_id=gpt:7 button_label=Some(\"Send\") draft_before=exact history_changed=false"));
         assert!(press_diagnostic("sender press_result code=0 press_no=1 message_id=nudge:gpt:7"));
         assert!(press_diagnostic("sender postpress draft_after=empty echo=0 press_no=1 message_id=gpt:7"));
         assert!(!press_diagnostic("sender press hello message_id=gpt:7"));

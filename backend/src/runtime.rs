@@ -144,6 +144,7 @@ enum State {
     Failed {
         attempts: u32,
         reason: String,
+        draft_probes: u32,
     },
     /// D07: persisted own-write proof; retain intent/FIFO head.
     Recoverable {
@@ -335,8 +336,8 @@ fn encode(state: &State) -> String {
             "ack_confirmed":ack_confirmed,"session":session,
             "message_id":message_id,"fingerprint":fingerprint,"stage":stage,
             "attempts":attempts}),
-        State::Failed { attempts, reason } => serde_json::json!({
-            "v":2,"state":"failed","attempts":attempts,"reason":reason}),
+        State::Failed { attempts, reason, draft_probes } => serde_json::json!({
+            "v":2,"state":"failed","attempts":attempts,"reason":reason,"draft_probes":draft_probes}),
         State::Recoverable { before, started_ms, session, message_id, fingerprint, stage, reason, attempts } =>
             serde_json::json!({"v":2,"state":"recoverable","before":pairs(before),
             "attempt_started_at_ms":started_ms,"session":session,
@@ -477,8 +478,9 @@ fn decode(value: &str, now: u64) -> Option<State> {
             })
         }
         "failed" => Some(State::Failed {
-            attempts: v["attempts"].as_u64().unwrap_or(0) as u32,
+            attempts: if v["reason"].as_str()==Some("foreign_draft_wait") && v.get("draft_probes").is_none() {0} else {v["attempts"].as_u64().unwrap_or(0) as u32},
             reason: v["reason"].as_str().unwrap_or_default().into(),
+            draft_probes: v["draft_probes"].as_u64().unwrap_or(0) as u32,
         }),
         "clear_intent" => Some(State::ClearIntent {
             stream: v["stream"].as_str()?.into(),
@@ -1839,7 +1841,7 @@ impl Runtime {
             // Write head before deleting batch (crash-idempotent).
             let head_id=format!("{target}:{seq}");
             if !self.commit(&head_id,Some(State::Failed{
-                attempts,reason:reason.clone()})) {
+                attempts,reason:reason.clone(),draft_probes:0})) {
                 return Some(DeliverResult::Error("persist_batch_failed_head".into()));
             }
             if !self.commit(&bid,None) {
@@ -2197,15 +2199,16 @@ impl Runtime {
             }
             existing => {
                 // Foreign-draft block unchanged: read-only probe
-                // rounds, zero Sender entry; every 6th patrol one
+                // rounds, zero Sender entry; next patrol one
                 // prewrite probe re-checks the editor. Head held,
                 // subsequent queue never consumed.
                 if target == "gpt" {
-                    if let Some(State::Failed { attempts: probes, reason }) = &existing {
-                        if reason == "foreign_draft_wait" && *probes < 5 {
+                    if let Some(State::Failed { attempts, reason, draft_probes: probes }) = &existing {
+                        if reason == "foreign_draft_wait" && *probes < 1 {
                             if !self.commit(&id, Some(State::Failed {
-                                attempts: probes + 1,
+                                attempts: *attempts,
                                 reason: reason.clone(),
+                                draft_probes: probes + 1,
                             })) { return DeliverResult::Error("persist_probe".into()); }
                             eprintln!("deliver {target} seq={seq} outcome Waiting reason=foreign_draft_probe probes={probes}");
                             return DeliverResult::Waiting;
@@ -2296,7 +2299,6 @@ impl Runtime {
                 }
                 // New send or explicit-failure retry.
                 let attempts = match &existing {
-                    Some(State::Failed { reason, .. }) if reason == "foreign_draft_wait" => 0,
                     Some(State::Failed { attempts, .. }) => *attempts,
                     _ => 0,
                 };
@@ -2837,8 +2839,8 @@ impl Runtime {
                                     "prewrite_code=34:foreign_draft"
                                     | "prewrite_code=34:unknown"
                                     | "prewrite_code=34") {
-                                    Some(State::Failed { attempts: 0,
-                                        reason: "foreign_draft_wait".into() })
+                                    Some(State::Failed { attempts,
+                                        reason: "foreign_draft_wait".into(), draft_probes: 0 })
                                 } else { existing };
                                 if !self.commit(&id, next) {
                                     return DeliverResult::Error("persist_revoke".into());
@@ -2872,7 +2874,7 @@ impl Runtime {
                                     };
                                     self.park_and_ack(&msg, target, &id, seq, parked).await
                                 } else if !self
-                                    .commit(&id, Some(State::Failed { attempts, reason }))
+                                    .commit(&id, Some(State::Failed { attempts, reason, draft_probes: 0 }))
                                 {
                                     return DeliverResult::Error("persist_failed".into());
                                 } else {
@@ -3409,7 +3411,7 @@ mod tests {
         });
         std::fs::write(&file, format!("gpt:7\t{attempting}\n")).unwrap();
         std::fs::write(&proof, format!(
-            r#"{{"session":"s","message_id":"gpt:7","fingerprint":"{fp}","wrote":true,"readback":true,"stage":"maybe_submitted"}}"#)
+            r#"{{"session":"s","message_id":"gpt:7","fingerprint":"{fp}","wrote":true,"readback":true,"stage":"maybe_submitted","pre_submit_users":[]}}"#)
         ).unwrap();
         let rt = Runtime::load(file.clone());
         assert!(matches!(rt.state_of("gpt:7"),
@@ -3429,7 +3431,7 @@ mod tests {
         });
         std::fs::write(&file, format!("gpt:7\t{rec}\n")).unwrap();
         std::fs::write(&proof, format!(
-            r#"{{"session":"s","message_id":"gpt:7","fingerprint":"{fp}","wrote":true,"readback":true,"stage":"maybe_submitted"}}"#)
+            r#"{{"session":"s","message_id":"gpt:7","fingerprint":"{fp}","wrote":true,"readback":true,"stage":"maybe_submitted","pre_submit_users":[]}}"#)
         ).unwrap();
         let rt = Runtime::load(file.clone());
         assert!(matches!(rt.state_of("gpt:7"),
@@ -3446,7 +3448,7 @@ mod tests {
         let proof = proof_file_path(&file, "gpt:7");
         let _ = std::fs::remove_file(&proof);
         std::fs::write(&proof, format!(
-            r#"{{"session":"s","message_id":"gpt:7","fingerprint":"{fp}","wrote":true,"readback":true,"stage":"readback"}}"#)
+            r#"{{"session":"s","message_id":"gpt:7","fingerprint":"{fp}","wrote":true,"readback":true,"stage":"readback","pre_submit_users":[]}}"#)
         ).unwrap();
         // Runtime (no restart) restore before load(): load()
         // lifecycle deletes proof files with no live state.
@@ -3462,7 +3464,7 @@ mod tests {
         let rt = Runtime::load(file.clone());
         // Recreate proof deleted by load lifecycle (no live state).
         std::fs::write(&proof, format!(
-            r#"{{"session":"s","message_id":"gpt:7","fingerprint":"{fp}","wrote":true,"readback":true,"stage":"readback"}}"#)
+            r#"{{"session":"s","message_id":"gpt:7","fingerprint":"{fp}","wrote":true,"readback":true,"stage":"readback","pre_submit_users":[]}}"#)
         ).unwrap();
         // Terminal commit deletes the proof file (lifecycle);
         // live Recoverable commit keeps it.
@@ -3494,7 +3496,7 @@ mod tests {
             let p = proof_file_path(&file, id);
             let _ = std::fs::remove_file(&p);
             std::fs::write(&p, format!(
-                r#"{{"session":"s","message_id":"{id}","fingerprint":"{fp}","wrote":true,"readback":true,"stage":"readback"}}"#)
+                r#"{{"session":"s","message_id":"{id}","fingerprint":"{fp}","wrote":true,"readback":true,"stage":"readback","pre_submit_users":[]}}"#)
             ).unwrap();
             proofs.push(p);
         }

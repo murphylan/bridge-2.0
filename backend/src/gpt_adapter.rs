@@ -353,13 +353,9 @@ pub fn read_proof_file(path: &Path, message_id: &str,
     if fingerprint.is_some_and(|f| f != fp) {
         return None;
     }
-    let pre_submit_users = v["pre_submit_users"].as_array()
-        .map(|a| a.iter().map(|x| x.as_str().map(str::to_owned))
-            .collect::<Option<Vec<_>>>().unwrap_or_default())
-        .filter(|u: &Vec<String>| !u.is_empty()
-            && u.iter().all(|x| !x.trim().is_empty()))
-        .unwrap_or_default();
-    if stage == "write_pending" && pre_submit_users.is_empty() { return None; }
+    let pre_submit_users = v["pre_submit_users"].as_array()?
+        .iter().map(|x| x.as_str().filter(|t| !t.trim().is_empty()).map(str::to_owned))
+        .collect::<Option<Vec<_>>>()?;
     Some(RecoverProof {
         session: session.into(),
         message_id: message_id.into(),
@@ -888,6 +884,9 @@ impl GptAdapter {
         // history_changed proof-write failure must not reuse a
         // stale credential from an earlier attempt.
         if recover_proof.is_none() {
+            if let Some(existing) = proof_recoverable() {
+                return SendOutcome::Recoverable(existing);
+            }
             if let Some(p) = proof_file { let _ = std::fs::remove_file(p); }
         }
         let worker = run_worker(&self.sender_bin, &self.bundle_id, &req.to_string(), 30);
@@ -1239,7 +1238,7 @@ mod tests {
             "bridge2-proof-{}-adapter.json", std::process::id()));
         let write = |session: &str, wrote: bool, readback: bool| {
             std::fs::write(&path, format!(
-                r#"{{"session":"{session}","message_id":"gpt:7","fingerprint":"{fp}","wrote":{wrote},"readback":{readback},"stage":"readback"}}"#)
+                r#"{{"session":"{session}","message_id":"gpt:7","fingerprint":"{fp}","wrote":{wrote},"readback":{readback},"stage":"readback","pre_submit_users":[]}}"#)
             ).unwrap();
         };
         write("s", true, true);

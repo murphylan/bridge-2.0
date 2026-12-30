@@ -67,7 +67,7 @@ static void walk(id e, BOOL inside, int depth) {
     }
     if([role isEqual:@"AXButton"]){
         if(label && [@[@"Stop",@"Stop generating",@"Stop streaming"] containsObject:label]){
-            busy=YES;stopButtons++;
+            stopButtons++; if(inside)busy=YES;
             if(inside)stopInside++;else stopOutside++;
             if(!stopKind){stopKind=label;stopDepth=depth;}
             id enabled=attr(e,@"AXEnabled");

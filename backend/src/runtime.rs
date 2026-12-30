@@ -803,10 +803,12 @@ impl Runtime {
         gpt: &Arc<GptAdapter>,
         muse: &Arc<MuseAdapter>,
         proof: Option<RecoverProof>,
+        guard: crate::collaboration::Guard,
     ) -> Option<SendOutcome> {
         if self.send_still_running(target) {
             return None;
         }
+        let send_guard = guard;
         let (g, m, body, before) = (gpt.clone(), muse.clone(), body.to_string(), before.to_vec());
         let is_gpt = target == "gpt";
         // Nudge reuses proof mechanism: own draft is provable and
@@ -815,6 +817,7 @@ impl Runtime {
         let id_owned = id.to_string();
         let target_owned = target.to_string();
         let mut handle = tokio::task::spawn_blocking(move || {
+            let _send_guard = send_guard;
             if let Some(t) = crate::telemetry::global() {
                 let nudge = id_owned.starts_with("nudge:");
                 t.record(if nudge { "nudge_attempt" } else { "attempt" }, "runtime", Some(&target_owned), Some(&id_owned), None);
@@ -974,6 +977,7 @@ impl Runtime {
         token: tokio_util::sync::CancellationToken,
         data_dir: PathBuf,
     ) {
+        crate::collaboration::load(&data_dir);
         let snapshots: [Arc<Mutex<Snapshot>>; 2] = [
             Arc::new(Mutex::new(Snapshot::default())),
             Arc::new(Mutex::new(Snapshot::default())),
@@ -1020,6 +1024,7 @@ impl Runtime {
                         ok = next_tick(&mut rx) => if !ok { break; }
                     }
                     done += 1;
+                    if crate::collaboration::is_stopped() { continue; }
                     if agent == Agent::Muse {
                         // Old state unusable from before this cycle's
                         // history read until the new watch sample.
@@ -1037,7 +1042,10 @@ impl Runtime {
                         Err("read_unknown:read_pending".into())
                     } else {
                         let (g, m) = (gpt.clone(), muse.clone());
-                        let mut read_handle = tokio::task::spawn_blocking(move || match agent {
+                        let Some(read_guard) = crate::collaboration::enter() else {
+                            continue;
+                        };
+                        let mut read_handle = tokio::task::spawn_blocking(move || { let _guard = read_guard; match agent {
                             // 0116: encode the classified outcome;
                             // tick_source treats any Err alike, so
                             // PM capture/send/gates are unchanged.
@@ -1052,7 +1060,7 @@ impl Runtime {
                                 }),
                             Agent::Muse => m.history()
                                 .map_err(|e| format!("read_fail:history_{e}")),
-                        });
+                        } });
                         match tokio::time::timeout(Duration::from_secs(5), &mut read_handle).await {
                             Ok(Ok(r)) => r,
                             // Blocking read task itself failed (panic):
@@ -1119,8 +1127,15 @@ impl Runtime {
                             crate::gpt_adapter::AdapterState::Unknown
                         } else {
                             let m = muse.clone();
+                            let Some(watch_guard) = crate::collaboration::enter() else {
+                                snap.lock().unwrap().observe_state(
+                                    crate::gpt_adapter::AdapterState::Unknown, now_ms());
+                                watch_notify.notify_one();
+                                continue;
+                            };
                             let mut watch_handle =
                                 tokio::task::spawn_blocking(move || {
+                                    let _guard = watch_guard;
                                     m.watch_state()
                                 });
                             // Single watch timeout: the same fixed
@@ -1209,10 +1224,12 @@ impl Runtime {
                     if !watch_wake {
                         done += 1;
                     }
+                    if crate::collaboration::is_stopped() { continue; }
                     // Drain what is ready this tick; each step bounded.
                     // Normal messages always before any nudge.
                     let mut idle = false;
                     for _ in 0..16 {
+                        let Some(_op_guard) = crate::collaboration::enter() else { break; };
                         match rt
                             .deliver_one(&ch, target, &gpt, &muse, &snap, heartbeat_ms)
                             .await
@@ -1225,7 +1242,10 @@ impl Runtime {
                             _ => break,
                         }
                     }
-                    if idle && (target != "muse" || watch_wake) {
+                    let nudge_guard = if idle && (target != "muse" || watch_wake) {
+                        crate::collaboration::enter()
+                    } else { None };
+                    if nudge_guard.is_some() {
                         // Muse nudge only on watch-landed wake,
                         // after normal drain: single entry.
                         rt.maybe_nudge(target, &ch, &gpt, &muse, &snap, heartbeat_ms)
@@ -1344,6 +1364,7 @@ impl Runtime {
         snapshot: &Arc<Mutex<Snapshot>>,
         heartbeat_ms: u64,
     ) {
+        if crate::collaboration::is_stopped() { return; }
         let enabled = std::env::var("BRIDGE_PM_NUDGE").as_deref() == Ok("1");
         if !enabled {
             eprintln!("nudge {target} outcome Waiting reason=disabled");
@@ -1460,6 +1481,8 @@ impl Runtime {
         }
         // No await since the latest snapshot/gates above:
         // persist the intent on exactly the state just checked.
+        if self.send_still_running(target) { return; }
+        let Some(send_guard) = crate::collaboration::enter() else { return; };
         let before = snap.turns.clone();
         let id = format!("nudge:{target}:{now}");
         if !self.commit(
@@ -1481,7 +1504,7 @@ impl Runtime {
             .lock()
             .expect("nudge lock")
             .insert(target.to_string(), now);
-        let Some(outcome) = self.send_bounded(&id, target, "继续", &before, gpt, muse, None).await else {
+        let Some(outcome) = self.send_bounded(&id, target, "继续", &before, gpt, muse, None, send_guard).await else {
             return;
         };
         eprintln!("nudge {target} outcome={outcome:?} eligibility={eligibility}");
@@ -2211,6 +2234,8 @@ impl Runtime {
                                 let mf=body_fingerprint(&merged);
                                 let mem:Vec<(u64,String)>=members.iter()
                                     .map(|(s2,b2)|(*s2,body_fingerprint(b2))).collect();
+                                if self.send_still_running(target) { return DeliverResult::Waiting; }
+                                let Some(send_guard) = crate::collaboration::enter() else { return DeliverResult::Waiting; };
                                 let started=now_ms();
                                 if !self.commit(&bid,Some(State::Batch{
                                     created:created.clone(),cutoff,
@@ -2224,7 +2249,7 @@ impl Runtime {
                                 }
                                 eprintln!("deliver {target} batch submit members={} cutoff={cutoff} bytes={}",members.len(),merged.len());
                                 let outcome=self.send_bounded(&bid,target,
-                                    &merged,&snap.turns,gpt,muse,None).await;
+                                    &merged,&snap.turns,gpt,muse,None,send_guard).await;
                                 let (stage,reason,attempts)=match &outcome {
                                     Some(SendOutcome::Delivered(_))=>
                                         ("acking",String::new(),0),
@@ -2595,6 +2620,8 @@ impl Runtime {
                 // persist NO proof: ownership proof is written by
                 // the sender to the proof file only after AXValue
                 // write. Any possible press must first persist maybe_submitted.
+                if self.send_still_running(target) { return DeliverResult::Waiting; }
+                let Some(send_guard) = crate::collaboration::enter() else { return DeliverResult::Waiting; };
                 if !self.commit(
                     &id,
                     Some(State::Attempting {
@@ -2612,7 +2639,7 @@ impl Runtime {
                     // Intent not persisted: zero send.
                     return DeliverResult::Error("persist_attempting".into());
                 }
-                let Some(outcome) = self.send_bounded(&id, target, &body, &before, gpt, muse, recover_proof).await
+                let Some(outcome) = self.send_bounded(&id, target, &body, &before, gpt, muse, recover_proof, send_guard).await
                 else {
                     eprintln!("deliver {target} seq={seq} outcome Waiting reason=send_bounded_none is_recovery={is_recovery} attempt_no={attempt_no}");
                     return DeliverResult::Waiting;

@@ -1,5 +1,6 @@
 pub mod api;
 pub mod channel;
+pub mod collaboration;
 pub mod config;
 pub mod executor;
 pub mod factory;

@@ -29,6 +29,16 @@ pub struct Recent {
     pub preview: String,
     pub at_ms: i64,
     pub reason_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+}
+pub fn parse_task_id(body: &str) -> Option<String> {
+    let first = body.lines().next()?.trim();
+    let inner = first.strip_prefix("[taskId=")?.strip_suffix(']')?;
+    let valid = inner.starts_with("BRIDGE-2-")
+        && inner[9..].len() == 4
+        && inner[9..].chars().all(|c| c.is_ascii_digit());
+    valid.then(|| inner.to_string())
 }
 #[derive(Default, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -319,6 +329,7 @@ impl Telemetry {
                 preview: preview.chars().take(500).collect(),
                 at_ms: now_ms(),
                 reason_code: reason.map(|s| s.into()),
+                task_id: parse_task_id(preview),
             });
             while g.recent.len() > 10 {
                 g.recent.pop_back();

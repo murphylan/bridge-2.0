@@ -1,6 +1,8 @@
 // One bounded macOS worker per operation. Read AX text directly without scrolling or focus changes.
 #include <unistd.h>
 #include <stdio.h>
+#include <signal.h>
+#include <stdlib.h>
 #import <Cocoa/Cocoa.h>
 #import <ApplicationServices/ApplicationServices.h>
 #define AX(v) ((__bridge AXUIElementRef)(v))
@@ -396,6 +398,38 @@ static int guard(NSArray *before, NSArray *rows, BOOL probe) {
     }
     return code;
 }
+
+// 0115 force-restore (2026-12-30, Murphy approved): minimized ChatGPT
+// serves stale AX (draft empty/sends=0, minimized flag may lie).
+// Record state -> force unminimize+raise+activate (ignore flag) ->
+// refresh (observer+runloop+reacquire) -> caller rescans/judges draft.
+// Restore original window+focus on EVERY outcome via bridge_ax_restore_state.
+static AXObserverRef gObs; static int gNotes;
+static void onNotify(AXObserverRef o,AXUIElementRef e,CFStringRef n,void *c){gNotes++;}
+// Async-signal safety (PR91 re-review): the handler ONLY records
+// the first signal in a sig_atomic_t. No AX/Cocoa/logging/_exit in
+// signal context. Normal-context code polls bridge_ax_signal_exit()
+// (pump, force_restore steps, Rust sender loops) and then runs the
+// ONE unified restore entry (bridge_ax_restore_state / rollback)
+// before exiting 128+sig. SIGKILL remains uncatchable; parent
+// terminate_worker TERMs with grace first, KILL only last resort.
+static volatile sig_atomic_t gSignalExit;
+static void flagSignalExit(int sig){ if(!gSignalExit)gSignalExit=sig; }
+int bridge_ax_signal_exit(void){ return (int)gSignalExit; }
+static void pump(double sec){NSDate *end=[NSDate dateWithTimeIntervalSinceNow:sec];
+ while(end.timeIntervalSinceNow>0&&!gSignalExit){CFRunLoopRunInMode(kCFRunLoopDefaultMode,0.05,false);usleep(50000);}}
+// refuse reasons (FR3 subdivision): 0 ok 1 busy 2 draft_other 3 draft_unreadable
+// 4 editors_ne_1 5 sends_ne_1 6 send_disabled 7 window_lost 8 session_mismatch
+int bridge_ax_refuse_reason(int editors,int sends,int busy,int draftKind,int sendEnabled){
+ if(editors!=1)return 4; if(busy)return 1; if(draftKind==2)return 3;
+ if(draftKind==1)return 2; if(sends!=1)return 5; if(!sendEnabled)return 6; return 0;}
+static int refuseSelfTest(void){
+ if(bridge_ax_refuse_reason(1,1,0,0,1)!=0)return 1;
+ if(bridge_ax_refuse_reason(1,1,1,0,1)!=1)return 2;
+ if(bridge_ax_refuse_reason(1,1,0,1,1)!=2)return 3;
+ if(bridge_ax_refuse_reason(0,0,0,0,0)!=4)return 4;
+ puts("force_refuse_self_test=PASS"); return 0;}
+
 #ifdef BRIDGE_AX_LIBRARY
 // Scan-only FFI used by the Rust ChatGPTAdapter. A snapshot retains the
 // exact window and elements until Rust drops it. No sending logic or
@@ -427,8 +461,19 @@ void *bridge_ax_scan(int *status){
         *status=23;
         if(![win isEqual:window(app)])return NULL;
         id draft=editors==1?attr(editor,@"AXValue"):nil;
+        // 0115 press diagnostics: identity of the unique send
+        // button in THIS snapshot (label + enabled only).
+        id sendLabel=nil, sendEnabled=nil;
+        if(sends==1 && sendButton){
+            sendLabel=attr(sendButton,@"AXTitle");
+            if(![sendLabel isKindOfClass:NSString.class] || ![sendLabel length])
+                sendLabel=attr(sendButton,@"AXDescription");
+            sendEnabled=attr(sendButton,@"AXEnabled");
+        }
         NSDictionary *data=@{@"session":sessionTitle?:@"", @"busy":@(busy),
             @"editors":@(editors), @"sends":@(sends), @"rows":rows,
+            @"send_label":[sendLabel isKindOfClass:NSString.class]?sendLabel:NSNull.null,
+            @"send_enabled":[sendEnabled isKindOfClass:NSNumber.class]?@([sendEnabled boolValue]):NSNull.null,
             @"draft":[draft isKindOfClass:NSString.class]?draft:NSNull.null};
         NSData *json=[NSJSONSerialization dataWithJSONObject:data options:0 error:NULL];
         if(!json){*status=13;return NULL;}
@@ -461,6 +506,133 @@ int bridge_ax_current_window(void *handle){
         return [s[@"window"] isEqual:window(s[@"app"])];
     }
 }
+
+// Was any sizable layer-0 window of this pid on screen? AXMinimized
+// lies (FR series), so visibility decides re-minimize: a window the
+// user had visible (even background) must not be minimized after
+// send; a minimized/occluded one is re-minimized.
+static BOOL chatWindowOnScreen(pid_t pid){
+ CFArrayRef list=CGWindowListCopyWindowInfo(
+  kCGWindowListOptionOnScreenOnly|kCGWindowListExcludeDesktopElements,
+  kCGNullWindowID);
+ BOOL found=NO;
+ for(NSDictionary *w in (__bridge NSArray *)list){
+  if([w[(id)kCGWindowOwnerPID] intValue]!=pid)continue;
+  if([w[(id)kCGWindowLayer] intValue]!=0)continue;
+  NSDictionary *b=w[(id)kCGWindowBounds];
+  if([b[@"Width"] doubleValue]>200&&[b[@"Height"] doubleValue]>200){found=YES;break;}
+ }
+ if(list)CFRelease(list);
+ return found;
+}
+// Signal flag is installed BEFORE first mutation (below) so a
+// SIGTERM/SIGINT during the 1.5s pump is recorded; pump aborts
+// early and force_restore rolls back in normal context, then the
+// Rust caller exits 128+sig. No armed-state duplicate mechanism:
+// Rollback a partially-applied force-restore: re-minimize the ORIGINAL
+// window iff it was minimized/not visible, refocus original app only
+// if ChatGPT is still frontmost (never steal from a third app).
+static void rollbackRestore(id win,BOOL wasMin,BOOL wasVisible,pid_t chatPid,pid_t frontPid,const char *why){
+ int rc=0;
+ if(wasMin||!wasVisible)
+  rc=AXUIElementSetAttributeValue(AX(win),kAXMinimizedAttribute,kCFBooleanTrue);
+ NSRunningApplication *now=NSWorkspace.sharedWorkspace.frontmostApplication;
+ if(frontPid && now.processIdentifier==chatPid && frontPid!=chatPid){
+  NSRunningApplication *front=[NSRunningApplication runningApplicationWithProcessIdentifier:frontPid];
+  if(front)[front activateWithOptions:0];
+ }
+ fprintf(stderr,"sender force_restore_rollback why=%s reminimize=%d\n",why,rc);
+}
+// Returns retained state handle or NULL; *status: 0 ok, 11 no window,
+// 23 window identity changed, 24 restore failed (rolled back).
+// Identity binding: state[@"window"] is the ORIGINAL window captured
+// before any mutation; the post-pump reacquired window must isEqual
+// it, else rollback original and fail zero-touch. restore_state and
+// restore_window_matches therefore always refer to the original.
+void *bridge_ax_force_restore(int *status){
+ @autoreleasepool{
+  *status=10; if(!AXIsProcessTrusted())return NULL;
+  NSArray *apps=[NSRunningApplication runningApplicationsWithBundleIdentifier:configuredBundle()];
+  if(apps.count!=1){*status=apps.count?19:18;return NULL;}
+  NSRunningApplication *chat=apps.firstObject;
+  NSRunningApplication *front=NSWorkspace.sharedWorkspace.frontmostApplication;
+  id app=CFBridgingRelease(AXUIElementCreateApplication(chat.processIdentifier));
+  AXUIElementSetMessagingTimeout(AX(app),1.0);
+  AXUIElementSetAttributeValue(AX(app),CFSTR("AXEnhancedUserInterface"),kCFBooleanTrue);
+  if(!gObs && AXObserverCreate(chat.processIdentifier,onNotify,&gObs)==kAXErrorSuccess){
+   for(NSString *n in @[@"AXValueChanged",@"AXLayoutChanged",@"AXFocusedUIElementChanged"])
+    AXObserverAddNotification(gObs,AX(app),(__bridge CFStringRef)n,NULL);
+   CFRunLoopAddSource(CFRunLoopGetCurrent(),AXObserverGetRunLoopSource(gObs),kCFRunLoopDefaultMode);}
+  id origWin=window(app); *status=11; if(!origWin)return NULL;
+  id min=attr(origWin,@"AXMinimized");
+  BOOL wasMin=[min isKindOfClass:NSNumber.class]&&[min boolValue];
+  BOOL wasVisible=chatWindowOnScreen(chat.processIdentifier);
+  pid_t frontPid=front.processIdentifier?:0;
+  // Build+arm state BEFORE first mutation so signal/rollback paths
+  // always know the original window and focus.
+  NSDictionary *state=@{@"app":app,@"window":origWin,@"pid":@(chat.processIdentifier),
+   @"was_minimized":@(wasMin),@"was_visible":@(wasVisible),
+   @"front_pid":@(frontPid)};
+  void *handle=(__bridge_retained void *)state;
+  signal(SIGTERM,flagSignalExit); signal(SIGINT,flagSignalExit);
+  // Ignore flag: always force restore (flag observed lying, FR series).
+  // Every failure after this point rolls back before returning NULL.
+  int rc=AXUIElementSetAttributeValue(AX(origWin),kAXMinimizedAttribute,kCFBooleanFalse);
+  if(rc!=kAXErrorSuccess){
+   fprintf(stderr,"sender force_restore unminimize=%d was_minimized=%d was_visible=%d\n",rc,wasMin,wasVisible);
+   rollbackRestore(origWin,wasMin,wasVisible,chat.processIdentifier,frontPid,"unminimize_failed");
+   CFRelease(handle); *status=24; return NULL;
+  }
+  int raiseRc=AXUIElementPerformAction(AX(origWin),kAXRaiseAction);
+  BOOL act=[chat activateWithOptions:0];
+  fprintf(stderr,"sender force_restore unminimize=%d raise=%d activate=%d was_minimized=%d was_visible=%d notes=%d\n",rc,raiseRc,act,wasMin,wasVisible,gNotes);
+  if(raiseRc!=kAXErrorSuccess||!act){
+   rollbackRestore(origWin,wasMin,wasVisible,chat.processIdentifier,frontPid,"raise_activate_failed");
+   CFRelease(handle); *status=24; return NULL;
+  }
+  pump(1.5);
+  if(gSignalExit){ // TERM/INT during pump: rollback here, normal context
+   rollbackRestore(origWin,wasMin,wasVisible,chat.processIdentifier,frontPid,"signal_exit");
+   CFRelease(handle); *status=24; return NULL;
+  }
+  // Reacquire fresh app/window for AX refresh, but bind identity:
+  // reacquired must be the original window, never a substitute.
+  id app2=CFBridgingRelease(AXUIElementCreateApplication(chat.processIdentifier));
+  AXUIElementSetAttributeValue(AX(app2),CFSTR("AXEnhancedUserInterface"),kCFBooleanTrue);
+  (void)attr(app2,@"AXFocusedUIElement"); (void)attr(app2,@"AXMainWindow");
+  id win2=window(app2);
+  if(!win2||![win2 isEqual:origWin]){
+   rollbackRestore(origWin,wasMin,wasVisible,chat.processIdentifier,frontPid,win2?"window_identity_changed":"window_lost_after_restore");
+   CFRelease(handle); *status=win2?23:11; return NULL;
+  }
+  *status=0; return handle; // Rust polls signal flag, restores via bridge_ax_restore_state
+ }
+}
+// Restore original window state + focus. Call on success/failure/timeout.
+// Only re-minimize if it was minimized OR flag was lying but user had it
+// minimized: caller passes forceReminimize when original state unknown-min.
+// Avoid disturbing user: if frontmost changed to a third app during send,
+// do not steal focus back. THE unified restore entry: normal context
+// only (wrapper exit, Drop backstop, post-signal-flag check).
+int bridge_ax_restore_state(void *handle,int forceReminimize){
+ @autoreleasepool{
+  if(!handle)return 0;
+  NSDictionary *s=(__bridge NSDictionary *)handle;
+  int rc=0;
+  if([s[@"was_minimized"] boolValue]||![s[@"was_visible"] boolValue]||forceReminimize)
+   rc=AXUIElementSetAttributeValue(AX(s[@"window"]),kAXMinimizedAttribute,kCFBooleanTrue);
+  pid_t frontPid=[s[@"front_pid"] intValue];
+  NSRunningApplication *now=NSWorkspace.sharedWorkspace.frontmostApplication;
+  if(frontPid && now.processIdentifier!=frontPid &&
+     now.processIdentifier==[s[@"pid"] intValue]){
+   NSRunningApplication *front=[NSRunningApplication runningApplicationWithProcessIdentifier:frontPid];
+   if(front)[front activateWithOptions:0];
+  }
+  fprintf(stderr,"sender restore_state reminimize=%d notes=%d\n",rc,gNotes);
+  CFRelease(handle); return rc;
+ }
+}
+
 void bridge_ax_release(void *handle){
     if(handle)CFRelease(handle);
 }

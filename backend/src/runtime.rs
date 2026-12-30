@@ -1,5 +1,5 @@
 use crate::channel::{Channel, FETCH_BUSY};
-use crate::gpt_adapter::{body_fingerprint, confirm_delivery, merge_latest_stage, read_proof_file, reconcile_confirm, reconcile_confirm_maybe, verify_reconcile_credential, ClearOutcome, GptAdapter, RecoverProof, SendOutcome, Turn};
+use crate::gpt_adapter::{body_fingerprint, confirm_delivery, merge_latest_stage, read_proof_file, reconcile_confirm, reconcile_confirm_proof, verify_reconcile_credential, ClearOutcome, GptAdapter, RecoverProof, SendOutcome, Turn};
 use crate::heartbeat::{Heartbeat, Tick};
 use crate::muse_adapter::{MuseAdapter, WATCH_TIMEOUT_SECS};
 use crate::patrol::{now_ms, Agent, Patrol, Snapshot};
@@ -128,10 +128,14 @@ fn classify_failed(reason: &str) -> FailedKind {
         _ => FailedKind::Message,
     }
 }
-/// Recovery resubmit gate: same fresh/idle conditions as a new
-/// send (valid fresh snapshot, unchanged >=5s). Never bypassed.
-fn recovery_ready(valid: bool, fresh: bool, last_changed_at_ms: u64, now: u64) -> bool {
-    valid && fresh && now.saturating_sub(last_changed_at_ms) >= 5_000
+/// A proven zero-press write can proceed to Sender's exact draft checks
+/// on a fresh snapshot. Assistant rendering alone must not starve it.
+fn recovery_ready(stage: &str, snap: &Snapshot, now: u64, heartbeat_ms: u64) -> bool {
+    snap.fresh(now, heartbeat_ms) && match stage {
+        "write_pending" => true,
+        "readback" => now.saturating_sub(snap.last_changed_at_ms) >= 5_000,
+        _ => false, // uncertain submissions are reconcile-only
+    }
 }
 // No scan or stale evidence must not keep the head alive past its deadline.
 // A verified draft at the retry limit can still enter safe disposal.
@@ -144,7 +148,7 @@ fn recovery_exhausted(attempts: u32) -> bool {
 }
 fn echo_count(rows: &[Turn], body: &str) -> usize {
     rows.iter()
-        .filter(|r| r.role == "user" && r.text.trim() == body.trim())
+        .filter(|r| r.role == "user" && r.text.contains(body.trim()))
         .count()
 }
 /// Check the proof-bound session and the original user-history anchor.
@@ -276,7 +280,7 @@ fn decode(value: &str, now: u64) -> Option<State> {
         .filter(|s| !s.is_empty()).map(str::to_owned);
     let attempts = v["attempts"].as_u64().unwrap_or(0) as u32;
     let stage = || v["stage"].as_str()
-        .filter(|s| matches!(*s, "readback" | "maybe_submitted"))
+        .filter(|s| matches!(*s, "readback" | "write_pending" | "maybe_submitted"))
         .map(str::to_owned);
     match v["state"].as_str()? {
         "attempting" => {
@@ -341,7 +345,7 @@ fn decode(value: &str, now: u64) -> Option<State> {
                 v["session"].as_str().filter(|s| !s.is_empty()),
                 v["message_id"].as_str().filter(|s| !s.is_empty()),
                 v["fingerprint"].as_str().filter(|s| !s.is_empty()),
-                v["stage"].as_str().filter(|s| matches!(*s, "readback" | "maybe_submitted")),
+                v["stage"].as_str().filter(|s| matches!(*s, "readback" | "write_pending" | "maybe_submitted")),
             ) else {
                 // Proof lost: reconcile only, never resubmit.
                 return Some(State::Unknown {
@@ -568,7 +572,7 @@ impl Runtime {
                         let stage = if stage == "maybe_submitted"
                             || p.stage == "maybe_submitted" {
                             "maybe_submitted".into()
-                        } else { stage };
+                        } else { p.stage };
                         State::Recoverable {
                             before, started_ms, session, message_id,
                             fingerprint, stage, reason, attempts,
@@ -675,10 +679,9 @@ impl Runtime {
         }
         let (g, m, body, before) = (gpt.clone(), muse.clone(), body.to_string(), before.to_vec());
         let is_gpt = target == "gpt";
-        // Nudges are never cross-patrol recovered: no proof file.
-        let proof_file = if is_gpt && !id.starts_with("nudge:") {
-            Some(self.proof_file(id))
-        } else { None };
+        // Nudge reuses proof mechanism: own draft is provable and
+        // cleanable, never foreign/user draft.
+        let proof_file = if is_gpt { Some(self.proof_file(id)) } else { None };
         let id_owned = id.to_string();
         let target_owned = target.to_string();
         let mut handle = tokio::task::spawn_blocking(move || {
@@ -693,6 +696,20 @@ impl Runtime {
             } else {
                 m.send(&body, &before)
             };
+            // Nudge own-draft cleanup: only readback-stage proof
+            // (provably unsubmitted) authorizes clear; maybe stage
+            // is reconcile-only. Foreign draft never touched.
+            if is_gpt && id_owned.starts_with("nudge:")
+                && !matches!(outcome, SendOutcome::Delivered(_)) {
+                if let Some(pf) = &proof_file {
+                    if let Some(p) = crate::gpt_adapter::read_proof_file(pf, &id_owned, Some(&crate::gpt_adapter::body_fingerprint(&body))) {
+                        if p.stage == "readback" {
+                            let _ = g.clear_own_draft(&body, &before, &id_owned, &p);
+                            let _ = std::fs::remove_file(pf);
+                        }
+                    }
+                }
+            }
             if let SendOutcome::Failed(reason)=&outcome { if reason.contains("prewrite_code=34") { if let Some(t)=crate::telemetry::global() { t.record("draft_blocked", "runtime", Some(&target_owned), Some(&id_owned), Some("draft_blocked")); } }
                 if let Some(t) = crate::telemetry::global() {
                     let kind = if id_owned.starts_with("nudge:") { "nudge_failed" } else { "failed" };
@@ -1628,15 +1645,15 @@ impl Runtime {
                         move || g.read_reconcile_snapshot())
                         .await.ok().and_then(|r| r.ok())
                         .map(|r| (Some(r.session), r.rows));
-                    sc.as_ref().is_some_and(|sc| if maybe {
+                    sc.as_ref().is_some_and(|sc| {
                         // Evidence only from the verified proof
-                        // file; state alone carries none.
+                        // file; state alone carries none. Unique
+                        // tail applies to readback proofs too:
+                        // history_changed alone never vetoes it.
                         match &file_proof {
-                            Some(p) => reconcile_confirm_maybe(p, sc, &before, &body),
+                            Some(p) => reconcile_confirm_proof(p, sc, &before, &body),
                             None => reconcile_confirm(session, sc, &before, &body),
                         }
-                    } else {
-                        reconcile_confirm(session, sc, &before, &body)
                     })
                 } else if proof_bound {
                     false
@@ -1819,17 +1836,14 @@ impl Runtime {
                     // Never patrol turns + separate identity read: a
                     // session switch between reads could false-ACK.
                     let scan = if target == "gpt"
-                        && proof.stage == "readback" {
+                        && matches!(proof.stage.as_str(), "readback" | "write_pending") {
                         let g = gpt.clone();
                         tokio::task::spawn_blocking(move || g.read_snapshot())
                             .await.ok().and_then(|r| r.ok())
                     } else { None };
-                    // Busy reconcile: maybe -> unique-tail;
-                    // readback ordinary failure -> echo confirm
-                    // only, scan below stays ordinary for
-                    // continuous/ready/clear gates.
-                    let busy_confirmed = if scan.as_ref().is_some_and(|sc|
-                        reconcile_confirm(&proof.session, sc, before, &body)) {
+                    // Busy snapshots are only for confirmation, never for actions.
+                    let confirmed = if scan.as_ref().is_some_and(|sc|
+                        reconcile_confirm_proof(proof, sc, before, &body)) {
                         true
                     } else if target == "gpt" {
                         let g = gpt.clone();
@@ -1838,18 +1852,14 @@ impl Runtime {
                             .await.ok().and_then(|r| r.ok())
                             .map(|r| (Some(r.session), r.rows));
                         rsc.as_ref().is_some_and(|sc|
-                            if proof.stage == "maybe_submitted" {
-                                reconcile_confirm_maybe(
-                                    proof, sc, before, &body)
-                            } else {
-                                reconcile_confirm(
-                                    &proof.session, sc, before, &body)
-                            })
+                            reconcile_confirm_proof(proof, sc, before, &body))
                     } else { false };
-                    if busy_confirmed {
+                    eprintln!("deliver {target} seq={seq} reconcile stage={} confirmed={confirmed}", proof.stage);
+                    if confirmed {
                         if !self.commit(&id, Some(State::Delivered)) {
                             return DeliverResult::Error("persist_delivered".into());
                         }
+                        eprintln!("deliver {target} seq={seq} outcome Delivered recovery_reconciled");
                         if !is_shell_receipt(&body) { self.note_delivered(target); }
                         if Self::ack(&msg, target, &id).await {
                             self.commit(&id, None);
@@ -1862,20 +1872,24 @@ impl Runtime {
                     let snap = snapshot.lock().unwrap().clone();
                     let now = now_ms();
                     let continuous = recovery_scan_ok(scan.as_ref(), &proof.session, before, &body);
-                    let ready = recovery_ready(snap.valid, snap.fresh(now, heartbeat_ms),
-                                               snap.last_changed_at_ms, now);
-                    let reconcile_only = proof.stage != "readback";
-                    if reconcile_only && !unknown_expired(recover_started, now) {
+                    let ready = recovery_ready(&proof.stage, &snap, now, heartbeat_ms);
+                    let uncertain = !matches!(proof.stage.as_str(), "readback" | "write_pending");
+                    if uncertain && !unknown_expired(recover_started, now) {
                         eprintln!("deliver {target} seq={seq} outcome Waiting reason=maybe_submitted_reconcile_only");
                         return DeliverResult::Waiting;
                     }
-                    if reconcile_only || recovery_evidence_expired(recover_started, now,
-                        recover_attempts, continuous, ready) {
+                    // Zero-press evidence permits a guarded first submit only.
+                    // It never authorizes disposal of a draft we did not read back.
+                    if uncertain || (proof.stage == "write_pending" && recovery_exhausted(recover_attempts))
+                        || recovery_evidence_expired(recover_started, now, recover_attempts, continuous, ready) {
                         let parked = State::Parked {
                             before: before.clone(),
                             first_unknown_ms: recover_started,
-                            reason: if proof.stage == "readback" { "recovery_evidence_expired" }
-                                    else { "maybe_submitted_unconfirmed" }.into(),
+                            reason: match proof.stage.as_str() {
+                                "write_pending" => "write_pending_unresolved",
+                                "readback" => "recovery_evidence_expired",
+                                _ => "maybe_submitted_unconfirmed",
+                            }.into(),
                             ack_confirmed: false,
                             session: Some(proof.session.clone()),
                             message_id: Some(proof.message_id.clone()),
@@ -1939,9 +1953,9 @@ impl Runtime {
                             return DeliverResult::Waiting;
                         }
                         let outcome = if target == "gpt" {
+                            // Only a proven readback can reach cleanup.
                             let (g, b, bf, i, p) = (gpt.clone(),
-                                body.clone(), before.clone(), id.clone(),
-                                proof.clone());
+                                body.clone(), before.clone(), id.clone(), proof.clone());
                             tokio::task::spawn_blocking(move ||
                                 g.clear_own_draft(&b, &bf, &i, &p))
                                 .await.unwrap_or(ClearOutcome::Retry)
@@ -2032,7 +2046,7 @@ impl Runtime {
                             scan.is_some(), scan.as_ref().and_then(|(s, _)| s.as_deref()) == Some(proof.session.as_str()));
                         return DeliverResult::Waiting;
                     }
-                    // Resubmit only through the fresh/idle gate.
+                    // Only proceed after session, history and stage-specific freshness checks.
                     if !ready {
                         eprintln!("deliver {target} seq={seq} outcome Waiting reason=recovery_not_ready valid={} fresh={} stable_ms={}",
                             snap.valid, snap.fresh(now, heartbeat_ms), now.saturating_sub(snap.last_changed_at_ms));
@@ -2053,9 +2067,7 @@ impl Runtime {
                 let started_ms = now_ms();
                 let attempt_session = recover_proof.as_ref().map(|p| p.session.clone());
                 let is_recovery = recover_proof.is_some();
-                let attempt_no = if is_recovery {
-                    recover_attempts + 1
-                } else { 0 };
+                let attempt_no = if is_recovery { recover_attempts + 1 } else { 0 };
                 let prior_fingerprint = recover_proof.as_ref()
                     .map(|p| p.fingerprint.clone());
                 let attempt_stage = recover_proof.as_ref()
@@ -2065,7 +2077,7 @@ impl Runtime {
                 // -> Recoverable, fresh-scan gated). Normal sends
                 // persist NO proof: ownership proof is written by
                 // the sender to the proof file only after AXValue
-                // write + exact readback, before press.
+                // write. Any possible press must first persist maybe_submitted.
                 if !self.commit(
                     &id,
                     Some(State::Attempting {
@@ -2422,11 +2434,31 @@ mod tests {
         // Bare/unproven 35 never Wait; verified submit_not_taken does.
         assert_ne!(classify_failed("prewrite_code=35"), FailedKind::Wait);
         assert_eq!(classify_failed("submit_not_taken"), FailedKind::Wait);
-        // Recovery gate = fresh/idle, no bypass.
-        assert!(recovery_ready(true, true, 0, 5_000));
-        assert!(!recovery_ready(false, true, 0, 5_000));
-        assert!(!recovery_ready(true, false, 0, 5_000));
-        assert!(!recovery_ready(true, true, 4_000, 5_000));
+        // Invalid or stale samples never permit action, regardless of proof.
+        let mut snap = Snapshot::default();
+        let anchor = Turn { role: "user".into(), text: "anchor".into() };
+        for stage in ["readback", "write_pending"] {
+            assert!(!recovery_ready(stage, &snap, 0, 5_000));
+        }
+        // Same user history, assistant text changes on every patrol.
+        for tick in 0..=6 {
+            let at = 1_000 + tick * 5_000;
+            snap.observe(vec![anchor.clone(), Turn {
+                role: "assistant".into(), text: tick.to_string(),
+            }], at);
+            assert!(recovery_ready("write_pending", &snap, at + 4, 5_000));
+            assert!(!recovery_ready("readback", &snap, at + 4, 5_000));
+        }
+        let at = snap.observed_at_ms;
+        assert!(recovery_ready("readback", &snap, at + 5_000, 5_000));
+        for stage in ["maybe_submitted", "unknown", ""] {
+            assert!(!recovery_ready(stage, &snap, at + 5_000, 5_000));
+        }
+        for stage in ["readback", "write_pending"] {
+            assert!(!recovery_ready(stage, &snap, at + 5_001, 5_000));
+        }
+        snap.invalidate();
+        assert!(!recovery_ready("write_pending", &snap, at + 1, 5_000));
         // Persisted proof round-trips; missing proof -> Unknown.
         let st = State::Recoverable {
             before: vec![Turn { role: "user".into(), text: "hi".into() }],
@@ -2815,7 +2847,7 @@ mod tests {
     }
     #[test]
     fn recovery_press_crash_restart_never_downgrades() {
-        // Attempting(readback) persisted, sender wrote
+        // Attempting(write_pending) persisted, sender wrote
         // maybe_submitted + pressed, crash before echo: restart
         // must yield maybe_submitted reconcile-only, zero press.
         let file = tmp_state("press-crash");
@@ -2826,7 +2858,7 @@ mod tests {
         let attempting = encode(&State::Attempting {
             before: before.clone(), started_ms: 7,
             session: Some("s".into()), message_id: Some("gpt:7".into()),
-            fingerprint: Some(fp.clone()), stage: Some("readback".into()),
+            fingerprint: Some(fp.clone()), stage: Some("write_pending".into()),
             attempts: 1,
         });
         std::fs::write(&file, format!("gpt:7\t{attempting}\n")).unwrap();
@@ -2981,6 +3013,18 @@ mod tests {
         assert!(!pending_read_expired(PENDING_READ_LIMIT_MS - 1));
         assert!(pending_read_expired(PENDING_READ_LIMIT_MS));
         assert!(pending_read_expired(600_000));
+    }
+    #[test]
+    fn recoverable_stage_restart_keeps_press_boundary() {
+        for stage in ["write_pending", "maybe_submitted"] {
+            let state = State::Recoverable {
+                before: vec![Turn { role: "user".into(), text: "a".into() }],
+                started_ms: 1_000, session: "s".into(), message_id: "gpt:7".into(),
+                fingerprint: body_fingerprint("msg"), stage: stage.into(),
+                reason: "proof_file".into(), attempts: 1,
+            };
+            assert_eq!(decode(&encode(&state), 99_000).unwrap(), state);
+        }
     }
     #[test]
     fn historical_same_body_protection() {

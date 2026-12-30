@@ -371,3 +371,12 @@ Muse 报告 scanner 静态库存在，但没有 set_value/press 符号。核对1
 3. 仅确证后先持久化 Delivered，沿原路径更新 note_delivered、telemetry 及 double_ack；ACK 失败只补 ACK。未确认继续原期限只读对账，maybe_submitted 任何时候禁止再按键或清稿。所有终态隔离分支复用同一 Parked ACK 收尾：先持久隔离，再 double_ack，成功才持久写 ack_confirmed=true，保持 Parked；写失败明确报告持久化错误，不能假报成功、不能重发。不要改旧账本。记录实际 press 前窗口标志、对账结果、ACK 结果与单调耗时，不记录正文。
 4. GPT 回复捕获与入站 ACK 分开验证。按原巡检记录首个有效 GPT 快照、合法完整帧捕获、publish 确认、Muse 送达及 ACK。对账只读模式不得把生成中的 assistant 片段当成完整帧。若正常读取长期受 busy 阻断，独立报告阻塞时刻及原因，不借此放开普通读取门禁。
 5. 在现有用例中验证纯 Busy+新增 user 可确认、纯 Busy 无 echo/重复/跨窗/错会话/坏结构零操作、末尾生成变化与窗口滑动、过期隔离及 ACK 成败/重启。仅独立测试与PR审查，未批准前不部署。实机重新开始使用新的唯一轮次标识，先确认前台，再连续最小化一发一回五轮，双方 fresh_echo 与 ACK 均齐且窗口持续最小化才能进入下一轮；恢复窗口后补送不通过。批量恢复 B 独立进行，不用于五轮测试。
+
+### 3.12 A · PR91 零按键恢复补充（0115，2026-12-29）
+
+适用 seq116 类现场。截图证明消息曾滞留输入框，原日志不足以判断当时是否调用了 AXPress。只在原 Sender、Adapter、Runtime 内区分以下证据，不改帧、队列、轮询或前端。
+
+- Sender::send_inner_proof 在本次 AXValue 成功、原草稿空、未观察到新回显、未调用按键且精确回读超时时持久化 write_pending（wrote=true、async_write=true、readback=false、presses=0、submission_not_invoked=true 及原用户序列）。已观察回显增长、已到按键提交点或旧版不确定凭证仍为 maybe_submitted，绝不按零次推断。
+- read_proof_file 严格验证状态及证据。Runtime::deliver_one 先只读确认；write_pending 只可经普通有效新鲜快照和原恢复预算再次检查。Sender 同会话、同一轮窗口一致、同 ID/正文指纹、完整用户基线未变、无新增回显且草稿逐字一致时才能执行首次提交。重新读取持久凭证防止旧请求跨越提交点。恢复不重写正文。空草稿只等待，编辑、身份冲突、已提交、无证据时不按键不清稿。提交前必须持久化 maybe_submitted，重启不降级。
+- maybe_submitted 仅在原期限内对账，到期隔离并按原机制 ACK，禁止转为 readback 重按或清稿。write_pending 预算耗尽同样保留草稿并隔离。已有 readback 仅限真实精确回读证据。只记录脱敏扫描结果、阶段、按键与确认原因。
+- 回显跨窗口扩展只在完整基线唯一对齐时排除更早前缀；保留新增 user 唯一性、重复锚点拒绝及会话绑定。不得由历史同文、草稿消失或 assistant 引用单独确认。测试覆盖迟到草稿、空草稿、人工提交、跨轮重启、旧凭证及历史滑窗。实机验收另行串行执行。

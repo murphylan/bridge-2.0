@@ -225,8 +225,8 @@ function statusItems(snap:Snapshot|null,stale:boolean,now:number):StatusItem[]{
 }
 function StatusBar(){
  const snap=useFactoryStore(s=>s.snapshot),stale=useFactoryStore(s=>s.stale);
- const [busy,setBusy]=useState(false),[err,setErr]=useState(''),[local,setLocal]=useState<string|null>(null);
- const effective=local??snap?.collaboration?.effective;
+ const [busy,setBusy]=useState(false),[err,setErr]=useState(''),[local,setLocal]=useState<{v:string,at:number}|null>(null);
+ const effective=(local&&snap&&snap.generatedAtMs<=local.at)?local.v:snap?.collaboration?.effective;
  const stopped=effective==='stopped',stopping=effective==='stopping';
  const toggle=async()=>{
   if(busy||!snap?.collaboration)return;setBusy(true);setErr('');
@@ -234,7 +234,7 @@ function StatusBar(){
    const r=await fetch('/api/factory/collaboration',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:stopped?'start':'stop'}),cache:'no-store'});
    const data=await r.json().catch(()=>null);
    if(!r.ok||!data?.effective)throw new Error('切换失败 '+(data?.error??r.status));
-   setLocal(data.effective);
+   setLocal({v:data.effective,at:Date.now()});
   }catch(e){setErr(e instanceof Error?e.message:'切换失败');setLocal(null);}
   finally{setBusy(false);}
  };

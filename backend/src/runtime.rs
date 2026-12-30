@@ -1021,7 +1021,7 @@ impl Runtime {
                         ok = next_tick(&mut rx) => if !ok { break; }
                     }
                     done += 1;
-                    let Some(_collab_guard) = crate::collaboration::enter() else { continue; };
+                    if crate::collaboration::is_stopped() { continue; }
                     if agent == Agent::Muse {
                         // Old state unusable from before this cycle's
                         // history read until the new watch sample.
@@ -1039,7 +1039,8 @@ impl Runtime {
                         Err("read_unknown:read_pending".into())
                     } else {
                         let (g, m) = (gpt.clone(), muse.clone());
-                        let mut read_handle = tokio::task::spawn_blocking(move || match agent {
+                        let read_guard = crate::collaboration::enter();
+                        let mut read_handle = tokio::task::spawn_blocking(move || { let _guard = read_guard; match agent {
                             // 0116: encode the classified outcome;
                             // tick_source treats any Err alike, so
                             // PM capture/send/gates are unchanged.
@@ -1054,7 +1055,7 @@ impl Runtime {
                                 }),
                             Agent::Muse => m.history()
                                 .map_err(|e| format!("read_fail:history_{e}")),
-                        });
+                        } });
                         match tokio::time::timeout(Duration::from_secs(5), &mut read_handle).await {
                             Ok(Ok(r)) => r,
                             // Blocking read task itself failed (panic):
@@ -1121,8 +1122,10 @@ impl Runtime {
                             crate::gpt_adapter::AdapterState::Unknown
                         } else {
                             let m = muse.clone();
+                            let watch_guard = crate::collaboration::enter();
                             let mut watch_handle =
                                 tokio::task::spawn_blocking(move || {
+                                    let _guard = watch_guard;
                                     m.watch_state()
                                 });
                             // Single watch timeout: the same fixed
@@ -1211,11 +1214,12 @@ impl Runtime {
                     if !watch_wake {
                         done += 1;
                     }
-                    let Some(_collab_guard) = crate::collaboration::enter() else { continue; };
+                    if crate::collaboration::is_stopped() { continue; }
                     // Drain what is ready this tick; each step bounded.
                     // Normal messages always before any nudge.
                     let mut idle = false;
                     for _ in 0..16 {
+                        let Some(_op_guard) = crate::collaboration::enter() else { break; };
                         match rt
                             .deliver_one(&ch, target, &gpt, &muse, &snap, heartbeat_ms)
                             .await
@@ -1228,7 +1232,10 @@ impl Runtime {
                             _ => break,
                         }
                     }
-                    if idle && (target != "muse" || watch_wake) {
+                    let nudge_guard = if idle && (target != "muse" || watch_wake) {
+                        crate::collaboration::enter()
+                    } else { None };
+                    if nudge_guard.is_some() {
                         // Muse nudge only on watch-landed wake,
                         // after normal drain: single entry.
                         rt.maybe_nudge(target, &ch, &gpt, &muse, &snap, heartbeat_ms)

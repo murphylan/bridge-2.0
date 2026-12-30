@@ -807,6 +807,9 @@ impl Runtime {
         if self.send_still_running(target) {
             return None;
         }
+        let Some(send_guard) = crate::collaboration::enter() else {
+            return None;
+        };
         let (g, m, body, before) = (gpt.clone(), muse.clone(), body.to_string(), before.to_vec());
         let is_gpt = target == "gpt";
         // Nudge reuses proof mechanism: own draft is provable and
@@ -815,6 +818,7 @@ impl Runtime {
         let id_owned = id.to_string();
         let target_owned = target.to_string();
         let mut handle = tokio::task::spawn_blocking(move || {
+            let _send_guard = send_guard;
             if let Some(t) = crate::telemetry::global() {
                 let nudge = id_owned.starts_with("nudge:");
                 t.record(if nudge { "nudge_attempt" } else { "attempt" }, "runtime", Some(&target_owned), Some(&id_owned), None);
@@ -1039,7 +1043,9 @@ impl Runtime {
                         Err("read_unknown:read_pending".into())
                     } else {
                         let (g, m) = (gpt.clone(), muse.clone());
-                        let read_guard = crate::collaboration::enter();
+                        let Some(read_guard) = crate::collaboration::enter() else {
+                            continue;
+                        };
                         let mut read_handle = tokio::task::spawn_blocking(move || { let _guard = read_guard; match agent {
                             // 0116: encode the classified outcome;
                             // tick_source treats any Err alike, so
@@ -1122,7 +1128,12 @@ impl Runtime {
                             crate::gpt_adapter::AdapterState::Unknown
                         } else {
                             let m = muse.clone();
-                            let watch_guard = crate::collaboration::enter();
+                            let Some(watch_guard) = crate::collaboration::enter() else {
+                                snap.lock().unwrap().observe_state(
+                                    crate::gpt_adapter::AdapterState::Unknown, now_ms());
+                                watch_notify.notify_one();
+                                continue;
+                            };
                             let mut watch_handle =
                                 tokio::task::spawn_blocking(move || {
                                     let _guard = watch_guard;

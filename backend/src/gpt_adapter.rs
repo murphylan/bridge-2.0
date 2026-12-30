@@ -154,12 +154,19 @@ pub struct GptAdapter {
 // Only forward fixed-format press diagnostics, never arbitrary worker output.
 fn press_diagnostic(line: &str) -> bool {
     // Accept PR91 sender formats (press/press_result/postpress/
-    // history_changed_proceed/fresh_scan_*) and legacy prepress.
-    // Fixed keys only, message_id required, never body text.
+    // history_changed_proceed/fresh_scan_*/refuse/force_restore_*/
+    // restore_state_done) and legacy prepress. Fixed keys only,
+    // message_id required, never body text. ax.m force_restore/
+    // rollback/restore_state lines carry no message_id: accept
+    // only if every token is key=value (fixed enums/numbers).
     let mut parts = line.split_ascii_whitespace();
     if parts.next() != Some("sender") { return false; }
-    if !matches!(parts.next(), Some("async_maybe"|"prepress_scan"|"press"|"prepress"|"press_result"|"postpress"|"history_changed_proceed"|"fresh_scan_failed"|"fresh_scan_mismatch")) { return false; }
+    let name = parts.next();
     let rest: Vec<&str> = parts.collect();
+    if matches!(name, Some("force_restore"|"force_restore_rollback"|"restore_state")) {
+        return !rest.is_empty() && rest.iter().all(|t| t.contains('='));
+    }
+    if !matches!(name, Some("async_maybe"|"prepress_scan"|"press"|"prepress"|"press_result"|"postpress"|"history_changed_proceed"|"fresh_scan_failed"|"fresh_scan_mismatch"|"refuse"|"force_restore_ok"|"force_restore_failed"|"restore_state_done")) { return false; }
     rest.iter().any(|t| t.strip_prefix("message_id=")
         .is_some_and(|id| id.starts_with("gpt:") || id.starts_with("nudge:gpt:")))
         && rest.iter().all(|t| t.contains('='))
@@ -182,6 +189,28 @@ fn run_worker(
         Err(AdapterError::Timeout) => Err(AdapterError::Unknown),
         Err(e) => Err(e),
     }
+}
+
+/// Terminate a timed-out worker WITHOUT bypassing its restore:
+/// SIGTERM the process group first (sender's armed guard restores
+/// window+focus, then _exit), grace-poll up to 2s, SIGKILL only if
+/// still alive. Direct SIGKILL (previous behaviour) made window/
+/// focus restore impossible. Returns after reap.
+fn terminate_worker(child: &mut std::process::Child, pid: u32) {
+    let _ = Command::new("kill").args(["-TERM", &format!("-{pid}")]).status();
+    let grace = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) if std::time::Instant::now() < grace => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            _ => break,
+        }
+    }
+    let _ = Command::new("kill").args(["-KILL", &format!("-{pid}")]).status();
+    let _ = child.kill();
+    let _ = child.wait();
 }
 fn run_worker_split(
     bin: &PathBuf,
@@ -236,21 +265,13 @@ fn run_worker_split(
         match child.try_wait() {
             Ok(Some(s)) => break s,
             Ok(None) if std::time::Instant::now() >= deadline => {
-                let _ = Command::new("kill")
-                    .args(["-KILL", &format!("-{pid}")])
-                    .status();
-                let _ = child.kill();
-                let _ = child.wait();
+                terminate_worker(&mut child, pid);
                 // Executed worker overran its deadline: real timeout.
                 return Err(AdapterError::Timeout);
             }
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
             Err(_) => {
-                let _ = Command::new("kill")
-                    .args(["-KILL", &format!("-{pid}")])
-                    .status();
-                let _ = child.kill();
-                let _ = child.wait();
+                terminate_worker(&mut child, pid);
                 return Err(AdapterError::Unknown);
             }
         }
@@ -967,6 +988,18 @@ impl GptAdapter {
 mod tests {
     use super::*;
     #[test]
+    fn terminate_worker_terms_before_kill() {
+        use std::os::unix::process::CommandExt;
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "trap 'exit 143' TERM; while true; do sleep 0.05; done"])
+            .process_group(0).spawn().unwrap();
+        let pid = child.id();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let t = std::time::Instant::now();
+        terminate_worker(&mut child, pid);
+        assert!(t.elapsed() < std::time::Duration::from_secs(2));
+    }
+    #[test]
     fn async_maybe_proof_parse() {
         let dir = std::env::temp_dir();
         let mk = |name: &str, body: String| {
@@ -1007,6 +1040,16 @@ mod tests {
         assert!(press_diagnostic("sender press_result code=0 press_no=1 message_id=nudge:gpt:7"));
         assert!(press_diagnostic("sender postpress draft_after=empty echo=0 press_no=1 message_id=gpt:7"));
         assert!(!press_diagnostic("sender press hello message_id=gpt:7"));
+        // Force-restore / refuse / restore logs must not be filtered.
+        assert!(press_diagnostic("sender refuse reason=busy code=1 stage=initial_scan message_id=gpt:7"));
+        assert!(press_diagnostic("sender force_restore_ok message_id=gpt:7"));
+        assert!(press_diagnostic("sender force_restore_failed code=24 message_id=gpt:7"));
+        assert!(press_diagnostic("sender restore_state_done message_id=gpt:7"));
+        assert!(press_diagnostic("sender force_restore unminimize=0 raise=0 activate=1 was_minimized=1 was_visible=0 notes=3"));
+        assert!(press_diagnostic("sender force_restore_rollback why=unminimize_failed reminimize=0"));
+        assert!(press_diagnostic("sender restore_state rc=0"));
+        assert!(!press_diagnostic("sender force_restore hello"));
+        assert!(!press_diagnostic("sender refuse reason=busy"));
         // exit35/exit16 with non-empty stderr: stdout JSON intact.
         for code in [35, 16] {
             let path = std::env::temp_dir().join(format!(

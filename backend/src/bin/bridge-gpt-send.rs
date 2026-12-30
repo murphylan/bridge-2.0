@@ -210,19 +210,27 @@ impl<B: AxBackend> Sender<B> {
             Err(code) => { log_refuse(7, message_id, "force_restore"); return Err(code); }
         };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.clear_own_draft_body(message, before, message_id, recover)
+            self.clear_own_draft_body(message, before, message_id, recover, &guard)
         }));
         self.backend.restore_state(guard);
         match result { Ok(r) => r, Err(e) => std::panic::resume_unwind(e) }
     }
     fn clear_own_draft_body(&mut self, message: &str, before: &[Row],
-                       message_id: &str, recover: Option<&ProofIn>)
+                       message_id: &str, recover: Option<&ProofIn>,
+                       guard: &B::RestoreGuard)
                        -> Result<&'static str, i32> {
         let Some(p) = recover else { return Err(draft_blocked("proof_mismatch")); };
         if !self.pause.is_absolute() || !self.pause.is_file() { return Err(17); }
         if p.message_id != message_id || p.stage != "readback"
             || p.fingerprint != body_fingerprint(message) { return Err(draft_blocked("proof_mismatch")); }
         let initial = self.backend.scan()?;
+        // Original-window binding (same as send path): the scan must
+        // be the very window force_restore bound, not merely the
+        // currently-focused window. Mismatch: zero touch.
+        if !self.backend.restore_window_matches(guard, &initial.handle) {
+            log_refuse(7, message_id, "clear_draft");
+            return Err(draft_blocked("window_changed"));
+        }
         let s = &initial.data;
         if s.session != p.session || s.editors != 1 { return Err(draft_blocked("window_changed")); }
         if s.busy { return Err(12); }
@@ -250,7 +258,8 @@ impl<B: AxBackend> Sender<B> {
         if !self.backend.set_value(&initial.handle, "") { return Err(16); }
         let next = self.backend.scan().map_err(|_| 16)?;
         let n = &next.data;
-        if !self.backend.same_window(&initial.handle, &next.handle)
+        if !self.backend.restore_window_matches(guard, &next.handle)
+            || !self.backend.same_window(&initial.handle, &next.handle)
             || n.session != p.session || n.busy || n.editors != 1
             || n.draft.as_deref().is_none_or(|d| !strip(d).is_empty())
             || user_texts(&n.rows) != user_texts(&s.rows)
@@ -272,8 +281,10 @@ impl<B: AxBackend> Sender<B> {
     /// body rescans fresh, judges draft ownership, writes, exact
     /// readback, ONE press, echo confirm -> restore_state on every
     /// outcome incl. early return, timeout and panic. Parent-kill:
-    /// native guard is armed for SIGTERM/SIGINT/atexit (SIGKILL
-    /// cannot be handled in-process; parent must TERM first).
+    /// native guard is armed in ax.m BEFORE first mutation for
+    /// SIGTERM/SIGINT (incl. during pump); parent terminate_worker
+    /// TERMs the group with grace, KILL only as last resort, so a
+    /// direct SIGKILL no longer bypasses restore.
     fn send_inner_proof(&mut self, message: &str, before: &[Row],
                         message_id: &str, recover: Option<&ProofIn>,
                         proof_file: Option<&Path>)
@@ -647,9 +658,9 @@ mod mac{
  struct Cf(*const c_void);
  impl Cf{fn new(s:&str)->Option<Self>{let p=unsafe{CFStringCreateWithBytes(ptr::null(),s.as_ptr(),s.len() as isize,0x08000100,0)};if p.is_null(){None}else{Some(Self(p))}}}
  impl Drop for Cf{fn drop(&mut self){unsafe{CFRelease(self.0)}}}
- // Armed restore handle for parent timeout kill: SIGTERM/SIGINT/
- // atexit restore window+focus before exiting. SIGKILL is
- // unhandleable in-process (parent must TERM with grace first).
+ // Armed restore handle for parent timeout kill: ax.m arms its
+ // own guard before mutation; this Rust guard covers post-return.
+ // Parent TERMs with grace before any SIGKILL (gpt_adapter).
  static ARMED: std::sync::atomic::AtomicPtr<c_void> =
      std::sync::atomic::AtomicPtr::new(ptr::null_mut());
  extern "C" fn restore_on_signal(sig:i32){
@@ -1320,6 +1331,21 @@ mod tests {
         let mut s = Sender{backend:Fake::new(vec![]),pause:p.0.clone()};
         assert_eq!(s.send_message("",&before),Err(31));
         assert!(s.backend.events.is_empty());
+    }
+    #[test]
+    fn clear_draft_requires_restored_window_match() {
+        let p = Pause::new();
+        let before = vec![row("hi")];
+        let proof = ProofIn { session: "s".into(), message_id: "gpt:7".into(),
+            fingerprint: body_fingerprint("msg"), stage: "readback".into(), pre_submit_users: vec![] };
+        // Scan is a different window than the force-restored original:
+        // refuse, zero clear/write/press, restore_state still runs.
+        let mut f = Fake::new(vec![Ok(data("msg", before.clone()))]);
+        f.restore_match = false;
+        let mut s = Sender{backend:f,pause:p.0.clone()};
+        assert_eq!(s.clear_own_draft("msg",&before,"gpt:7",Some(&proof)),Err(34));
+        assert_eq!(s.backend.events,vec!["force_restore","scan","restore_state"]);
+        assert_eq!((s.backend.sets,s.backend.presses),(0,0));
     }
     #[test]
     fn fr3_refuse_reason_classification() {

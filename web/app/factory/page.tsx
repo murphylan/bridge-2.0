@@ -225,6 +225,17 @@ function statusItems(snap:Snapshot|null,stale:boolean,now:number):StatusItem[]{
 }
 function StatusBar(){
  const snap=useFactoryStore(s=>s.snapshot),stale=useFactoryStore(s=>s.stale);
+ const [busy,setBusy]=useState(false),[err,setErr]=useState('');
+ const stopped=snap?.collaboration?.effective==='stopped';
+ const toggle=async()=>{
+  if(busy||!snap?.collaboration)return;setBusy(true);setErr('');
+  try{
+   const r=await fetch('/api/factory/collaboration',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:stopped?'start':'stop'}),cache:'no-store'});
+   if(!r.ok)throw new Error('切换失败 '+r.status);
+   await r.json();
+  }catch(e){setErr(e instanceof Error?e.message:'切换失败');}
+  finally{setBusy(false);}
+ };
  const inspect=useContext(OpenDetail),now=useNow();
  const items=statusItems(snap,stale,now);
  return <nav className="status-bar" aria-label="核心功能运行状态">
@@ -237,6 +248,11 @@ function StatusBar(){
    <span className="status-name">{it.name}</span>
    <span className="status-label">{it.label}</span>
   </button>)}
+  <button type="button" className="collab-toggle" disabled={busy||!snap?.collaboration}
+   title={err||(stopped?'启动 Agent 协作':'停止 Agent 协作')} onClick={toggle}>
+   <span>{snap?.collaboration?(stopped?'已停止':'运行中'):'未知'}</span>
+   <b>{busy?'切换中':stopped?'启动':'停止'}</b>
+  </button>
  </nav>;
 }
 function Current({onOpen,selected}:{onOpen:(id:string)=>void;selected:string}){

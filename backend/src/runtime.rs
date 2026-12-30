@@ -974,6 +974,7 @@ impl Runtime {
         token: tokio_util::sync::CancellationToken,
         data_dir: PathBuf,
     ) {
+        crate::collaboration::load(&data_dir);
         let snapshots: [Arc<Mutex<Snapshot>>; 2] = [
             Arc::new(Mutex::new(Snapshot::default())),
             Arc::new(Mutex::new(Snapshot::default())),
@@ -1020,6 +1021,7 @@ impl Runtime {
                         ok = next_tick(&mut rx) => if !ok { break; }
                     }
                     done += 1;
+                    if crate::collaboration::is_stopped() { continue; }
                     if agent == Agent::Muse {
                         // Old state unusable from before this cycle's
                         // history read until the new watch sample.
@@ -1209,6 +1211,7 @@ impl Runtime {
                     if !watch_wake {
                         done += 1;
                     }
+                    if crate::collaboration::is_stopped() { continue; }
                     // Drain what is ready this tick; each step bounded.
                     // Normal messages always before any nudge.
                     let mut idle = false;

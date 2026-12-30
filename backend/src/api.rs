@@ -640,7 +640,7 @@ async fn factory_snapshot(
   "skill":sample("unavailable",None,"skill",serde_json::Value::Null),
   "knowledge":knowledge,
   "system":sys,"alerts":alerts,"events":events,"recentCommunications":recent,
-  "version":env!("CARGO_PKG_VERSION"),"pid":std::process::id(),"uptimeMs":now-started
+  "collaboration":{"desired":if crate::collaboration::is_stopped(){"stopped"}else{"running"},"effective":if crate::collaboration::is_stopped(){"stopped"}else{"running"}},"version":env!("CARGO_PKG_VERSION"),"pid":std::process::id(),"uptimeMs":now-started
  })).into_response()
 }
 
@@ -653,6 +653,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/projects/{id}/task-metrics", get(task_metrics))
         .route("/api/v1/factory/snapshot", get(factory_snapshot))
         .route("/api/v1/settings/pm", get(pm_get).patch(pm_patch))
+        .route("/api/v1/collaboration", get(collab_get).post(collab_post))
         .route("/api/v1/channel/clear-pending", post(clear_pending))
         .route("/api/v1/shell/executions", post(shell_create))
         .route("/api/v1/shell/executions/{requestId}", get(shell_get))
@@ -737,6 +738,31 @@ async fn pm_patch(State(st): State<ApiState>, ApiJson(body): ApiJson<PmPatch>) -
 }
 
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CollabPost { action: String }
+fn collab_json() -> Response {
+    let stopped = crate::collaboration::is_stopped();
+    ([(header::CACHE_CONTROL, "no-store")], Json(serde_json::json!({
+        "desired": if stopped {"stopped"} else {"running"},
+        "effective": if stopped {"stopped"} else {"running"},
+    }))).into_response()
+}
+async fn collab_get(State(_st): State<ApiState>) -> Response { collab_json() }
+async fn collab_post(State(_st): State<ApiState>, ApiJson(body): ApiJson<CollabPost>) -> Response {
+    let stopped = match body.action.as_str() {
+        "stop" => true, "start" => false,
+        _ => return problem(StatusCode::BAD_REQUEST, "invalid", "action must be start or stop".into(), None),
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        let cfg = crate::config::Config::load_effective().map_err(|e| e.to_string())?;
+        crate::collaboration::set(&cfg.data_dir, stopped).map_err(|e| e.to_string())
+    }).await;
+    match result {
+        Ok(Ok(_)) => collab_json(),
+        _ => problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "collaboration state could not be persisted".into(), None),
+    }
+}
 #[derive(Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ClearRequest {

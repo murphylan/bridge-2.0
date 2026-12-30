@@ -136,7 +136,12 @@ fn stamp_candidates(text: &str) -> R<Vec<u64>> {
     if let Some(item) = cur {
         let cur = item.as_bool().ok_or_else(|| "config unavailable".to_string())?;
         let mut flipped = doc.clone();
-        flipped["services"]["nudge_enabled"] = toml_edit::value(!cur);
+        if let Some(v) = flipped.get_mut("services").and_then(|t| t.as_table_mut())
+            .and_then(|t| t.get_mut("nudge_enabled")).and_then(|i| i.as_value_mut()) {
+            let decor = v.decor().clone();
+            *v = toml_edit::Value::from(!cur);
+            *v.decor_mut() = decor;
+        }
         out.push(stamp_of(flipped.to_string().as_bytes()));
         if let Some(services) = doc.get_mut("services").and_then(|v| v.as_table_mut()) {
             services.remove("nudge_enabled");

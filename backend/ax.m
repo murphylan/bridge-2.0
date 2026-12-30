@@ -495,6 +495,24 @@ int bridge_ax_current_window(void *handle){
     }
 }
 
+// Was any sizable layer-0 window of this pid on screen? AXMinimized
+// lies (FR series), so visibility decides re-minimize: a window the
+// user had visible (even background) must not be minimized after
+// send; a minimized/occluded one is re-minimized.
+static BOOL chatWindowOnScreen(pid_t pid){
+ CFArrayRef list=CGWindowListCopyWindowInfo(
+  kCGWindowListOptionOnScreenOnly|kCGWindowListExcludeDesktopElements,
+  kCGNullWindowID);
+ BOOL found=NO;
+ for(NSDictionary *w in (__bridge NSArray *)list){
+  if([w[(id)kCGWindowOwnerPID] intValue]!=pid)continue;
+  if([w[(id)kCGWindowLayer] intValue]!=0)continue;
+  NSDictionary *b=w[(id)kCGWindowBounds];
+  if([b[@"Width"] doubleValue]>200&&[b[@"Height"] doubleValue]>200){found=YES;break;}
+ }
+ if(list)CFRelease(list);
+ return found;
+}
 // Returns retained state handle or NULL; *status: 0 ok, 11 no window, 24 restore failed.
 void *bridge_ax_force_restore(int *status){
  @autoreleasepool{
@@ -513,11 +531,12 @@ void *bridge_ax_force_restore(int *status){
   id win=window(app); *status=11; if(!win)return NULL;
   id min=attr(win,@"AXMinimized");
   BOOL wasMin=[min isKindOfClass:NSNumber.class]&&[min boolValue];
+  BOOL wasVisible=chatWindowOnScreen(chat.processIdentifier);
   // Ignore flag: always force restore (flag observed lying, FR series).
   int rc=AXUIElementSetAttributeValue(AX(win),kAXMinimizedAttribute,kCFBooleanFalse);
   int raiseRc=AXUIElementPerformAction(AX(win),kAXRaiseAction);
   BOOL act=[chat activateWithOptions:0];
-  fprintf(stderr,"sender force_restore unminimize=%d raise=%d activate=%d was_minimized=%d notes=%d\n",rc,raiseRc,act,wasMin,gNotes);
+  fprintf(stderr,"sender force_restore unminimize=%d raise=%d activate=%d was_minimized=%d was_visible=%d notes=%d\n",rc,raiseRc,act,wasMin,wasVisible,gNotes);
   if(rc!=kAXErrorSuccess){*status=24;return NULL;}
   pump(1.5);
   // Reacquire fresh app/window; stale handles must not be judged.
@@ -526,7 +545,8 @@ void *bridge_ax_force_restore(int *status){
   (void)attr(app,@"AXFocusedUIElement"); (void)attr(app,@"AXMainWindow");
   win=window(app); if(!win){*status=11;return NULL;}
   NSDictionary *state=@{@"app":app,@"window":win,@"pid":@(chat.processIdentifier),
-   @"was_minimized":@(wasMin),@"front_pid":@(front.processIdentifier?:0)};
+   @"was_minimized":@(wasMin),@"was_visible":@(wasVisible),
+   @"front_pid":@(front.processIdentifier?:0)};
   *status=0; return (__bridge_retained void *)state;
  }
 }
@@ -540,7 +560,7 @@ int bridge_ax_restore_state(void *handle,int forceReminimize){
   if(!handle)return 0;
   NSDictionary *s=(__bridge NSDictionary *)handle;
   int rc=0;
-  if([s[@"was_minimized"] boolValue]||forceReminimize)
+  if([s[@"was_minimized"] boolValue]||![s[@"was_visible"] boolValue]||forceReminimize)
    rc=AXUIElementSetAttributeValue(AX(s[@"window"]),kAXMinimizedAttribute,kCFBooleanTrue);
   pid_t frontPid=[s[@"front_pid"] intValue];
   NSRunningApplication *now=NSWorkspace.sharedWorkspace.frontmostApplication;

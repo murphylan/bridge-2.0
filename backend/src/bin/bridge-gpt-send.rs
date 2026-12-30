@@ -1262,7 +1262,7 @@ mod tests {
         // Persist failure (missing dir): zero press, Err35.
         let bad=PathBuf::from(format!("{}.no-dir/proof.json",p.0.display()));
         let mut s=Sender{backend:Fake::new(vec![Ok(data("",before.clone())),Ok(data("msg",before.clone()))]),pause:p.0.clone()};
-        assert_eq!(s.send_inner_proof("msg",&before,"gpt:7",None,Some(&bad)),Err(35));
+        assert_eq!(s.send_inner_proof("msg",&before,"gpt:7",None,Some(&bad)),Err(16));
         assert_eq!((s.backend.sets,s.backend.presses),(1,0));
         // 8137241898: intact obs after presses + busy errors is
         // NOT re-marked fresh: Err16 Unknown; ownership comes

@@ -118,10 +118,35 @@ fn expected_exe(c: &Config, s: &Svc) -> Option<PathBuf> {
     };
     fs::canonicalize(p).ok()
 }
+fn stamp_of(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf29ce484222325u64,|h,b|(h^u64::from(*b)).wrapping_mul(0x100000001b3))
+}
 fn config_stamp() -> R<u64> {
     let path=Config::effective_path().map_err(|e|e.to_string())?.ok_or("bridge.toml required to verify recorded ownership")?;
     let bytes=fs::read(path).map_err(|_|"config unavailable")?;
-    Ok(bytes.into_iter().fold(0xcbf29ce484222325u64,|h,b|(h^u64::from(b)).wrapping_mul(0x100000001b3)))
+    Ok(stamp_of(&bytes))
+}
+// Saved nudge toggle only: if the raw stamp differs, replace
+// exactly the boolean bytes located via ImDocument span, keeping
+// every other byte (comments/formatting) untouched. Missing,
+// non-bool or invalid config never passes this fallback.
+fn stamp_matches_text(recorded: u64, text: &str) -> bool {
+    if stamp_of(text.as_bytes()) == recorded { return true; }
+    let Ok(doc) = text.parse::<toml_edit::ImDocument<String>>() else { return false };
+    let Some(item) = doc.get("services").and_then(|v| v.as_table_like())
+        .and_then(|t| t.get("nudge_enabled")) else { return false };
+    let Some(cur) = item.as_bool() else { return false };
+    let Some(span) = item.as_value().and_then(|v| v.span()) else { return false };
+    let mut flipped = String::with_capacity(text.len());
+    flipped.push_str(&text[..span.start]);
+    flipped.push_str(if cur { "false" } else { "true" });
+    flipped.push_str(&text[span.end..]);
+    stamp_of(flipped.as_bytes()) == recorded
+}
+fn stamp_matches(recorded: u64) -> bool {
+    let Ok(Some(path)) = Config::effective_path() else { return false };
+    let Ok(text) = fs::read_to_string(path) else { return false };
+    stamp_matches_text(recorded, &text)
 }
 fn state(c: &Config, s: &Svc) -> St {
     let text = match fs::read_to_string(c.data_dir.join(s.file)) {
@@ -131,7 +156,7 @@ fn state(c: &Config, s: &Svc) -> St {
     };
     let Ok(r) = serde_json::from_str::<Record>(&text) else { return St::Unknown; };
     if r.role != s.name || r.port != s.port || r.root.pid == 0 || r.root.started == 0 ||
-        expected_exe(c, s).as_ref() != Some(&r.root.exe) || config_stamp().ok()!=Some(r.config_stamp) { return St::Unknown; }
+        expected_exe(c, s).as_ref() != Some(&r.root.exe) || !stamp_matches(r.config_stamp) { return St::Unknown; }
     match identity(r.root.pid) {
         Ok(Some(id)) if id == r.root => {
             match listener_identity(s, &r.root) {
@@ -529,6 +554,30 @@ mod tests{
         drop(first);
         drop(command_lock(&c).unwrap());
         fs::remove_dir_all(&c.data_dir).unwrap();
+    }
+    #[test]
+    fn stamp_ignores_only_nudge_toggle(){
+        let a="data_dir='/tmp/x'\n[services]\nruntime_enabled=true\nnudge_enabled=true # keep\n";
+        let b=a.replace("nudge_enabled=true","nudge_enabled=false");
+        assert!(stamp_matches_text(stamp_of(a.as_bytes()),a));
+        assert!(stamp_matches_text(stamp_of(a.as_bytes()),b.as_str()));
+        assert!(stamp_matches_text(stamp_of(b.as_bytes()),a));
+        // Deleted field, other/combined changes never pass.
+        let deleted=a.replace("nudge_enabled=true # keep\n","");
+        assert!(!stamp_matches_text(stamp_of(a.as_bytes()),deleted.as_str()));
+        let other=b.replace("runtime_enabled=true","runtime_enabled=false");
+        assert!(!stamp_matches_text(stamp_of(a.as_bytes()),other.as_str()));
+        let comment=b.replace("# keep","# changed");
+        assert!(!stamp_matches_text(stamp_of(a.as_bytes()),comment.as_str()));
+        // Invalid / non-bool never passes fallback.
+        assert!(!stamp_matches_text(stamp_of(a.as_bytes()),"[services\n"));
+        assert!(!stamp_matches_text(stamp_of(a.as_bytes()),"[services]\nnudge_enabled='x'\n"));
+        // Inline table / dotted key / spacing+CRLF exact-byte flip.
+        let inline="services={nudge_enabled=true}\n";
+        assert!(stamp_matches_text(stamp_of(inline.as_bytes()),"services={nudge_enabled=false}\n"));
+        let dotted="services.nudge_enabled = true # c\r\n";
+        assert!(stamp_matches_text(stamp_of(dotted.as_bytes()),"services.nudge_enabled = false # c\r\n"));
+        assert!(!stamp_matches_text(stamp_of(dotted.as_bytes()),"services.nudge_enabled=false # c\r\n"));
     }
     #[test]
     fn snapshot_requires_actual_pid(){

@@ -559,6 +559,11 @@ impl Runtime {
                             && matches!(s, State::Unknown { .. }
                                 | State::Attempting { .. }
                                 | State::Recoverable { .. }
+                                // Batch unknown/parking disposal
+                                // needs the merged proof across
+                                // restart; deleting it here made
+                                // proven own-draft clear impossible.
+                                | State::Batch { .. }
                                 | State::Parked {
                                     ack_confirmed: false, .. }));
                         if !live { let _ = std::fs::remove_file(&path); }

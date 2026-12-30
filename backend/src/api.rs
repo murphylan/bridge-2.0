@@ -629,7 +629,7 @@ async fn factory_snapshot(
     Json(serde_json::json!({
   "generatedAtMs":now,"epoch":epoch,"startedAtMs":started,"eventCursor":cursor,"cursorGap":gap,
   "projects":projects,"selectedProjectId":selected,"tasks":tasks,"taskMetrics":metrics,
-  "recommendedTaskId":recommended,"currentTask":current,"activeTask":current,"heartbeat":hb,
+  "recommendedTaskId":recommended,"currentTask":current,"activeTask":active,"heartbeat":hb,
   "agents":agents,
   "patrol":agents,
   "channel":channel,

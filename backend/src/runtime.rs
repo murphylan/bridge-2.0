@@ -1491,11 +1491,13 @@ impl Runtime {
                     _ => "failed",
                 }.into());
                 // F02: real consecutive failure count from outcomes.
-                n.consecutive_failures = Some(match outcome_name {
-                    "delivered" => 0,
-                    "unknown" => n.consecutive_failures.unwrap_or(0),
-                    _ => n.consecutive_failures.unwrap_or(0) + 1,
-                });
+                // Unknown preserves the known count (or its
+                // unavailability); never converts None to 0.
+                n.consecutive_failures = match outcome_name {
+                    "delivered" => Some(0),
+                    "unknown" => n.consecutive_failures,
+                    _ => Some(n.consecutive_failures.unwrap_or(0) + 1),
+                };
                 n.last_outcome = Some(outcome_name.into());
                 n.last_outcome_at_ms = Some(now_ms() as i64);
                 n.last_reason = reason;

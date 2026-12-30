@@ -611,7 +611,11 @@ async fn factory_snapshot(
         // F03: keep the real observation time; never fabricate
         // `now`. Uninitialized projection is unavailable (grey).
         Some(n) if runtime_active && n.updated_at_ms.is_some() =>
-            sample("fresh", n.updated_at_ms, "telemetry",
+            // Reuse the existing sample validity window
+            // (3 heartbeat periods); long-unupdated projection
+            // is stale, never indefinitely fresh.
+            sample(if n.updated_at_ms.is_some_and(|at| now.saturating_sub(at) <= max_age_ms) { "fresh" } else { "stale" },
+            n.updated_at_ms, "telemetry",
             serde_json::to_value(n).unwrap_or_default()),
         _ => sample(if runtime_active { "unavailable" } else { "off" },
             None, "telemetry", serde_json::Value::Null),

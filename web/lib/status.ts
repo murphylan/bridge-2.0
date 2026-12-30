@@ -146,8 +146,8 @@ export function deriveStatuses(inp: StatusInput): StatusItem[] {
       else if (outcomeCurrent &&
           (n.lastOutcome === 'failed' || n.lastOutcome === 'recoverable'))
         out.push(item('nudge', 'PM 催办',
-          (n.consecutiveFailures ?? 0) >= 3 ? 'bad' : 'warn',
-          (n.consecutiveFailures ?? 0) >= 3 ? '阻塞' : '延迟',
+          'warn',
+          '延迟',
           '最近催办未送达 · ' + consec + ' · ' +
           (n.lastReason ?? '原因不可得')));
       else if (n.stage === 'waiting' || n.stage === 'sent')

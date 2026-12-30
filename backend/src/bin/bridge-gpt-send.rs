@@ -420,15 +420,16 @@ impl<B: AxBackend> Sender<B> {
             && (evidence.is_empty() || evidence.iter().any(|t| t.trim().is_empty())) {
             eprintln!("sender refuse reason=insufficient_history_evidence code=17 stage=initial_scan message_id={message_id}"); return Err(17);
         }
-        if own_write && !self.backend.set_value(&initial.handle, message) { return Err(postwrite("input_failed")); }
         if own_write {
             if let Some(path) = proof_file {
                 if !write_proof_stage(path, &s.session, message_id, message,
                                       "write_pending", &evidence, false) {
-                    return Err(postwrite("proof_persist_failed"));
+                    eprintln!("sender refuse reason=proof_persist_failed code=17 stage=initial_scan message_id={message_id}");
+                    return Err(17);
                 }
             }
         }
+        if own_write && !self.backend.set_value(&initial.handle, message) { return Err(postwrite("input_failed")); }
         let mut eligible = recover.is_some(); // exact recover draft proven; own_write until exact readback observed
 
         let write_timeout = || async_maybe(proof_file, &s.session, message_id,
@@ -1271,11 +1272,11 @@ mod tests {
         assert!(raw.contains("\"wrote\":true"));
         assert!(raw.contains("\"readback\":true"));
         let _=fs::remove_file(&proof_path);
-        // Persist failure (missing dir): zero press, Err16.
+        // Persist failure (missing dir): zero write/press, Err17.
         let bad=PathBuf::from(format!("{}.no-dir/proof.json",p.0.display()));
         let mut s=Sender{backend:Fake::new(vec![Ok(data("",before.clone())),Ok(data("msg",before.clone()))]),pause:p.0.clone()};
-        assert_eq!(s.send_inner_proof("msg",&before,"gpt:7",None,Some(&bad)),Err(16));
-        assert_eq!((s.backend.sets,s.backend.presses),(1,0));
+        assert_eq!(s.send_inner_proof("msg",&before,"gpt:7",None,Some(&bad)),Err(17));
+        assert_eq!((s.backend.sets,s.backend.presses),(0,0));
         // 8137241898: intact obs after presses + busy errors is
         // NOT re-marked fresh: Err16 Unknown; ownership comes
         // only from the persisted proof file (adapter/runtime).

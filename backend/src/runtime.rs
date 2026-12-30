@@ -803,14 +803,12 @@ impl Runtime {
         gpt: &Arc<GptAdapter>,
         muse: &Arc<MuseAdapter>,
         proof: Option<RecoverProof>,
-        guard: Option<crate::collaboration::Guard>,
+        guard: crate::collaboration::Guard,
     ) -> Option<SendOutcome> {
         if self.send_still_running(target) {
             return None;
         }
-        let Some(send_guard) = guard else {
-            return None;
-        };
+        let send_guard = guard;
         let (g, m, body, before) = (gpt.clone(), muse.clone(), body.to_string(), before.to_vec());
         let is_gpt = target == "gpt";
         // Nudge reuses proof mechanism: own draft is provable and
@@ -1483,6 +1481,8 @@ impl Runtime {
         }
         // No await since the latest snapshot/gates above:
         // persist the intent on exactly the state just checked.
+        if self.send_still_running(target) { return; }
+        let Some(send_guard) = crate::collaboration::enter() else { return; };
         let before = snap.turns.clone();
         let id = format!("nudge:{target}:{now}");
         if !self.commit(
@@ -1504,7 +1504,7 @@ impl Runtime {
             .lock()
             .expect("nudge lock")
             .insert(target.to_string(), now);
-        let Some(outcome) = self.send_bounded(&id, target, "继续", &before, gpt, muse, None, crate::collaboration::enter()).await else {
+        let Some(outcome) = self.send_bounded(&id, target, "继续", &before, gpt, muse, None, send_guard).await else {
             return;
         };
         eprintln!("nudge {target} outcome={outcome:?} eligibility={eligibility}");
@@ -2234,6 +2234,8 @@ impl Runtime {
                                 let mf=body_fingerprint(&merged);
                                 let mem:Vec<(u64,String)>=members.iter()
                                     .map(|(s2,b2)|(*s2,body_fingerprint(b2))).collect();
+                                if self.send_still_running(target) { return DeliverResult::Waiting; }
+                                let Some(send_guard) = crate::collaboration::enter() else { return DeliverResult::Waiting; };
                                 let started=now_ms();
                                 if !self.commit(&bid,Some(State::Batch{
                                     created:created.clone(),cutoff,
@@ -2247,7 +2249,7 @@ impl Runtime {
                                 }
                                 eprintln!("deliver {target} batch submit members={} cutoff={cutoff} bytes={}",members.len(),merged.len());
                                 let outcome=self.send_bounded(&bid,target,
-                                    &merged,&snap.turns,gpt,muse,None, crate::collaboration::enter()).await;
+                                    &merged,&snap.turns,gpt,muse,None,send_guard).await;
                                 let (stage,reason,attempts)=match &outcome {
                                     Some(SendOutcome::Delivered(_))=>
                                         ("acking",String::new(),0),
@@ -2618,6 +2620,8 @@ impl Runtime {
                 // persist NO proof: ownership proof is written by
                 // the sender to the proof file only after AXValue
                 // write. Any possible press must first persist maybe_submitted.
+                if self.send_still_running(target) { return DeliverResult::Waiting; }
+                let Some(send_guard) = crate::collaboration::enter() else { return DeliverResult::Waiting; };
                 if !self.commit(
                     &id,
                     Some(State::Attempting {
@@ -2635,7 +2639,7 @@ impl Runtime {
                     // Intent not persisted: zero send.
                     return DeliverResult::Error("persist_attempting".into());
                 }
-                let Some(outcome) = self.send_bounded(&id, target, &body, &before, gpt, muse, recover_proof, crate::collaboration::enter()).await
+                let Some(outcome) = self.send_bounded(&id, target, &body, &before, gpt, muse, recover_proof, send_guard).await
                 else {
                     eprintln!("deliver {target} seq={seq} outcome Waiting reason=send_bounded_none is_recovery={is_recovery} attempt_no={attempt_no}");
                     return DeliverResult::Waiting;

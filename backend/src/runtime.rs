@@ -128,10 +128,14 @@ fn classify_failed(reason: &str) -> FailedKind {
         _ => FailedKind::Message,
     }
 }
-/// Recovery resubmit gate: same fresh/idle conditions as a new
-/// send (valid fresh snapshot, unchanged >=5s). Never bypassed.
-fn recovery_ready(valid: bool, fresh: bool, last_changed_at_ms: u64, now: u64) -> bool {
-    valid && fresh && now.saturating_sub(last_changed_at_ms) >= 5_000
+/// A proven zero-press write can proceed to Sender's exact draft checks
+/// on a fresh snapshot. Assistant rendering alone must not starve it.
+fn recovery_ready(stage: &str, snap: &Snapshot, now: u64, heartbeat_ms: u64) -> bool {
+    snap.fresh(now, heartbeat_ms) && match stage {
+        "write_pending" => true,
+        "readback" => now.saturating_sub(snap.last_changed_at_ms) >= 5_000,
+        _ => false, // uncertain submissions are reconcile-only
+    }
 }
 // No scan or stale evidence must not keep the head alive past its deadline.
 // A verified draft at the retry limit can still enter safe disposal.
@@ -1863,8 +1867,7 @@ impl Runtime {
                     let snap = snapshot.lock().unwrap().clone();
                     let now = now_ms();
                     let continuous = recovery_scan_ok(scan.as_ref(), &proof.session, before, &body);
-                    let ready = recovery_ready(snap.valid, snap.fresh(now, heartbeat_ms),
-                                               snap.last_changed_at_ms, now);
+                    let ready = recovery_ready(&proof.stage, &snap, now, heartbeat_ms);
                     let uncertain = !matches!(proof.stage.as_str(), "readback" | "write_pending");
                     if uncertain && !unknown_expired(recover_started, now) {
                         eprintln!("deliver {target} seq={seq} outcome Waiting reason=maybe_submitted_reconcile_only");
@@ -2038,7 +2041,7 @@ impl Runtime {
                             scan.is_some(), scan.as_ref().and_then(|(s, _)| s.as_deref()) == Some(proof.session.as_str()));
                         return DeliverResult::Waiting;
                     }
-                    // Resubmit only through the fresh/idle gate.
+                    // Only proceed after session, history and stage-specific freshness checks.
                     if !ready {
                         eprintln!("deliver {target} seq={seq} outcome Waiting reason=recovery_not_ready valid={} fresh={} stable_ms={}",
                             snap.valid, snap.fresh(now, heartbeat_ms), now.saturating_sub(snap.last_changed_at_ms));
@@ -2426,11 +2429,31 @@ mod tests {
         // Bare/unproven 35 never Wait; verified submit_not_taken does.
         assert_ne!(classify_failed("prewrite_code=35"), FailedKind::Wait);
         assert_eq!(classify_failed("submit_not_taken"), FailedKind::Wait);
-        // Recovery gate = fresh/idle, no bypass.
-        assert!(recovery_ready(true, true, 0, 5_000));
-        assert!(!recovery_ready(false, true, 0, 5_000));
-        assert!(!recovery_ready(true, false, 0, 5_000));
-        assert!(!recovery_ready(true, true, 4_000, 5_000));
+        // Invalid or stale samples never permit action, regardless of proof.
+        let mut snap = Snapshot::default();
+        let anchor = Turn { role: "user".into(), text: "anchor".into() };
+        for stage in ["readback", "write_pending"] {
+            assert!(!recovery_ready(stage, &snap, 0, 5_000));
+        }
+        // Same user history, assistant text changes on every patrol.
+        for tick in 0..=6 {
+            let at = 1_000 + tick * 5_000;
+            snap.observe(vec![anchor.clone(), Turn {
+                role: "assistant".into(), text: tick.to_string(),
+            }], at);
+            assert!(recovery_ready("write_pending", &snap, at + 4, 5_000));
+            assert!(!recovery_ready("readback", &snap, at + 4, 5_000));
+        }
+        let at = snap.observed_at_ms;
+        assert!(recovery_ready("readback", &snap, at + 5_000, 5_000));
+        for stage in ["maybe_submitted", "unknown", ""] {
+            assert!(!recovery_ready(stage, &snap, at + 5_000, 5_000));
+        }
+        for stage in ["readback", "write_pending"] {
+            assert!(!recovery_ready(stage, &snap, at + 5_001, 5_000));
+        }
+        snap.invalidate();
+        assert!(!recovery_ready("write_pending", &snap, at + 1, 5_000));
         // Persisted proof round-trips; missing proof -> Unknown.
         let st = State::Recoverable {
             before: vec![Turn { role: "user".into(), text: "hi".into() }],

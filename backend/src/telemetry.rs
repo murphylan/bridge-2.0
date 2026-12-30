@@ -63,6 +63,32 @@ pub struct Counts {
     pub last_observed_ms: Option<i64>,
     pub last_changed_ms: Option<i64>,
 }
+// 0118 read-only status projection: mirrors existing runtime
+// state only. No new state machine, timer, ledger or behaviour;
+// fields the runtime does not know stay None (shown unknown).
+#[derive(Default, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NudgeStatus {
+    pub enabled: Option<bool>,
+    pub awaiting: Option<String>,
+    pub eligibility: Option<String>,
+    pub stage: Option<String>,
+    pub idle_since_ms: Option<i64>,
+    pub last_outcome: Option<String>,
+    pub last_outcome_at_ms: Option<i64>,
+    pub last_reason: Option<String>,
+    pub stop_reason: Option<String>,
+    pub updated_at_ms: Option<i64>,
+}
+#[derive(Default, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryStatus {
+    pub unclosed: Vec<String>,
+    // None = cannot confirm whether recovery is in progress.
+    pub recovering: Option<bool>,
+    pub last_recovered_key: Option<String>,
+    pub last_recovered_at_ms: Option<i64>,
+}
 struct Inner {
     seq: u64,
     events: VecDeque<Event>,
@@ -71,6 +97,8 @@ struct Inner {
     nudge_attempts: u64,
     nudge_delivered: u64,
     alerts: HashMap<String, String>,
+    nudge: NudgeStatus,
+    last_recovered: Option<(String, i64)>,
 }
 pub struct Telemetry {
     pub epoch: String,
@@ -91,6 +119,8 @@ impl Telemetry {
                 nudge_attempts: 0,
                 nudge_delivered: 0,
                 alerts: HashMap::new(),
+                nudge: NudgeStatus::default(),
+                last_recovered: None,
             }),
         })
     }
@@ -103,6 +133,8 @@ impl Telemetry {
         reason: Option<&str>,
     ) {
         if let Ok(mut g) = self.inner.lock() {
+            let alerts_before: std::collections::HashSet<String> =
+                g.alerts.keys().cloned().collect();
             g.seq += 1;
             let seq = g.seq;
             if let Some(t) = target {
@@ -170,6 +202,12 @@ impl Telemetry {
                     reason.unwrap_or(kind).to_string(),
                 );
             }
+            // 0118: an alert key disappearing is the existing
+            // recovery signal; remember the most recent one.
+            if let Some(k) = alerts_before.iter()
+                .find(|k| !g.alerts.contains_key(*k)) {
+                g.last_recovered = Some((k.clone(), now_ms()));
+            }
             g.events.push_back(Event {
                 seq,
                 kind: kind.into(),
@@ -186,7 +224,11 @@ impl Telemetry {
     }
     pub fn alert(&self, key: &str, reason: Option<&str>) {
         if let Ok(mut g) = self.inner.lock() {
-            match reason { Some(r) => { g.alerts.insert(key.into(), r.into()); } None => { g.alerts.remove(key); } }
+            match reason { Some(r) => { g.alerts.insert(key.into(), r.into()); } None => {
+                if g.alerts.remove(key).is_some() {
+                    g.last_recovered = Some((key.to_string(), now_ms()));
+                }
+            } }
         }
     }
     pub fn channel(&self, target: &str, info: Option<(u64, u64)>) {
@@ -202,7 +244,9 @@ impl Telemetry {
                 None => {}
             }
             let key = format!("channel:{}", target);
-            if info.is_some() { g.alerts.remove(&key); }
+            if info.is_some() && g.alerts.remove(&key).is_some() {
+                g.last_recovered = Some((key.clone(), now_ms()));
+            }
             else { g.alerts.insert(key, "consumer_info_unavailable".into()); }
         }
     }
@@ -250,6 +294,26 @@ impl Telemetry {
                 g.recent.pop_back();
             }
         }
+    }
+    // 0118: runtime mirrors its existing nudge state here at the
+    // points it already evaluates/sends; display only.
+    pub fn nudge_update(&self, f: impl FnOnce(&mut NudgeStatus)) {
+        if let Ok(mut g) = self.inner.lock() {
+            f(&mut g.nudge);
+            g.nudge.updated_at_ms = Some(now_ms());
+        }
+    }
+    pub fn status_projection(&self) -> (NudgeStatus, RecoveryStatus) {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut unclosed: Vec<String> = g.alerts.iter()
+            .map(|(k, v)| format!("{k}:{v}")).collect();
+        unclosed.sort();
+        (g.nudge.clone(), RecoveryStatus {
+            recovering: if unclosed.is_empty() { Some(false) } else { None },
+            unclosed,
+            last_recovered_key: g.last_recovered.as_ref().map(|(k, _)| k.clone()),
+            last_recovered_at_ms: g.last_recovered.as_ref().map(|(_, at)| *at),
+        })
     }
     pub fn snapshot(
         &self,
@@ -366,5 +430,25 @@ mod tests {
         assert!(!t.snapshot(None).7.iter().any(|a| a.contains("factory")));
         assert!(t.snapshot(None).2.is_empty());
         assert_eq!(t.snapshot(Some(139)).2[0].seq, 140);
+        // 0118 projection: nudge mirror + unclosed/last recovery.
+        t.nudge_update(|n| {
+            n.enabled = Some(true);
+            n.awaiting = Some("gpt".into());
+            n.stage = Some("waiting".into());
+            n.idle_since_ms = Some(123);
+        });
+        t.alert("unknown:gpt", Some("echo_missing"));
+        let (nudge, recovery) = t.status_projection();
+        assert_eq!(nudge.awaiting.as_deref(), Some("gpt"));
+        assert_eq!(nudge.idle_since_ms, Some(123));
+        assert!(nudge.updated_at_ms.is_some());
+        assert!(recovery.unclosed.iter().any(|a| a.starts_with("unknown:gpt")));
+        assert_eq!(recovery.recovering, None);
+        t.alert("unknown:gpt", None);
+        let (_, recovery) = t.status_projection();
+        assert!(!recovery.unclosed.iter().any(|a| a.starts_with("unknown:gpt")));
+        assert_eq!(recovery.last_recovered_key.as_deref(),
+                   Some("unknown:gpt"));
+        assert!(recovery.last_recovered_at_ms.is_some());
     }
 }

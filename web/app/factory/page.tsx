@@ -6,6 +6,7 @@ import {Badge,Button,RadioGroup,Select,Separator,Tabs,TextArea} from '@radix-ui/
 import {useFactoryStore, type Snapshot, type Counts, type Event} from '../../lib/store';
 import {pendingLevel,pendingLevelText,heartbeatCountdown,trackQueue,type QueueTrack} from '../../lib/alarm';
 import {validCount,isGptReadFailEvent,readStateNote,isRecovered,recoveryNote,newestFirst} from '../../lib/readfail';
+import {deriveStatuses,type StatusItem} from '../../lib/status';
 type Drawer='task'|'tasks'|'alerts'|'settings'|'communication'|'message'|'metric'|null;
 const labels:Record<string,string>={fresh:'实时',stale:'过期',unavailable:'不可得',off:'关闭',Pending:'待办',InProgress:'进行中',Completed:'已完成',Cancelled:'已取消',Delivered:'已送达',Unknown:'未知',Parked:'已隔离',Failed:'发送失败',failed:'发送失败',delivered:'已送达',unknown:'未知',parked:'已隔离'};
 const state=(s?:string)=>s?labels[s]??s:'未知';
@@ -19,7 +20,7 @@ const targetName=(t:Target)=>t==='gpt'?'GPT':'Muse';
 // Busy unchanged, unknown unavailable) and projected via snapshot;
 // the page never derives them from cumulative-counter deltas.
 // Independent per-direction, per-queue (pending AND ackPending)
-// no-progress duration alarms: 30s yellow, 60s red. Never mixed.
+// no-progress duration alarms (30s yellow, 60s red), never mixed.
 // Stale/missing channel data resets timing, shows unavailable.
 // Clock starts at first fresh observation; earlier blockage is
 // not fabricated.
@@ -88,7 +89,7 @@ const metricDefs={
 } satisfies Record<string,MetricDefinition>;
 type MetricId=keyof typeof metricDefs;
 type SceneId='gpt'|'muse'|'channel'|'heartbeat'|'gpt-line'|'muse-line';
-type Selection={kind:'metric';id:MetricId}|{kind:'scene';id:SceneId}|{kind:'overview'};
+type Selection={kind:'metric';id:MetricId}|{kind:'scene';id:SceneId}|{kind:'overview'}|{kind:'status';id:string};
 const OpenDetail=createContext<(selection:Selection)=>void>(()=>{});
 function metricValue(s:Snapshot|null,def:MetricDefinition):number|null{
  if(!s)return null;
@@ -206,6 +207,38 @@ function Scene(){
  </svg></div>
  <div className="bottom"><button onClick={activate('heartbeat')} title="真实 Heartbeat 下次触发倒计时"><em>心跳</em><b className={hbCount.overdue||hbCount.secs===null?'a':''}>{hbCount.secs===null?'—':hbCount.overdue?'过期':hbCount.secs+' s'}</b></button><button onClick={()=>inspect({kind:'metric',id:'pending'})} title="分方向待消费独立分级：0–2 正常、3–4 正红、5–10 正红闪烁、11+ 阈值超限"><em>待消费</em><b className="bottom-small"><span className={pLevels.gpt===3?'alarm-threshold':pLevels.gpt===2?'alarm-flash':pLevels.gpt===1?'alarm-red':''}>GPT <DurPop align="left" level={chanFresh?alarms.gpt.pending.level:0} text={'GPT '+(alarms.gpt.pending.level===2?'待消费时长红色 ':'待消费时长黄色 ')+blockedText(alarms.gpt.pending.blockedMs)}><Num value={chan?.value?.gpt?.pending}/></DurPop>{pLevels.gpt===3?' 超限':''}</span> · <span className={pLevels.muse===3?'alarm-threshold':pLevels.muse===2?'alarm-flash':pLevels.muse===1?'alarm-red':''}>Muse <DurPop align="right" level={chanFresh?alarms.muse.pending.level:0} text={'Muse '+(alarms.muse.pending.level===2?'待消费时长红色 ':'待消费时长黄色 ')+blockedText(alarms.muse.pending.blockedMs)}><Num value={chan?.value?.muse?.pending}/></DurPop>{pLevels.muse===3?' 超限':''}</span>{!chanFresh&&<span className="alarm-badge">过期/不可得</span>}</b></button><button onClick={()=>inspect({kind:'metric',id:'ackPending'})} title="未 ACK 分方向独立展示；时长告警与待消费分级分离"><em>未 ACK</em><b className="bottom-small">GPT <DurPop align="left" level={chanFresh?alarms.gpt.ack.level:0} text={'GPT '+(alarms.gpt.ack.level===2?'未ACK时长红色 ':'未ACK时长黄色 ')+blockedText(alarms.gpt.ack.blockedMs)}><Num value={chan?.value?.gpt?.ackPending}/></DurPop> · Muse <DurPop align="right" level={chanFresh?alarms.muse.ack.level:0} text={'Muse '+(alarms.muse.ack.level===2?'未ACK时长红色 ':'未ACK时长黄色 ')+blockedText(alarms.muse.ack.blockedMs)}><Num value={chan?.value?.muse?.ackPending}/></DurPop>{!chanFresh&&<span className="alarm-badge">过期/不可得</span>}</b></button><button onClick={()=>inspect({kind:'metric',id:'patrolOk'})} title="最近巡检成功相对时间（任一方向缺失即不可得）"><em>最近巡检</em><b className={patrolStale?'a':'g'}>{patrolMissing?'不可得':relText(lastPatrolMs,now)}</b></button></div></section>;
 }
+// 0118 ten-item resident status bar: PM three prominent, seven
+// compact; colour always paired with text; click opens the
+// existing drawer. Mapping lives in lib/status.ts (pure).
+function statusItems(snap:Snapshot|null,stale:boolean,now:number):StatusItem[]{
+ if(!snap)return deriveStatuses({stale:true,now,forwardLevel:0});
+ const chanFresh=!stale&&snap.channel?.state==='fresh';
+ const levels=(['gpt','muse'] as const).flatMap(t=>{
+  const a=backlogAlarm(snap,t,now,chanFresh);
+  return [a.pending.level,a.ack.level];});
+ const forwardLevel=Math.max(...levels) as 0|1|2;
+ return deriveStatuses({stale,now,forwardLevel,
+  heartbeat:snap.heartbeat,channel:snap.channel,patrol:snap.patrol,
+  communication:snap.communication,shell:snap.shell,nudge:snap.nudge,
+  recovery:snap.recovery,taskMetrics:snap.taskMetrics,
+  generatedAtMs:snap.generatedAtMs});
+}
+function StatusBar(){
+ const snap=useFactoryStore(s=>s.snapshot),stale=useFactoryStore(s=>s.stale);
+ const inspect=useContext(OpenDetail),now=useNow();
+ const items=statusItems(snap,stale,now);
+ return <nav className="status-bar" aria-label="核心功能运行状态">
+  {items.map((it,i)=><button key={it.id} type="button"
+   className={'status-item tone-'+it.tone+(i<3?' status-pm':'')}
+   title={it.name+' · '+it.label+' · '+it.detail}
+   aria-label={it.name+' '+it.label+'，'+it.detail}
+   onClick={()=>inspect({kind:'status',id:it.id})}>
+   <span className="status-dot" aria-hidden="true"/>
+   <span className="status-name">{it.name}</span>
+   <span className="status-label">{it.label}</span>
+  </button>)}
+ </nav>;
+}
 function Current({onOpen,selected}:{onOpen:(id:string)=>void;selected:string}){
  const activeTask=useFactoryStore(s=>s.snapshot?.activeTask),legacy=useFactoryStore(s=>s.snapshot?.currentTask),generated=useFactoryStore(s=>s.snapshot?.generatedAtMs),projects=useFactoryStore(s=>s.snapshot?.projects),projectId=useFactoryStore(s=>s.snapshot?.selectedProjectId);
  const d=activeTask===undefined?(!selected&&legacy?.status==='InProgress'?legacy:undefined):(activeTask??undefined);
@@ -252,6 +285,18 @@ function SampleFact({name,sample,stale}:{name:string;sample?:{state:string;sourc
 }
 function eventMatches(e:Event,selection:Selection){
  if(selection.kind==='overview')return true;
+ if(selection.kind==='status'){
+  const id=selection.id;
+  if(id==='heartbeat')return e.kind==='heartbeat';
+  if(id==='nudge')return e.kind.startsWith('nudge_');
+  if(id==='patrol')return e.kind.startsWith('patrol_');
+  if(id==='gpt'||id==='muse')return e.target===id||e.source===id;
+  if(id==='channel'||id==='forward')
+   return ['published','publish_fail','ack','channel_ok','channel_fail','attempt','delivered','failed','unknown','parked'].includes(e.kind);
+  if(id==='recovery')
+   return ['unknown','parked','nudge_unknown','nudge_parked','patrol_fail','publish_fail','capture_unknown','capture_gap','capture_recovered','capture_aligned'].includes(e.kind);
+  return false;
+ }
  if(selection.kind==='metric'){
   if(selection.id==='gptConsecFail'||selection.id==='gptReadFailTotal')return isGptReadFailEvent(e);
   const def:MetricDefinition=metricDefs[selection.id];
@@ -321,6 +366,31 @@ function MetricDetail({selection}:{selection:Selection}){
    const target=id==='gpt-line'?'gpt':'muse',other=target==='gpt'?'muse':'gpt',v=snap.communication.value?.counts[target],out=snap.communication.value?.counts[other],q=snap.channel.value?.[target];
    facts=<article><h3>{sceneNames[id]}</h3><p>{target==='gpt'?'GPT→Muse':'Muse→GPT'} · 向 Channel 发布 {shown(out?.published)}</p><p>{target==='gpt'?'Muse→GPT':'GPT→Muse'} · 从 Channel 送达 {shown(v?.delivered)} · ACK {shown(v?.ack)}</p><p>Unknown {shown(v?.unknown)} · Parked {shown(v?.parked)} · 待消费 {shown(q?.pending)} · 待 ACK {shown(q?.ackPending)}</p><SampleFact name="通信" sample={snap.communication} stale={stale}/><SampleFact name="消息通道" sample={snap.channel} stale={stale}/></article>;
   }
+ }else if(selection.kind==='status'){
+  const it=statusItems(snap,stale,Date.now())
+   .find(x=>x.id===selection.id);
+  const sampleFor:Record<string,{name:string;sample?:{state:string;source:string;sampledAtMs:number|null}}>={
+   patrol:{name:'巡检',sample:snap.patrol},
+   forward:{name:'消息通道',sample:snap.channel},
+   nudge:{name:'催办',sample:snap.nudge},
+   heartbeat:{name:'Heartbeat',sample:snap.heartbeat},
+   channel:{name:'消息通道',sample:snap.channel},
+   gpt:{name:'Agent',sample:snap.agents},
+   muse:{name:'Agent',sample:snap.agents},
+   shell:{name:'Shell',sample:snap.shell},
+   tasks:{name:'任务投影',sample:{state:snap.taskMetrics?'fresh':'unavailable',source:'snapshot.taskMetrics',sampledAtMs:snap.taskMetrics?snap.generatedAtMs:null}},
+   recovery:{name:'异常恢复',sample:snap.recovery}};
+  const sf=sampleFor[selection.id];
+  const n=snap.nudge?.value,r=snap.recovery?.value,sh=snap.shell?.value;
+  facts=<article><h3>{it?.name??selection.id}</h3>
+   <p>当前状态：{it?.label??'未知'} · {it?.detail??'不可得'}</p>
+   {selection.id==='nudge'&&<p>等待对象 {n?.awaiting??'无'} · 阶段 {n?.stage??'不可得'} · 资格 {n?.eligibility??'不可得'} · 空闲起点 {timeText(n?.idleSinceMs)} · 最近结果 {n?.lastOutcome??'无'}（{timeText(n?.lastOutcomeAtMs)}） · 失败原因 {n?.lastReason??'—'} · 停催原因 {n?.stopReason??'—'} · 累计尝试 {shown(snap.communication.value?.nudgeAttempts)} · 累计送达 {shown(snap.communication.value?.nudgeDelivered)}</p>}
+   {selection.id==='recovery'&&<><p>未闭环异常 {r?.unclosed?.length??'不可得'} 项{r?.unclosed?.length?'：'+r.unclosed.join('；'):''}</p><p>恢复中 {r?.recovering===true?'是':r?.recovering===false?'否':'恢复状态未知'} · 最近恢复 {r?.lastRecoveredKey??'无记录'}（{timeText(r?.lastRecoveredAtMs)}）</p></>}
+   {selection.id==='shell'&&<p>工具可用 {sh?.tools?.filter(t=>t.available).length??'不可得'}/{sh?.tools?.length??'不可得'} · 运行中 {shown(sh?.running)} · 在途 {shown(sh?.inFlight)} · 最近执行 {sh?.latest?.status??'无'}（退出码 {shown(sh?.latest?.exitCode)}，{sh?.latest?.finishedAt??'—'}）。单条命令失败不等于执行器故障；不展示命令与输出。</p>}
+   {(selection.id==='forward'||selection.id==='channel')&&<p>通道判连接可用，转发判消费/送达/ACK 推进（30 秒黄色、60 秒红色无进展）；队头 seq 快照不可得，显示为消息等待处理。</p>}
+   {sf&&<SampleFact name={sf.name} sample={sf.sample} stale={stale}/>}
+   <p className="muted">只读查看：打开本抽屉不触发巡检、催办、发送、ACK 或恢复动作。</p>
+  </article>;
  }else{
   facts=<><h3>通信指标</h3><div className="metrics">{(['published','delivered','ack','pending','ackPending','failed','unknown','parked','nudgeDelivered'] as const).map(id=><Metric key={id} id={id}/>)}</div><h3>巡检与资源</h3><div className="metrics">{(['cpu','memory','gptPatrol','musePatrol','patrolOk','patrolFail','gptConsecFail','gptReadFailTotal','museConsecFail'] as const).map(id=><Metric key={id} id={id}/>)}</div>{(['heartbeat','agents','patrol','channel','communication','system','shell','skill','knowledge'] as const).map(k=><SampleFact key={k} name={k} sample={snap[k]} stale={stale}/>)}</>;
  }
@@ -522,5 +592,5 @@ export default function Factory(){
  const openTasks=()=>{setTask('');setDrawer('tasks');};
  const openList=()=>setDrawer('communication');
  const toggleFull=async()=>{try{if(document.fullscreenElement)await document.exitFullscreen();else await document.documentElement.requestFullscreen();}catch{alert('当前环境不支持全屏，请使用浏览器的全屏功能。');}};
- return <OpenDetail.Provider value={openMetric}><div className="factory"><header className="header"><div className="row brand-wrap"><svg className="logo" viewBox="0 0 48 42" aria-hidden="true"><defs><linearGradient id="factory-logo-blue"><stop stopColor="#52edfa"/><stop offset="1" stopColor="#4077ff"/></linearGradient></defs><path fill="none" stroke="url(#factory-logo-blue)" strokeWidth="4" d="M3 34V17L14 8v26M34 34V8l11 9v17M0 26H48M14 10Q24 30 34 10M24 20v6"/></svg><div className="brand">Bridge <small>2.0</small></div></div><strong>数字工厂</strong><Select.Root value={project||undefined} onValueChange={select}><Select.Trigger className="project" aria-label="项目" placeholder="选择项目"/><Select.Content>{projects?.map(p=><Select.Item key={p.id} value={p.id}>{p.name}</Select.Item>)}</Select.Content></Select.Root><small className={'push '+(stale?'a':'muted')}>{stale?'数据过期':projects?'快照已连接':'加载中'}</small><Clock/><button title="告警" className="header-icon" aria-label={'告警 '+(alertCount??'未知')} onClick={()=>setDrawer('alerts')}><Icon name="bell"/>{!!alertCount&&<sup/>}</button><button title="设置" className="header-icon" aria-label="设置" onClick={()=>setDrawer('settings')}><Icon name="gear"/></button><button title="全屏" className="header-icon" aria-label="切换全屏" onClick={toggleFull}><Icon name="full"/></button></header><main className="factory-grid"><Tasks onTask={onTask} open={openTasks}/><Scene/><Communication open={()=>openMetric({kind:'overview'})}/><Current onOpen={onTask} selected={task}/><Runtime open={()=>openMetric({kind:'overview'})} openMode={()=>setDrawer('settings')}/><RecentCommunications open={openList} onMessage={onMessage}/></main><Detail selection={selection} type={drawer} project={project} task={task} close={close} offset={offset} setOffset={setOffset} onTask={onTask} onMessage={onMessage} messageId={messageId} openList={openList} openTasks={openTasks}/></div></OpenDetail.Provider>
+ return <OpenDetail.Provider value={openMetric}><div className="factory"><header className="header"><div className="row brand-wrap"><svg className="logo" viewBox="0 0 48 42" aria-hidden="true"><defs><linearGradient id="factory-logo-blue"><stop stopColor="#52edfa"/><stop offset="1" stopColor="#4077ff"/></linearGradient></defs><path fill="none" stroke="url(#factory-logo-blue)" strokeWidth="4" d="M3 34V17L14 8v26M34 34V8l11 9v17M0 26H48M14 10Q24 30 34 10M24 20v6"/></svg><div className="brand">Bridge <small>2.0</small></div></div><strong>数字工厂</strong><Select.Root value={project||undefined} onValueChange={select}><Select.Trigger className="project" aria-label="项目" placeholder="选择项目"/><Select.Content>{projects?.map(p=><Select.Item key={p.id} value={p.id}>{p.name}</Select.Item>)}</Select.Content></Select.Root><small className={'push '+(stale?'a':'muted')}>{stale?'数据过期':projects?'快照已连接':'加载中'}</small><Clock/><button title="告警" className="header-icon" aria-label={'告警 '+(alertCount??'未知')} onClick={()=>setDrawer('alerts')}><Icon name="bell"/>{!!alertCount&&<sup/>}</button><button title="设置" className="header-icon" aria-label="设置" onClick={()=>setDrawer('settings')}><Icon name="gear"/></button><button title="全屏" className="header-icon" aria-label="切换全屏" onClick={toggleFull}><Icon name="full"/></button></header><StatusBar/><main className="factory-grid"><Tasks onTask={onTask} open={openTasks}/><Scene/><Communication open={()=>openMetric({kind:'overview'})}/><Current onOpen={onTask} selected={task}/><Runtime open={()=>openMetric({kind:'overview'})} openMode={()=>setDrawer('settings')}/><RecentCommunications open={openList} onMessage={onMessage}/></main><Detail selection={selection} type={drawer} project={project} task={task} close={close} offset={offset} setOffset={setOffset} onTask={onTask} onMessage={onMessage} messageId={messageId} openList={openList} openTasks={openTasks}/></div></OpenDetail.Provider>
 }

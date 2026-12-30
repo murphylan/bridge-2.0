@@ -532,7 +532,7 @@ async fn factory_snapshot(
             },
         }
     }
-    let (epoch, started, cursor, gap, events, recent, counts, na, nd, alerts) = match &st.telemetry
+    let (epoch, started, cursor, gap, events, recent, counts, na, nd, alerts, nudge_status, recovery_status) = match &st.telemetry
     {
         Some(t) => {
             let after = if q.after_epoch.as_deref() == Some(t.epoch.as_str()) {
@@ -541,7 +541,10 @@ async fn factory_snapshot(
                 None
             };
             let (c, g, e, r, ct, na, nd, al) = t.snapshot(after);
-            (t.epoch.clone(), t.started_at_ms, c, g, e, r, ct, na, nd, al)
+            // 0118 read-only projection of existing runtime state.
+            let (nudge_status, recovery_status) = t.status_projection();
+            (t.epoch.clone(), t.started_at_ms, c, g, e, r, ct, na, nd, al,
+             Some(nudge_status), Some(recovery_status))
         }
         None => (
             "none".into(),
@@ -554,6 +557,8 @@ async fn factory_snapshot(
             0,
             0,
             vec![],
+            None,
+            None,
         ),
     };
     let hb = match &st.heartbeat {
@@ -600,6 +605,21 @@ async fn factory_snapshot(
     let comm = sample(if !runtime_active { "off" } else if observed { "fresh" } else { "unavailable" },
         if observed { Some(now) } else { None }, "telemetry",
         if observed { json!({"counts":counts_json,"nudgeAttempts":na,"nudgeDelivered":nd,"sinceStartedAtMs":started}) } else { serde_json::Value::Null });
+    // 0118: nudge/recovery samples mirror existing runtime state;
+    // unavailable (never fabricated) without telemetry/runtime.
+    let nudge_sample = match &nudge_status {
+        Some(n) if runtime_active => sample("fresh",
+            n.updated_at_ms.or(Some(now)), "telemetry",
+            serde_json::to_value(n).unwrap_or_default()),
+        _ => sample(if runtime_active { "unavailable" } else { "off" },
+            None, "telemetry", serde_json::Value::Null),
+    };
+    let recovery_sample = match &recovery_status {
+        Some(r) if runtime_active => sample("fresh", Some(now),
+            "telemetry", serde_json::to_value(r).unwrap_or_default()),
+        _ => sample(if runtime_active { "unavailable" } else { "off" },
+            None, "telemetry", serde_json::Value::Null),
+    };
     Json(serde_json::json!({
   "generatedAtMs":now,"epoch":epoch,"startedAtMs":started,"eventCursor":cursor,"cursorGap":gap,
   "projects":projects,"selectedProjectId":selected,"tasks":tasks,"taskMetrics":metrics,
@@ -608,6 +628,8 @@ async fn factory_snapshot(
   "patrol":agents,
   "channel":channel,
   "communication":comm,
+  "nudge":nudge_sample,
+  "recovery":recovery_sample,
   "shell":shell_sample(&st, now).await,
   "skill":sample("unavailable",None,"skill",serde_json::Value::Null),
   "knowledge":knowledge,

@@ -35,7 +35,7 @@
 .factory .num>span{display:inline-block}
 .factory .big .num{font-size:2em;font-weight:400;letter-spacing:-.035em;line-height:1.15}
 .factory .rate{font-size:1.35em}
-.factory .matrix{position:relative;display:grid;grid-template-columns:repeat(12,minmax(0,1fr));grid-template-rows:repeat(4,minmax(0,1fr));gap:.22vw;flex:1;min-height:0;margin:.8vh 0;max-height:75%}
+.factory .matrix{position:relative;display:grid;gap:.22vw;flex:1;min-height:0;margin:.8vh 0;max-height:75%}
 .factory .matrix .block{border-radius:3px;background:#214056;min-width:0;min-height:0;cursor:pointer}
 .factory .matrix .block.Completed{background:#28c4a4}
 .factory .matrix .block.InProgress{background:#419fff;box-shadow:0 0 10px #429bff99}

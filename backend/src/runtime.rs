@@ -803,11 +803,12 @@ impl Runtime {
         gpt: &Arc<GptAdapter>,
         muse: &Arc<MuseAdapter>,
         proof: Option<RecoverProof>,
+        guard: Option<crate::collaboration::Guard>,
     ) -> Option<SendOutcome> {
         if self.send_still_running(target) {
             return None;
         }
-        let Some(send_guard) = crate::collaboration::enter() else {
+        let Some(send_guard) = guard else {
             return None;
         };
         let (g, m, body, before) = (gpt.clone(), muse.clone(), body.to_string(), before.to_vec());
@@ -1503,7 +1504,7 @@ impl Runtime {
             .lock()
             .expect("nudge lock")
             .insert(target.to_string(), now);
-        let Some(outcome) = self.send_bounded(&id, target, "继续", &before, gpt, muse, None).await else {
+        let Some(outcome) = self.send_bounded(&id, target, "继续", &before, gpt, muse, None, crate::collaboration::enter()).await else {
             return;
         };
         eprintln!("nudge {target} outcome={outcome:?} eligibility={eligibility}");
@@ -2246,7 +2247,7 @@ impl Runtime {
                                 }
                                 eprintln!("deliver {target} batch submit members={} cutoff={cutoff} bytes={}",members.len(),merged.len());
                                 let outcome=self.send_bounded(&bid,target,
-                                    &merged,&snap.turns,gpt,muse,None).await;
+                                    &merged,&snap.turns,gpt,muse,None, crate::collaboration::enter()).await;
                                 let (stage,reason,attempts)=match &outcome {
                                     Some(SendOutcome::Delivered(_))=>
                                         ("acking",String::new(),0),
@@ -2634,7 +2635,7 @@ impl Runtime {
                     // Intent not persisted: zero send.
                     return DeliverResult::Error("persist_attempting".into());
                 }
-                let Some(outcome) = self.send_bounded(&id, target, &body, &before, gpt, muse, recover_proof).await
+                let Some(outcome) = self.send_bounded(&id, target, &body, &before, gpt, muse, recover_proof, crate::collaboration::enter()).await
                 else {
                     eprintln!("deliver {target} seq={seq} outcome Waiting reason=send_bounded_none is_recovery={is_recovery} attempt_no={attempt_no}");
                     return DeliverResult::Waiting;

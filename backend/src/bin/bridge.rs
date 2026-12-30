@@ -51,7 +51,7 @@ fn listening(port: u16) -> bool {
     TcpStream::connect_timeout(&std::net::SocketAddr::from(([127u8,0,0,1],port)), Duration::from_millis(250)).is_ok()
 }
 fn listener_pid(port: u16) -> R<Option<u32>> {
-    let result = Command::new("lsof").args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-Fp"])
+    let result = Command::new("/usr/sbin/lsof").args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-Fp"])
         .output().map_err(|_| "lsof unavailable")?;
     let output = String::from_utf8(result.stdout).map_err(|_| "invalid lsof result")?;
     let mut pids = Vec::new();

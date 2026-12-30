@@ -67,7 +67,7 @@ const base = (): StatusInput => ({
     lastOutcome: 'failed', lastReason: 'prewrite', updatedAtMs: 99000,
     lastOutcomeAtMs: 99000, consecutiveFailures: 3});
   const f = deriveStatuses(inp)[2];
-  assert.equal(f.tone, 'bad'); assert.ok(f.detail.includes('连续失败 3'));
+  assert.equal(f.tone, 'warn'); assert.ok(f.detail.includes('连续失败 3'));
   inp.nudge = sample({enabled: true, stage: 'waiting', awaiting: 'gpt',
     lastOutcome: 'failed', updatedAtMs: 99500, lastOutcomeAtMs: 99000,
     consecutiveFailures: 1, idleSinceMs: 96000});

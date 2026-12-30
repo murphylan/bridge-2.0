@@ -2202,7 +2202,7 @@ impl Runtime {
                 // subsequent queue never consumed.
                 if target == "gpt" {
                     if let Some(State::Failed { attempts: probes, reason }) = &existing {
-                        if reason == "foreign_draft_wait" && *probes < 5 {
+                        if reason == "foreign_draft_wait" && *probes < 1 {
                             if !self.commit(&id, Some(State::Failed {
                                 attempts: probes + 1,
                                 reason: reason.clone(),

@@ -2720,6 +2720,51 @@ mod tests {
         ));
     }
     #[test]
+    fn slow_query_continuous_idle_nudge_gate() {
+        // Regression (PR93 isolation): history 2.6s + watch
+        // 3.1s exceeds the 5s heartbeat, so the next patrol
+        // cycle starts (mark_state_pending) before the woken
+        // deliver task finishes its eligibility/consumer
+        // awaits and reads the snapshot. The just-landed Idle
+        // sample must survive that pending mark while fresh,
+        // or >35s continuous idle yields zero nudge attempts.
+        let now = 1_000_000u64;
+        let mut snap = Snapshot {
+            turns: vec![],
+            observed_at_ms: now - 3_100,
+            last_changed_at_ms: now - 40_000,
+            valid: true,
+            agent_state: crate::gpt_adapter::AdapterState::Idle,
+            state_observed_at_ms: now - 100,
+            idle_since_ms: now - 40_000,
+        };
+        snap.mark_state_pending();
+        assert!(Runtime::nudge_gate_allows(
+            "muse", &snap, now, 5_000, false, false, 0
+        ));
+        // Real Busy / Unknown samples still block, pending
+        // mark or not.
+        for state in [
+            crate::gpt_adapter::AdapterState::Busy,
+            crate::gpt_adapter::AdapterState::Unknown,
+        ] {
+            let mut blocked = snap.clone();
+            blocked.agent_state = state;
+            blocked.mark_state_pending();
+            assert!(!Runtime::nudge_gate_allows(
+                "muse", &blocked, now, 5_000, false, false, 0
+            ));
+        }
+        // A sample older than one heartbeat is stale and
+        // blocks: pending never extends usable age.
+        let mut stale = snap.clone();
+        stale.state_observed_at_ms = now - 5_001;
+        stale.mark_state_pending();
+        assert!(!Runtime::nudge_gate_allows(
+            "muse", &stale, now, 5_000, false, false, 0
+        ));
+    }
+    #[test]
     fn task_nudge_eligibility_rules() {
         use crate::factory::{task_nudge_assignee, Task, TaskStatus};
         let mk = |status: TaskStatus, assignee: Option<&str>, blocker: Option<&str>| Task {

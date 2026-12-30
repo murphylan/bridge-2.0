@@ -415,13 +415,16 @@ impl<B: AxBackend> Sender<B> {
         // recover=true: draft already proven ours; NEVER AXValue again.
         let own_write = strip(draft).is_empty() && recover.is_none();
         if let Some(code) = self.signal_err() { return Err(code); }
+        let evidence = user_texts(&s.rows);
+        if own_write && proof_file.is_some()
+            && (evidence.is_empty() || evidence.iter().any(|t| t.trim().is_empty())) {
+            return Err(postwrite("insufficient_history_evidence"));
+        }
         if own_write && !self.backend.set_value(&initial.handle, message) { return Err(postwrite("input_failed")); }
         if own_write {
             if let Some(path) = proof_file {
-                let evidence = user_texts(&s.rows);
-                if evidence.is_empty()
-                    || !write_proof_stage(path, &s.session, message_id, message,
-                                          "write_pending", &evidence, false) {
+                if !write_proof_stage(path, &s.session, message_id, message,
+                                      "write_pending", &evidence, false) {
                     return Err(postwrite("proof_persist_failed"));
                 }
             }

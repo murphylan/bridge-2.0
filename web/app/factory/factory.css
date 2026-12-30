@@ -187,3 +187,5 @@
 .factory .collab-toggle b{font-weight:400;color:#40dfba}
 
 .runtime-panel .spread{gap:.35vh}.runtime-panel .pair{margin:0}
+
+.panel.runtime-panel .spread{gap:.2vh!important}.panel.runtime-panel .pair{min-height:0}

@@ -888,6 +888,9 @@ impl GptAdapter {
         // history_changed proof-write failure must not reuse a
         // stale credential from an earlier attempt.
         if recover_proof.is_none() {
+            if let Some(existing) = proof_recoverable() {
+                return SendOutcome::Recoverable(existing);
+            }
             if let Some(p) = proof_file { let _ = std::fs::remove_file(p); }
         }
         let worker = run_worker(&self.sender_bin, &self.bundle_id, &req.to_string(), 30);

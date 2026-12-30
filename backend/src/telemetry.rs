@@ -252,7 +252,6 @@ impl Telemetry {
                 correlation_id: corr.map(|s| s.into()),
                 at_ms: now_ms(),
                 reason_code: reason.map(|s| s.into()),
-                task_id: parse_task_id(preview),
             });
             while g.events.len() > 128 {
                 g.events.pop_front();
@@ -330,6 +329,7 @@ impl Telemetry {
                 preview: preview.chars().take(500).collect(),
                 at_ms: now_ms(),
                 reason_code: reason.map(|s| s.into()),
+                task_id: parse_task_id(preview),
             });
             while g.recent.len() > 10 {
                 g.recent.pop_back();

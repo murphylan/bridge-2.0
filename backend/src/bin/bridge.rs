@@ -118,10 +118,44 @@ fn expected_exe(c: &Config, s: &Svc) -> Option<PathBuf> {
     };
     fs::canonicalize(p).ok()
 }
+fn stamp_of(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf29ce484222325u64,|h,b|(h^u64::from(*b)).wrapping_mul(0x100000001b3))
+}
+// The nudge toggle is a user-saved setting: changing it must not
+// invalidate recorded ownership, or restart could never apply it.
+// Stamp the config with services.nudge_enabled normalized away;
+// every other byte still counts. Legacy records hold the raw hash,
+// so also accept the raw hash of the current file and of the file
+// with only the toggle flipped (pre-fix record + saved toggle).
+fn stamp_candidates(text: &str) -> R<Vec<u64>> {
+    let mut doc = text.parse::<toml_edit::DocumentMut>()
+        .map_err(|_| "config unavailable".to_string())?;
+    let mut out = vec![stamp_of(text.as_bytes())];
+    let cur = doc.get("services").and_then(|v| v.as_table())
+        .and_then(|t| t.get("nudge_enabled"));
+    if let Some(item) = cur {
+        let cur = item.as_bool().ok_or_else(|| "config unavailable".to_string())?;
+        let mut flipped = doc.clone();
+        flipped["services"]["nudge_enabled"] = toml_edit::value(!cur);
+        out.push(stamp_of(flipped.to_string().as_bytes()));
+        if let Some(services) = doc.get_mut("services").and_then(|v| v.as_table_mut()) {
+            services.remove("nudge_enabled");
+        }
+        out.push(stamp_of(doc.to_string().as_bytes()));
+    }
+    Ok(out)
+}
 fn config_stamp() -> R<u64> {
     let path=Config::effective_path().map_err(|e|e.to_string())?.ok_or("bridge.toml required to verify recorded ownership")?;
-    let bytes=fs::read(path).map_err(|_|"config unavailable")?;
-    Ok(bytes.into_iter().fold(0xcbf29ce484222325u64,|h,b|(h^u64::from(b)).wrapping_mul(0x100000001b3)))
+    let text=fs::read_to_string(path).map_err(|_|"config unavailable")?;
+    // New records use the normalized stamp (last candidate when the
+    // toggle exists, raw hash otherwise).
+    Ok(*stamp_candidates(&text)?.last().unwrap())
+}
+fn stamp_matches(recorded: u64) -> bool {
+    let Ok(Some(path)) = Config::effective_path() else { return false };
+    let Ok(text) = fs::read_to_string(path) else { return false };
+    stamp_candidates(&text).map(|c| c.contains(&recorded)).unwrap_or(false)
 }
 fn state(c: &Config, s: &Svc) -> St {
     let text = match fs::read_to_string(c.data_dir.join(s.file)) {
@@ -131,7 +165,7 @@ fn state(c: &Config, s: &Svc) -> St {
     };
     let Ok(r) = serde_json::from_str::<Record>(&text) else { return St::Unknown; };
     if r.role != s.name || r.port != s.port || r.root.pid == 0 || r.root.started == 0 ||
-        expected_exe(c, s).as_ref() != Some(&r.root.exe) || config_stamp().ok()!=Some(r.config_stamp) { return St::Unknown; }
+        expected_exe(c, s).as_ref() != Some(&r.root.exe) || !stamp_matches(r.config_stamp) { return St::Unknown; }
     match identity(r.root.pid) {
         Ok(Some(id)) if id == r.root => {
             match listener_identity(s, &r.root) {
@@ -529,6 +563,23 @@ mod tests{
         drop(first);
         drop(command_lock(&c).unwrap());
         fs::remove_dir_all(&c.data_dir).unwrap();
+    }
+    #[test]
+    fn stamp_ignores_only_nudge_toggle(){
+        let a="data_dir='/tmp/x'\n[services]\nruntime_enabled=true\nnudge_enabled=true\n";
+        let b=a.replace("nudge_enabled=true","nudge_enabled=false");
+        let norm=|t:&str|*stamp_candidates(t).unwrap().last().unwrap();
+        assert_eq!(norm(a),norm(&b));
+        // Legacy raw record matches after toggle flip, both ways.
+        assert!(stamp_candidates(b.as_str()).unwrap().contains(&stamp_of(a.as_bytes())));
+        assert!(stamp_candidates(a).unwrap().contains(&stamp_of(b.as_bytes())));
+        // Other changes still differ, also combined with toggle.
+        let c=b.replace("runtime_enabled=true","runtime_enabled=false");
+        assert_ne!(norm(a),norm(c.as_str()));
+        assert!(!stamp_candidates(c.as_str()).unwrap().contains(&stamp_of(a.as_bytes())));
+        // Invalid config / non-bool toggle rejected.
+        assert!(stamp_candidates("[services\n").is_err());
+        assert!(stamp_candidates("[services]\nnudge_enabled='x'\n").is_err());
     }
     #[test]
     fn snapshot_requires_actual_pid(){

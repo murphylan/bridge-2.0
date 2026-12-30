@@ -126,23 +126,22 @@ fn config_stamp() -> R<u64> {
     let bytes=fs::read(path).map_err(|_|"config unavailable")?;
     Ok(stamp_of(&bytes))
 }
-// Saved nudge toggle only: if the raw stamp differs, allow exactly
-// one comparison with services.nudge_enabled flipped, preserving
-// all other bytes, comments and formatting. Missing/non-bool/
-// invalid config never passes this fallback.
+// Saved nudge toggle only: if the raw stamp differs, replace
+// exactly the boolean bytes located via ImDocument span, keeping
+// every other byte (comments/formatting) untouched. Missing,
+// non-bool or invalid config never passes this fallback.
 fn stamp_matches_text(recorded: u64, text: &str) -> bool {
     if stamp_of(text.as_bytes()) == recorded { return true; }
-    let Ok(mut doc) = text.parse::<toml_edit::DocumentMut>() else { return false };
-    let Some(cur) = doc.get("services").and_then(|v| v.as_table())
-        .and_then(|t| t.get("nudge_enabled")).and_then(|i| i.as_bool())
-        else { return false };
-    if let Some(v) = doc.get_mut("services").and_then(|t| t.as_table_mut())
-        .and_then(|t| t.get_mut("nudge_enabled")).and_then(|i| i.as_value_mut()) {
-        let decor = v.decor().clone();
-        *v = toml_edit::Value::from(!cur);
-        *v.decor_mut() = decor;
-    } else { return false; }
-    stamp_of(doc.to_string().as_bytes()) == recorded
+    let Ok(doc) = text.parse::<toml_edit::ImDocument<String>>() else { return false };
+    let Some(item) = doc.get("services").and_then(|v| v.as_table_like())
+        .and_then(|t| t.get("nudge_enabled")) else { return false };
+    let Some(cur) = item.as_bool() else { return false };
+    let Some(span) = item.as_value().and_then(|v| v.span()) else { return false };
+    let mut flipped = String::with_capacity(text.len());
+    flipped.push_str(&text[..span.start]);
+    flipped.push_str(if cur { "false" } else { "true" });
+    flipped.push_str(&text[span.end..]);
+    stamp_of(flipped.as_bytes()) == recorded
 }
 fn stamp_matches(recorded: u64) -> bool {
     let Ok(Some(path)) = Config::effective_path() else { return false };
@@ -573,6 +572,12 @@ mod tests{
         // Invalid / non-bool never passes fallback.
         assert!(!stamp_matches_text(stamp_of(a.as_bytes()),"[services\n"));
         assert!(!stamp_matches_text(stamp_of(a.as_bytes()),"[services]\nnudge_enabled='x'\n"));
+        // Inline table / dotted key / spacing+CRLF exact-byte flip.
+        let inline="services={nudge_enabled=true}\n";
+        assert!(stamp_matches_text(stamp_of(inline.as_bytes()),"services={nudge_enabled=false}\n"));
+        let dotted="services.nudge_enabled = true # c\r\n";
+        assert!(stamp_matches_text(stamp_of(dotted.as_bytes()),"services.nudge_enabled = false # c\r\n"));
+        assert!(!stamp_matches_text(stamp_of(dotted.as_bytes()),"services.nudge_enabled=false # c\r\n"));
     }
     #[test]
     fn snapshot_requires_actual_pid(){

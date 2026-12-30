@@ -268,17 +268,22 @@ fn save_nudge_at(path: &Path, value: bool) -> Result<bool, ConfigError> {
         }
         return Ok(value); // no write or timestamp change
     }
-    // toml_edit is already part of the locked TOML dependency graph.
-    let mut doc = content.parse::<toml_edit::DocumentMut>()
+    // Replace exactly the boolean bytes via ImDocument span;
+    // every other byte stays identical.
+    let doc = content.parse::<toml_edit::ImDocument<String>>()
         .map_err(|_| ConfigError::Invalid("invalid configuration".into()))?;
-    let entry = doc.get_mut("services").and_then(toml_edit::Item::as_table_like_mut)
-        .and_then(|table| table.get_mut("nudge_enabled"))
-        .and_then(toml_edit::Item::as_value_mut)
+    let entry = doc.get("services").and_then(toml_edit::Item::as_table_like)
+        .and_then(|table| table.get("nudge_enabled"))
         .ok_or_else(|| ConfigError::Invalid("PM mode missing".into()))?;
-    let decoration = entry.decor().clone();
-    *entry = toml_edit::Value::from(value);
-    *entry.decor_mut() = decoration;
-    let updated = doc.to_string();
+    if entry.as_bool().is_none() {
+        return Err(ConfigError::Invalid("PM mode missing".into()));
+    }
+    let span = entry.as_value().and_then(|v| v.span())
+        .ok_or_else(|| ConfigError::Invalid("invalid configuration".into()))?;
+    let mut updated = String::with_capacity(content.len());
+    updated.push_str(&content[..span.start]);
+    updated.push_str(if value { "true" } else { "false" });
+    updated.push_str(&content[span.end..]);
     let mut expected = before.clone();
     expected.services.nudge_enabled = Some(value);
     if Config::resolve(toml::from_str(&updated)?, home)? != expected {

@@ -417,7 +417,7 @@ impl<B: AxBackend> Sender<B> {
         if let Some(code) = self.signal_err() { return Err(code); }
         let evidence = user_texts(&s.rows);
         if own_write && proof_file.is_some()
-            && (evidence.is_empty() || evidence.iter().any(|t| t.trim().is_empty())) {
+            && evidence.iter().any(|t| t.trim().is_empty()) {
             eprintln!("sender refuse reason=insufficient_history_evidence code=17 stage=initial_scan message_id={message_id}"); return Err(17);
         }
         if own_write {

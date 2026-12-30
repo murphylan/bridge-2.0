@@ -3411,7 +3411,7 @@ mod tests {
         });
         std::fs::write(&file, format!("gpt:7\t{attempting}\n")).unwrap();
         std::fs::write(&proof, format!(
-            r#"{{"session":"s","message_id":"gpt:7","fingerprint":"{fp}","wrote":true,"readback":true,"stage":"maybe_submitted"}}"#)
+            r#"{{"session":"s","message_id":"gpt:7","fingerprint":"{fp}","wrote":true,"readback":true,"stage":"maybe_submitted","pre_submit_users":[]}}"#)
         ).unwrap();
         let rt = Runtime::load(file.clone());
         assert!(matches!(rt.state_of("gpt:7"),
@@ -3431,7 +3431,7 @@ mod tests {
         });
         std::fs::write(&file, format!("gpt:7\t{rec}\n")).unwrap();
         std::fs::write(&proof, format!(
-            r#"{{"session":"s","message_id":"gpt:7","fingerprint":"{fp}","wrote":true,"readback":true,"stage":"maybe_submitted"}}"#)
+            r#"{{"session":"s","message_id":"gpt:7","fingerprint":"{fp}","wrote":true,"readback":true,"stage":"maybe_submitted","pre_submit_users":[]}}"#)
         ).unwrap();
         let rt = Runtime::load(file.clone());
         assert!(matches!(rt.state_of("gpt:7"),
@@ -3448,7 +3448,7 @@ mod tests {
         let proof = proof_file_path(&file, "gpt:7");
         let _ = std::fs::remove_file(&proof);
         std::fs::write(&proof, format!(
-            r#"{{"session":"s","message_id":"gpt:7","fingerprint":"{fp}","wrote":true,"readback":true,"stage":"readback"}}"#)
+            r#"{{"session":"s","message_id":"gpt:7","fingerprint":"{fp}","wrote":true,"readback":true,"stage":"readback","pre_submit_users":[]}}"#)
         ).unwrap();
         // Runtime (no restart) restore before load(): load()
         // lifecycle deletes proof files with no live state.
@@ -3464,7 +3464,7 @@ mod tests {
         let rt = Runtime::load(file.clone());
         // Recreate proof deleted by load lifecycle (no live state).
         std::fs::write(&proof, format!(
-            r#"{{"session":"s","message_id":"gpt:7","fingerprint":"{fp}","wrote":true,"readback":true,"stage":"readback"}}"#)
+            r#"{{"session":"s","message_id":"gpt:7","fingerprint":"{fp}","wrote":true,"readback":true,"stage":"readback","pre_submit_users":[]}}"#)
         ).unwrap();
         // Terminal commit deletes the proof file (lifecycle);
         // live Recoverable commit keeps it.
@@ -3496,7 +3496,7 @@ mod tests {
             let p = proof_file_path(&file, id);
             let _ = std::fs::remove_file(&p);
             std::fs::write(&p, format!(
-                r#"{{"session":"s","message_id":"{id}","fingerprint":"{fp}","wrote":true,"readback":true,"stage":"readback"}}"#)
+                r#"{{"session":"s","message_id":"{id}","fingerprint":"{fp}","wrote":true,"readback":true,"stage":"readback","pre_submit_users":[]}}"#)
             ).unwrap();
             proofs.push(p);
         }

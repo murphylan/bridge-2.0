@@ -3507,6 +3507,171 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(400)).await;
         assert!(reap_pending_worker(&mut read_pending, "read").await);
     }
+    // ---- 0117 PR100 isolation: REAL subprocess fault injection ----
+    // Fake AX worker script: counts starts, records its pid, hangs
+    // (optionally ignoring SIGTERM to force SIGKILL escalation)
+    // while the hang flag file exists; otherwise prints a valid
+    // snapshot. Exercises the production Reader path end to end:
+    // spawn_blocking -> GptAdapter::read_session_classified ->
+    // run_worker_split 5s deadline -> terminate_worker
+    // (SIGTERM group -> 2s grace -> SIGKILL group -> wait reap),
+    // with the patrol PendingWorker slot held until real finish.
+    fn fake_ax_worker(
+        name: &str,
+        ignore_term: bool,
+    ) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "bridge2-0117-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (script, hang, starts, pidfile) = (
+            dir.join("fake-ax.sh"), dir.join("hang"),
+            dir.join("starts"), dir.join("pid"));
+        let trap = if ignore_term { "trap '' TERM\n" } else { "" };
+        std::fs::write(&script, format!(
+            "#!/bin/sh\n\
+             echo x >> '{starts}'\n\
+             echo $$ > '{pid}'\n\
+             if [ -f '{hang}' ]; then\n{trap}\
+             while true; do sleep 0.05; done\n\
+             fi\n\
+             echo '[{{\"session\":\"s\",\"role\":\"user\",\"text\":\"hi\"}}]'\n",
+            starts = starts.display(), pid = pidfile.display(),
+            hang = hang.display(), trap = trap)).unwrap();
+        std::fs::set_permissions(
+            &script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (script, hang, starts, pidfile)
+    }
+    fn fake_adapter(script: &Path) -> GptAdapter {
+        GptAdapter {
+            ax_bin: script.to_path_buf(),
+            sender_bin: script.to_path_buf(),
+            bundle_id: "com.example.fake".into(),
+        }
+    }
+    fn start_count(starts: &Path) -> usize {
+        std::fs::read_to_string(starts)
+            .map(|s| s.lines().count()).unwrap_or(0)
+    }
+    fn recorded_pid(pidfile: &Path) -> u32 {
+        std::fs::read_to_string(pidfile).unwrap()
+            .trim().parse().unwrap()
+    }
+    fn pid_alive(pid: u32) -> bool {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status().map(|s| s.success()).unwrap_or(false)
+    }
+    #[tokio::test]
+    async fn reader_real_subprocess_timeout_killed_reaped_recovers() {
+        // Worker ignores SIGTERM: only SIGKILL escalation after the
+        // 2s grace can end it. Patrol slot must stay pending (no
+        // overlap, starts stays 1) across many reap cycles until
+        // the subprocess is really dead and reaped; then clearing
+        // the fault must restore reads, timed.
+        let (script, hang, starts, pidfile) =
+            fake_ax_worker("reader-kill", true);
+        std::fs::write(&hang, "1").unwrap();
+        let adapter = fake_adapter(&script);
+        let t0 = std::time::Instant::now();
+        let handle = tokio::task::spawn_blocking(move || {
+            adapter.read_session_classified()
+        });
+        let mut pending = Some(PendingWorker::new(handle));
+        // Wait for the subprocess to actually start.
+        while start_count(&starts) == 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(t0.elapsed() < Duration::from_secs(5),
+                    "fake worker never started");
+        }
+        let pid = recorded_pid(&pidfile);
+        assert!(pid_alive(pid), "hanging worker should be alive");
+        // Patrol cycles during the fault: slot never frees early,
+        // no second worker ever starts.
+        let mut cycles = 0usize;
+        while !reap_pending_worker(&mut pending, "isotest-read").await {
+            cycles += 1;
+            assert_eq!(start_count(&starts), 1,
+                       "overlap: second worker started during fault");
+            assert!(t0.elapsed() < Duration::from_secs(15),
+                    "worker not terminated/reaped within bound");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let fault_ms = t0.elapsed().as_millis();
+        // 5s deadline + 2s TERM grace (ignored) + SIGKILL + reap.
+        assert!(fault_ms >= 5_000, "ended before deadline: {fault_ms}ms");
+        assert!(fault_ms < 12_000, "reap too slow: {fault_ms}ms");
+        assert!(!pid_alive(pid),
+                "subprocess pid {pid} still alive after reap (zombie/leak)");
+        assert_eq!(start_count(&starts), 1);
+        eprintln!("0117 isotest reader fault_ms={fault_ms} \
+                   patrol_cycles_held={cycles} pid={pid} reaped=true");
+        // Fault clears: patrol recovers on the next read, timed
+        // from fault removal to successful snapshot.
+        std::fs::remove_file(&hang).unwrap();
+        let t1 = std::time::Instant::now();
+        let adapter = fake_adapter(&script);
+        let turns = tokio::task::spawn_blocking(move || {
+            adapter.read_session_classified()
+        }).await.unwrap()
+            .expect("read must recover after fault clears");
+        let recovery_ms = t1.elapsed().as_millis();
+        assert_eq!(turns.len(), 1);
+        assert!(recovery_ms < 3_000, "recovery too slow: {recovery_ms}ms");
+        assert_eq!(start_count(&starts), 2);
+        eprintln!("0117 isotest reader recovery_ms={recovery_ms}");
+        let _ = std::fs::remove_dir_all(script.parent().unwrap());
+    }
+    #[tokio::test]
+    async fn continuous_fault_no_overlap_no_accumulation() {
+        // Two consecutive hanging-Reader faults through the same
+        // patrol slot (TERM-responsive worker: 5s deadline, then
+        // group SIGTERM ends it). Each fault starts exactly one
+        // subprocess, the previous pid is dead before the next
+        // starts, and no process accumulates.
+        let (script, hang, starts, pidfile) =
+            fake_ax_worker("reader-repeat", false);
+        std::fs::write(&hang, "1").unwrap();
+        let mut pids = Vec::new();
+        for round in 1..=2usize {
+            let adapter = fake_adapter(&script);
+            let t0 = std::time::Instant::now();
+            let handle = tokio::task::spawn_blocking(move || {
+                adapter.read_session_classified()
+            });
+            let mut pending = Some(PendingWorker::new(handle));
+            while start_count(&starts) < round {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert!(t0.elapsed() < Duration::from_secs(5),
+                        "round {round} worker never started");
+            }
+            let pid = recorded_pid(&pidfile);
+            // No earlier worker may still be alive (no overlap).
+            for old in &pids {
+                assert!(!pid_alive(*old),
+                        "round {round}: previous pid {old} still alive");
+            }
+            pids.push(pid);
+            while !reap_pending_worker(&mut pending, "isotest-repeat").await {
+                assert_eq!(start_count(&starts), round,
+                           "round {round}: overlap start during fault");
+                assert!(t0.elapsed() < Duration::from_secs(12),
+                        "round {round}: not reaped within bound");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            assert!(!pid_alive(pid),
+                    "round {round}: pid {pid} leaked after reap");
+            eprintln!("0117 isotest repeat round={round} pid={pid} \
+                       fault_ms={} starts={}",
+                      t0.elapsed().as_millis(), start_count(&starts));
+        }
+        assert_eq!(start_count(&starts), 2);
+        assert_ne!(pids[0], pids[1]);
+        let _ = std::fs::remove_dir_all(script.parent().unwrap());
+    }
     #[test]
     fn recoverable_stage_restart_keeps_press_boundary() {
         for stage in ["write_pending", "maybe_submitted"] {

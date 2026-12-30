@@ -179,11 +179,10 @@ fn classify_failed(reason: &str) -> FailedKind {
 /// A proven zero-press write can proceed to Sender's exact draft checks
 /// on a fresh snapshot. Assistant rendering alone must not starve it.
 fn recovery_ready(stage: &str, snap: &Snapshot, now: u64, heartbeat_ms: u64) -> bool {
-    snap.fresh(now, heartbeat_ms) && match stage {
-        "write_pending" => true,
-        "readback" => now.saturating_sub(snap.last_changed_at_ms) >= 5_000,
-        _ => false, // uncertain submissions are reconcile-only
-    }
+    // valid+fresh only: no extra stable wait (deleted ruling);
+    // uncertain submissions remain reconcile-only.
+    snap.fresh(now, heartbeat_ms)
+        && matches!(stage, "write_pending" | "readback")
 }
 // No scan or stale evidence must not keep the head alive past its deadline.
 // A verified draft at the retry limit can still enter safe disposal.
@@ -904,7 +903,14 @@ impl Runtime {
         // deliver task wakes, drains normal messages first, then
         // runs the original maybe_nudge. Strict send mutex by
         // single-task execution; patrol is never blocked.
-        let watch_notify = Arc::new(tokio::sync::Notify::new());
+        // Per-target snapshot-published notify (same mechanism):
+        // patrol idx wakes deliver idx -- gpt on history publish,
+        // muse on watch sample -- so Sender never waits a whole
+        // heartbeat for a snapshot that is already valid+fresh.
+        let watch_notify = [
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+        ];
         for (idx, agent) in [Agent::Gpt, Agent::Muse].into_iter().enumerate() {
             let (rt, hb, gpt, muse, ch, snap, token, watch_notify) = (
                 self.clone(),
@@ -914,7 +920,7 @@ impl Runtime {
                 ch.clone(),
                 snapshots[idx].clone(),
                 token.clone(),
-                watch_notify.clone(),
+                watch_notify[idx].clone(),
             );
             let data_dir = data_dir.clone();
             handles.push(tokio::spawn(async move {
@@ -1004,6 +1010,25 @@ impl Runtime {
                             }
                         }
                     };
+                    let read_ok = read.as_ref().is_ok_and(|turns| !turns.is_empty());
+                    let read_err_kind = match &read {
+                        Err(e) => e.clone(),
+                        Ok(_) => String::new(),
+                    };
+                    let source_session = if agent == Agent::Muse { Some(muse.session_id.as_str()) } else { None };
+                    // Publish the snapshot immediately on read
+                    // completion; consumer_info below is telemetry
+                    // only and must not delay publication (fresh
+                    // window has zero margin vs patrol period).
+                    let capture = patrol.tick_source(agent, source_session, read, &ch, &snap).await;
+                    if agent == Agent::Gpt && read_ok {
+                        // Wake gpt deliver now: gate sees age~0
+                        // instead of next-heartbeat phase delay.
+                        // Never notify on invalidate/busy: gate
+                        // would fail; heartbeat still drives the
+                        // gate-exception/batch timing.
+                        watch_notify.notify_one();
+                    }
                     let info = ch.consumer_info(agent.other().subject()).await;
                     if let Some(t) = crate::telemetry::global() {
                         t.channel(agent.other().subject(), info);
@@ -1011,13 +1036,6 @@ impl Runtime {
                     if info.is_none() {
                         eprintln!("channel degraded target={}", agent.other().subject());
                     }
-                    let read_ok = read.as_ref().is_ok_and(|turns| !turns.is_empty());
-                    let read_err_kind = match &read {
-                        Err(e) => e.clone(),
-                        Ok(_) => String::new(),
-                    };
-                    let source_session = if agent == Agent::Muse { Some(muse.session_id.as_str()) } else { None };
-                    let capture = patrol.tick_source(agent, source_session, read, &ch, &snap).await;
                     if agent == Agent::Muse && read_ok {
                         // Finite watch sample after history publish.
                         // History and watch are independent: each
@@ -1120,7 +1138,7 @@ impl Runtime {
                 ch.clone(),
                 snapshots[idx].clone(),
                 token.clone(),
-                watch_notify.clone(),
+                watch_notify[idx].clone(),
             );
             handles.push(tokio::spawn(async move {
                 let mut rx = hb.subscribe().expect("heartbeat");
@@ -1133,7 +1151,7 @@ impl Runtime {
                     tokio::select! {
                         _ = token.cancelled() => break,
                         ok = next_tick(&mut rx) => if !ok { break; },
-                        _ = watch_notify.notified(), if target == "muse" => {
+                        _ = watch_notify.notified() => {
                             watch_wake = true;
                         }
                     }
@@ -2295,7 +2313,7 @@ impl Runtime {
                                 snap.turns.len());
                             snap.turns.clone()
                         } else {
-                            eprintln!("deliver {target} seq={seq} outcome Waiting reason=fresh_stable_gate valid={} fresh={} stable_ms={} turns={}",
+                            eprintln!("deliver {target} seq={seq} outcome Waiting reason=fresh_gate valid={} fresh={} stable_ms={} turns={}",
                                 snap.valid, snap.fresh(now, heartbeat_ms), now.saturating_sub(snap.last_changed_at_ms), snap.turns.len());
                             return DeliverResult::Waiting;
                         }
@@ -2684,7 +2702,9 @@ mod tests {
                 role: "assistant".into(), text: tick.to_string(),
             }], at);
             assert!(recovery_ready("write_pending", &snap, at + 4, 5_000));
-            assert!(!recovery_ready("readback", &snap, at + 4, 5_000));
+            // No stable wait: readback ready on valid+fresh
+            // even while assistant text changes every patrol.
+            assert!(recovery_ready("readback", &snap, at + 4, 5_000));
         }
         let at = snap.observed_at_ms;
         assert!(recovery_ready("readback", &snap, at + 5_000, 5_000));

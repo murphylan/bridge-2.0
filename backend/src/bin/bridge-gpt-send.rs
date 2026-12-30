@@ -418,7 +418,7 @@ impl<B: AxBackend> Sender<B> {
         let evidence = user_texts(&s.rows);
         if own_write && proof_file.is_some()
             && (evidence.is_empty() || evidence.iter().any(|t| t.trim().is_empty())) {
-            return Err(postwrite("insufficient_history_evidence"));
+            eprintln!("sender refuse reason=insufficient_history_evidence"); return Err(17);
         }
         if own_write && !self.backend.set_value(&initial.handle, message) { return Err(postwrite("input_failed")); }
         if own_write {

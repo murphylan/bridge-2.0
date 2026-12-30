@@ -848,6 +848,9 @@ impl Runtime {
                 n.awaiting = None;
                 n.stage = Some("standby".into());
                 n.stop_reason = Some("legal_reply".into());
+                if n.consecutive_failures.is_some() {
+                    n.consecutive_failures = Some(0);
+                }
             });
         }
     }
@@ -1480,7 +1483,19 @@ impl Runtime {
                 n.enabled = Some(true);
                 n.awaiting = Some(target_owned);
                 n.eligibility = Some(eligibility_owned);
-                n.stage = Some("sent".into());
+                // F01: stage reflects the outcome itself; a failed
+                // send is never projected as in-progress "sent".
+                n.stage = Some(match outcome_name {
+                    "delivered" => "sent",
+                    "unknown" => "unknown",
+                    _ => "failed",
+                }.into());
+                // F02: real consecutive failure count from outcomes.
+                n.consecutive_failures = Some(match outcome_name {
+                    "delivered" => 0,
+                    "unknown" => n.consecutive_failures.unwrap_or(0),
+                    _ => n.consecutive_failures.unwrap_or(0) + 1,
+                });
                 n.last_outcome = Some(outcome_name.into());
                 n.last_outcome_at_ms = Some(now_ms() as i64);
                 n.last_reason = reason;

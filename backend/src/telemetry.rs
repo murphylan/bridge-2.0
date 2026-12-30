@@ -79,6 +79,11 @@ pub struct NudgeStatus {
     pub last_reason: Option<String>,
     pub stop_reason: Option<String>,
     pub updated_at_ms: Option<i64>,
+    // F02: consecutive failed/recoverable nudge outcomes, maintained
+    // on each real outcome in runtime (delivered/legal reply -> 0,
+    // failed/recoverable -> +1, unknown unchanged). None until the
+    // first classified outcome: unavailable, never fabricated.
+    pub consecutive_failures: Option<u64>,
 }
 #[derive(Default, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -88,6 +93,13 @@ pub struct RecoveryStatus {
     pub recovering: Option<bool>,
     pub last_recovered_key: Option<String>,
     pub last_recovered_at_ms: Option<i64>,
+    // Alert removal is not always recovery (Unknown -> Parked is
+    // disposition). last_cleared records every removal with its
+    // classification: recovered|disposition|unknown.
+    // last_recovered_* is set only on genuine recovery evidence.
+    pub last_cleared_key: Option<String>,
+    pub last_cleared_at_ms: Option<i64>,
+    pub last_cleared_kind: Option<String>,
 }
 struct Inner {
     seq: u64,
@@ -99,6 +111,7 @@ struct Inner {
     alerts: HashMap<String, String>,
     nudge: NudgeStatus,
     last_recovered: Option<(String, i64)>,
+    last_cleared: Option<(String, i64, String)>,
 }
 pub struct Telemetry {
     pub epoch: String,
@@ -121,6 +134,7 @@ impl Telemetry {
                 alerts: HashMap::new(),
                 nudge: NudgeStatus::default(),
                 last_recovered: None,
+                last_cleared: None,
             }),
         })
     }
@@ -202,11 +216,23 @@ impl Telemetry {
                     reason.unwrap_or(kind).to_string(),
                 );
             }
-            // 0118: an alert key disappearing is the existing
-            // recovery signal; remember the most recent one.
+            // Alert removal != recovery: parking an Unknown is
+            // disposition, not success. Only genuine progress
+            // kinds count as recovered.
             if let Some(k) = alerts_before.iter()
                 .find(|k| !g.alerts.contains_key(*k)) {
-                g.last_recovered = Some((k.clone(), now_ms()));
+                let cleared_kind = match kind {
+                    "parked" | "nudge_parked" => "disposition",
+                    "delivered" | "nudge_delivered" | "patrol_ok"
+                    | "capture_recovered" | "capture_aligned"
+                    | "published" => "recovered",
+                    _ => "unknown",
+                };
+                g.last_cleared =
+                    Some((k.clone(), now_ms(), cleared_kind.into()));
+                if cleared_kind == "recovered" {
+                    g.last_recovered = Some((k.clone(), now_ms()));
+                }
             }
             g.events.push_back(Event {
                 seq,
@@ -226,7 +252,9 @@ impl Telemetry {
         if let Ok(mut g) = self.inner.lock() {
             match reason { Some(r) => { g.alerts.insert(key.into(), r.into()); } None => {
                 if g.alerts.remove(key).is_some() {
-                    g.last_recovered = Some((key.to_string(), now_ms()));
+                    // Generic clear: cause unknown, not recovery.
+                    g.last_cleared = Some((key.to_string(), now_ms(),
+                        "unknown".into()));
                 }
             } }
         }
@@ -245,6 +273,8 @@ impl Telemetry {
             }
             let key = format!("channel:{}", target);
             if info.is_some() && g.alerts.remove(&key).is_some() {
+                g.last_cleared = Some((key.clone(), now_ms(),
+                    "recovered".into()));
                 g.last_recovered = Some((key.clone(), now_ms()));
             }
             else { g.alerts.insert(key, "consumer_info_unavailable".into()); }
@@ -313,6 +343,9 @@ impl Telemetry {
             unclosed,
             last_recovered_key: g.last_recovered.as_ref().map(|(k, _)| k.clone()),
             last_recovered_at_ms: g.last_recovered.as_ref().map(|(_, at)| *at),
+            last_cleared_key: g.last_cleared.as_ref().map(|(k, _, _)| k.clone()),
+            last_cleared_at_ms: g.last_cleared.as_ref().map(|(_, at, _)| *at),
+            last_cleared_kind: g.last_cleared.as_ref().map(|(_, _, k)| k.clone()),
         })
     }
     pub fn snapshot(
@@ -447,8 +480,25 @@ mod tests {
         t.alert("unknown:gpt", None);
         let (_, recovery) = t.status_projection();
         assert!(!recovery.unclosed.iter().any(|a| a.starts_with("unknown:gpt")));
-        assert_eq!(recovery.last_recovered_key.as_deref(),
+        // Generic alert clear is disposition/unknown, never
+        // reported as recovery success.
+        assert_eq!(recovery.last_cleared_key.as_deref(),
                    Some("unknown:gpt"));
-        assert!(recovery.last_recovered_at_ms.is_some());
+        assert_eq!(recovery.last_cleared_kind.as_deref(), Some("unknown"));
+        assert!(recovery.last_cleared_at_ms.is_some());
+        assert_ne!(recovery.last_recovered_key.as_deref(),
+                   Some("unknown:gpt"));
+        // Parked removal is disposition; delivered is recovery.
+        let t4 = Telemetry::new();
+        t4.record("unknown", "runtime", Some("gpt"), None, Some("echo"));
+        t4.record("parked", "runtime", Some("gpt"), None, None);
+        let (_, r4) = t4.status_projection();
+        assert_eq!(r4.last_cleared_kind.as_deref(), Some("disposition"));
+        assert!(r4.last_recovered_key.is_none());
+        t4.record("unknown", "runtime", Some("gpt"), None, Some("echo"));
+        t4.record("delivered", "runtime", Some("gpt"), None, None);
+        let (_, r4) = t4.status_projection();
+        assert_eq!(r4.last_cleared_kind.as_deref(), Some("recovered"));
+        assert_eq!(r4.last_recovered_key.as_deref(), Some("unknown:gpt"));
     }
 }

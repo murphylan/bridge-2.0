@@ -33,9 +33,12 @@ export type StatusInput = {
     eligibility?: string | null; stage?: string | null;
     idleSinceMs?: number | null; lastOutcome?: string | null;
     lastOutcomeAtMs?: number | null; lastReason?: string | null;
-    stopReason?: string | null}>;
+    stopReason?: string | null; updatedAtMs?: number | null;
+    consecutiveFailures?: number | null}>;
   recovery?: SampleLike<{unclosed?: string[]; recovering?: boolean | null;
-    lastRecoveredKey?: string | null; lastRecoveredAtMs?: number | null}>;
+    lastRecoveredKey?: string | null; lastRecoveredAtMs?: number | null;
+    lastClearedKey?: string | null; lastClearedAtMs?: number | null;
+    lastClearedKind?: string | null}>;
   taskMetrics?: {inProgress: number; pending: number; completed: number} | null;
   generatedAtMs?: number;
 };
@@ -117,25 +120,45 @@ export function deriveStatuses(inp: StatusInput): StatusItem[] {
   // 03 PM nudge: backend read-only projection only.
   {
     const n = inp.nudge?.value;
-    if (!fresh(inp.nudge, inp.stale) || !n)
-      out.push(grey('nudge', 'PM 催办', '催办状态不可得'));
+    // F03: no real observation time = uninitialized, grey unknown.
+    if (!fresh(inp.nudge, inp.stale) || !n || n.updatedAtMs == null)
+      out.push(grey('nudge', 'PM 催办', '催办状态未初始化/不可得'));
     else if (n.enabled === false)
       out.push(item('nudge', 'PM 催办', 'unknown', '未启用',
         '催办未启用，不判故障'));
-    else if (n.lastOutcome === 'unknown')
-      out.push(item('nudge', 'PM 催办', 'warn', '延迟',
-        '最近催办结果未知，等待对账 · ' + (n.lastReason ?? '原因不可得')));
-    else if (n.stage === 'waiting' || n.stage === 'sent')
-      out.push(item('nudge', 'PM 催办', 'run', '执行中',
-        '等待 ' + dirName(n.awaiting ?? '') + ' 回复' +
-        (n.idleSinceMs ? ' · 空闲 ' +
-          Math.max(0, Math.round((inp.now - n.idleSinceMs) / 1000)) + ' 秒' : '')));
-    else if (n.lastOutcome === 'failed' || n.lastOutcome === 'recoverable')
-      out.push(item('nudge', 'PM 催办', 'warn', '延迟',
-        '最近催办未送达 · ' + (n.lastReason ?? '原因不可得')));
-    else out.push(item('nudge', 'PM 催办', 'ok', '待命',
-      n.stopReason === 'legal_reply' ? '已收到合法回复，停催'
-        : '无等待对象'));
+    else {
+      // F01: a failure/unknown outcome is current only when it is
+      // the latest projection event (stage failed/unknown, or the
+      // legacy stage sent with no newer update). A later waiting/
+      // standby projection means recovery: history must not cover
+      // the current normal state.
+      const outcomeCurrent =
+        n.stage === 'failed' || n.stage === 'unknown' ||
+        (n.stage === 'sent' &&
+          (n.lastOutcomeAtMs == null ||
+            n.updatedAtMs <= n.lastOutcomeAtMs));
+      const consec = n.consecutiveFailures == null
+        ? '连续失败不可得' : '连续失败 ' + n.consecutiveFailures + ' 次';
+      if (outcomeCurrent && n.lastOutcome === 'unknown')
+        out.push(item('nudge', 'PM 催办', 'warn', '延迟',
+          '最近催办结果未知，等待对账 · ' + consec + ' · ' +
+          (n.lastReason ?? '原因不可得')));
+      else if (outcomeCurrent &&
+          (n.lastOutcome === 'failed' || n.lastOutcome === 'recoverable'))
+        out.push(item('nudge', 'PM 催办',
+          (n.consecutiveFailures ?? 0) >= 3 ? 'bad' : 'warn',
+          (n.consecutiveFailures ?? 0) >= 3 ? '阻塞' : '延迟',
+          '最近催办未送达 · ' + consec + ' · ' +
+          (n.lastReason ?? '原因不可得')));
+      else if (n.stage === 'waiting' || n.stage === 'sent')
+        out.push(item('nudge', 'PM 催办', 'run', '执行中',
+          '等待 ' + dirName(n.awaiting ?? '') + ' 回复' +
+          (n.idleSinceMs ? ' · 空闲 ' +
+            Math.max(0, Math.round((inp.now - n.idleSinceMs) / 1000)) + ' 秒' : '')));
+      else out.push(item('nudge', 'PM 催办', 'ok', '待命',
+        n.stopReason === 'legal_reply' ? '已收到合法回复，停催'
+          : '无等待对象'));
+    }
   }
   // 04 Heartbeat.
   {
@@ -216,9 +239,15 @@ export function deriveStatuses(inp: StatusInput): StatusItem[] {
         : item('recovery', '异常恢复', 'warn', '延迟',
             '异常状态待确认 · 未闭环 ' + r.unclosed!.length + ' 项'));
     else out.push(item('recovery', '异常恢复', 'ok', '正常',
-      r.lastRecoveredKey
+      // Alert removal is not always recovery: only genuine
+      // recovery evidence is worded as 最近恢复; parking/clearing
+      // is disposition, never recovery success.
+      r.lastClearedKind === 'recovered' && r.lastRecoveredKey
         ? '无未闭环异常 · 最近恢复 ' + r.lastRecoveredKey
-        : '无未闭环异常'));
+        : r.lastClearedKey
+          ? '无未闭环异常 · 最近处置 ' + r.lastClearedKey +
+            '（非恢复成功）'
+          : '无未闭环异常'));
   }
   return out;
 }

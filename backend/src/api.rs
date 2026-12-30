@@ -608,8 +608,10 @@ async fn factory_snapshot(
     // 0118: nudge/recovery samples mirror existing runtime state;
     // unavailable (never fabricated) without telemetry/runtime.
     let nudge_sample = match &nudge_status {
-        Some(n) if runtime_active => sample("fresh",
-            n.updated_at_ms.or(Some(now)), "telemetry",
+        // F03: keep the real observation time; never fabricate
+        // `now`. Uninitialized projection is unavailable (grey).
+        Some(n) if runtime_active && n.updated_at_ms.is_some() =>
+            sample("fresh", n.updated_at_ms, "telemetry",
             serde_json::to_value(n).unwrap_or_default()),
         _ => sample(if runtime_active { "unavailable" } else { "off" },
             None, "telemetry", serde_json::Value::Null),

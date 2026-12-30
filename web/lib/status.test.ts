@@ -18,7 +18,8 @@ const base = (): StatusInput => ({
     tools: [{name: 'git', available: true}],
     latest: {status: 'succeeded', exitCode: 0}}),
   nudge: sample({enabled: true, awaiting: null, stage: 'standby',
-    stopReason: 'legal_reply'}),
+    stopReason: 'legal_reply', updatedAtMs: 99000,
+    consecutiveFailures: 0}),
   recovery: sample({unclosed: [], recovering: null}),
   taskMetrics: {inProgress: 1, pending: 2, completed: 32},
 });
@@ -51,13 +52,34 @@ const base = (): StatusInput => ({
 // Case 4: nudge disabled shows 未启用; unknown outcome warns.
 {
   const inp = base();
-  inp.nudge = sample({enabled: false, stage: 'disabled'});
+  inp.nudge = sample({enabled: false, stage: 'disabled',
+    updatedAtMs: 99000});
   assert.equal(deriveStatuses(inp)[2].label, '未启用');
-  inp.nudge = sample({enabled: true, stage: 'waiting', awaiting: 'gpt',
-    lastOutcome: 'unknown', lastReason: 'echo_missing'});
+  inp.nudge = sample({enabled: true, stage: 'unknown', awaiting: 'gpt',
+    lastOutcome: 'unknown', lastReason: 'echo_missing',
+    updatedAtMs: 99000, lastOutcomeAtMs: 99000, consecutiveFailures: 1});
   const n = deriveStatuses(inp)[2];
   assert.equal(n.tone, 'warn');
   assert.ok(n.detail.includes('echo_missing'));
+  // F01: current failed outcome warns (never 执行中), >=3 blocks;
+  // a later waiting/standby projection supersedes history.
+  inp.nudge = sample({enabled: true, stage: 'failed', awaiting: 'gpt',
+    lastOutcome: 'failed', lastReason: 'prewrite', updatedAtMs: 99000,
+    lastOutcomeAtMs: 99000, consecutiveFailures: 3});
+  const f = deriveStatuses(inp)[2];
+  assert.equal(f.tone, 'bad'); assert.ok(f.detail.includes('连续失败 3'));
+  inp.nudge = sample({enabled: true, stage: 'waiting', awaiting: 'gpt',
+    lastOutcome: 'failed', updatedAtMs: 99500, lastOutcomeAtMs: 99000,
+    consecutiveFailures: 1, idleSinceMs: 96000});
+  assert.equal(deriveStatuses(inp)[2].tone, 'run');
+  inp.nudge = sample({enabled: true, stage: 'standby', awaiting: null,
+    lastOutcome: 'failed', stopReason: 'legal_reply',
+    updatedAtMs: 99500, lastOutcomeAtMs: 99000, consecutiveFailures: 0});
+  assert.equal(deriveStatuses(inp)[2].label, '待命');
+  // F03: uninitialized (no updatedAtMs) is grey unknown, not 待命.
+  inp.nudge = sample({enabled: true, stage: 'standby'});
+  const u = deriveStatuses(inp)[2];
+  assert.equal(u.tone, 'unknown'); assert.equal(u.label, '未知');
 }
 // Case 5: one failed shell command is not executor failure;
 // unclosed recovery warns with 待确认 wording; read failure >=3 bad.
@@ -71,6 +93,13 @@ const base = (): StatusInput => ({
   assert.equal(s.find(x => x.id === 'shell')!.tone, 'ok');
   assert.equal(s.find(x => x.id === 'recovery')!.tone, 'warn');
   assert.ok(s.find(x => x.id === 'recovery')!.detail.includes('异常状态待确认'));
+  // Alert removal by parking is disposition, not recovery success.
+  inp.recovery = sample({unclosed: [], recovering: false,
+    lastClearedKey: 'unknown:gpt', lastClearedKind: 'disposition'});
+  const rec = deriveStatuses(inp).find(x => x.id === 'recovery')!;
+  assert.ok(rec.detail.includes('最近处置'));
+  assert.ok(rec.detail.includes('非恢复成功'));
+  assert.ok(!rec.detail.includes('最近恢复'));
   const muse = s.find(x => x.id === 'muse')!;
   assert.equal(muse.tone, 'bad');
   assert.ok(muse.detail.includes('Muse 读取失败'));

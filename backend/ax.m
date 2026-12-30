@@ -731,7 +731,7 @@ int main(int argc, const char *argv[]){
         id win=window(app);
         if(!win)return 11;
         resetScan();walk(win,NO,0);
-        if(broken || regions!=1 || !turns.count || (busy && !reconcile)){
+        if(broken || regions!=1 || !turns.count){
             exit12Diagnostic(@"cli_read",win,YES);
             return 12;
         }

@@ -396,6 +396,28 @@ static int guard(NSArray *before, NSArray *rows, BOOL probe) {
     }
     return code;
 }
+
+// 0115 force-restore (2026-12-30, Murphy approved): minimized ChatGPT
+// serves stale AX (draft empty/sends=0, minimized flag may lie).
+// Record state -> force unminimize+raise+activate (ignore flag) ->
+// refresh (observer+runloop+reacquire) -> caller rescans/judges draft.
+// Restore original window+focus on EVERY outcome via bridge_ax_restore_state.
+static AXObserverRef gObs; static int gNotes;
+static void onNotify(AXObserverRef o,AXUIElementRef e,CFStringRef n,void *c){gNotes++;}
+static void pump(double sec){NSDate *end=[NSDate dateWithTimeIntervalSinceNow:sec];
+ while(end.timeIntervalSinceNow>0){CFRunLoopRunInMode(kCFRunLoopDefaultMode,0.05,false);usleep(50000);}}
+// refuse reasons (FR3 subdivision): 0 ok 1 busy 2 draft_other 3 draft_unreadable
+// 4 editors_ne_1 5 sends_ne_1 6 send_disabled 7 window_lost 8 session_mismatch
+int bridge_ax_refuse_reason(int editors,int sends,int busy,int draftKind,int sendEnabled){
+ if(editors!=1)return 4; if(busy)return 1; if(draftKind==2)return 3;
+ if(draftKind==1)return 2; if(sends!=1)return 5; if(!sendEnabled)return 6; return 0;}
+static int refuseSelfTest(void){
+ if(bridge_ax_refuse_reason(1,1,0,0,1)!=0)return 1;
+ if(bridge_ax_refuse_reason(1,1,1,0,1)!=1)return 2;
+ if(bridge_ax_refuse_reason(1,1,0,1,1)!=2)return 3;
+ if(bridge_ax_refuse_reason(0,0,0,0,0)!=4)return 4;
+ puts("force_refuse_self_test=PASS"); return 0;}
+
 #ifdef BRIDGE_AX_LIBRARY
 // Scan-only FFI used by the Rust ChatGPTAdapter. A snapshot retains the
 // exact window and elements until Rust drops it. No sending logic or
@@ -472,6 +494,66 @@ int bridge_ax_current_window(void *handle){
         return [s[@"window"] isEqual:window(s[@"app"])];
     }
 }
+
+// Returns retained state handle or NULL; *status: 0 ok, 11 no window, 24 restore failed.
+void *bridge_ax_force_restore(int *status){
+ @autoreleasepool{
+  *status=10; if(!AXIsProcessTrusted())return NULL;
+  NSArray *apps=[NSRunningApplication runningApplicationsWithBundleIdentifier:configuredBundle()];
+  if(apps.count!=1){*status=apps.count?19:18;return NULL;}
+  NSRunningApplication *chat=apps.firstObject;
+  NSRunningApplication *front=NSWorkspace.sharedWorkspace.frontmostApplication;
+  id app=CFBridgingRelease(AXUIElementCreateApplication(chat.processIdentifier));
+  AXUIElementSetMessagingTimeout(AX(app),1.0);
+  AXUIElementSetAttributeValue(AX(app),CFSTR("AXEnhancedUserInterface"),kCFBooleanTrue);
+  if(!gObs && AXObserverCreate(chat.processIdentifier,onNotify,&gObs)==kAXErrorSuccess){
+   for(NSString *n in @[@"AXValueChanged",@"AXLayoutChanged",@"AXFocusedUIElementChanged"])
+    AXObserverAddNotification(gObs,AX(app),(__bridge CFStringRef)n,NULL);
+   CFRunLoopAddSource(CFRunLoopGetCurrent(),AXObserverGetRunLoopSource(gObs),kCFRunLoopDefaultMode);}
+  id win=window(app); *status=11; if(!win)return NULL;
+  id min=attr(win,@"AXMinimized");
+  BOOL wasMin=[min isKindOfClass:NSNumber.class]&&[min boolValue];
+  // Ignore flag: always force restore (flag observed lying, FR series).
+  int rc=AXUIElementSetAttributeValue(AX(win),kAXMinimizedAttribute,kCFBooleanFalse);
+  int raiseRc=AXUIElementPerformAction(AX(win),kAXRaiseAction);
+  BOOL act=[chat activateWithOptions:0];
+  fprintf(stderr,"sender force_restore unminimize=%d raise=%d activate=%d was_minimized=%d notes=%d\n",rc,raiseRc,act,wasMin,gNotes);
+  if(rc!=kAXErrorSuccess){*status=24;return NULL;}
+  pump(1.5);
+  // Reacquire fresh app/window; stale handles must not be judged.
+  app=CFBridgingRelease(AXUIElementCreateApplication(chat.processIdentifier));
+  AXUIElementSetAttributeValue(AX(app),CFSTR("AXEnhancedUserInterface"),kCFBooleanTrue);
+  (void)attr(app,@"AXFocusedUIElement"); (void)attr(app,@"AXMainWindow");
+  win=window(app); if(!win){*status=11;return NULL;}
+  NSDictionary *state=@{@"app":app,@"window":win,@"pid":@(chat.processIdentifier),
+   @"was_minimized":@(wasMin),@"front_pid":@(front.processIdentifier?:0)};
+  *status=0; return (__bridge_retained void *)state;
+ }
+}
+// Restore original window state + focus. Call on success/failure/timeout.
+// Only re-minimize if it was minimized OR flag was lying but user had it
+// minimized: caller passes forceReminimize when original state unknown-min.
+// Avoid disturbing user: if frontmost changed to a third app during send,
+// do not steal focus back.
+int bridge_ax_restore_state(void *handle,int forceReminimize){
+ @autoreleasepool{
+  if(!handle)return 0;
+  NSDictionary *s=(__bridge NSDictionary *)handle;
+  int rc=0;
+  if([s[@"was_minimized"] boolValue]||forceReminimize)
+   rc=AXUIElementSetAttributeValue(AX(s[@"window"]),kAXMinimizedAttribute,kCFBooleanTrue);
+  pid_t frontPid=[s[@"front_pid"] intValue];
+  NSRunningApplication *now=NSWorkspace.sharedWorkspace.frontmostApplication;
+  if(frontPid && now.processIdentifier!=frontPid &&
+     now.processIdentifier==[s[@"pid"] intValue]){
+   NSRunningApplication *front=[NSRunningApplication runningApplicationWithProcessIdentifier:frontPid];
+   if(front)[front activateWithOptions:0];
+  }
+  fprintf(stderr,"sender restore_state reminimize=%d notes=%d\n",rc,gNotes);
+  CFRelease(handle); return rc;
+ }
+}
+
 void bridge_ax_release(void *handle){
     if(handle)CFRelease(handle);
 }

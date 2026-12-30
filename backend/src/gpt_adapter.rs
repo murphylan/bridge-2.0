@@ -359,7 +359,6 @@ pub fn read_proof_file(path: &Path, message_id: &str,
         .filter(|u: &Vec<String>| !u.is_empty()
             && u.iter().all(|x| !x.trim().is_empty()))
         .unwrap_or_default();
-    if stage == "write_pending" && pre_submit_users.is_empty() { return None; }
     Some(RecoverProof {
         session: session.into(),
         message_id: message_id.into(),

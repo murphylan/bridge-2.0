@@ -13,10 +13,56 @@ use std::time::Duration;
 /// serializes candidate construction + atomic replace + memory
 /// commit. The lock is never held across NATS or Agent calls.
 pub const UNKNOWN_LIMIT_MS: u64 = 30_000;
-/// 0117: hard cap for a stuck pending patrol read (3 cycles).
+/// 0117 PR74: age after which a pending patrol worker is
+/// reported stuck (3 cycles). Reporting only: a started
+/// blocking worker cannot be aborted, so its pending slot is
+/// released ONLY after the worker really finishes and its
+/// JoinHandle is reaped. Same target+operation never overlaps;
+/// the stuck direction degrades to read_unknown/Unknown while
+/// heartbeat and the other direction keep running (separate
+/// patrol tasks). Adapter subprocesses are already bounded
+/// (kill+reap process group), so a healthy worker finishes
+/// well before this threshold.
 pub const PENDING_READ_LIMIT_MS: u64 = 15_000;
-fn pending_read_expired(age_ms: u64) -> bool {
+fn pending_worker_stuck(age_ms: u64) -> bool {
     age_ms >= PENDING_READ_LIMIT_MS
+}
+/// One in-flight blocking patrol worker (Reader or Watch).
+struct PendingWorker<T> {
+    handle: tokio::task::JoinHandle<T>,
+    started: std::time::Instant,
+    stuck_logged: bool,
+}
+impl<T> PendingWorker<T> {
+    fn new(handle: tokio::task::JoinHandle<T>) -> Self {
+        Self { handle, started: std::time::Instant::now(),
+               stuck_logged: false }
+    }
+}
+/// Reap a finished pending worker (awaiting its JoinHandle
+/// confirms real termination; result discarded). Returns true
+/// when the slot is free for a new worker. An unfinished
+/// worker is NEVER aborted/dropped to free the slot.
+async fn reap_pending_worker<T>(
+    pending: &mut Option<PendingWorker<T>>,
+    label: &str,
+) -> bool {
+    let Some(w) = pending.as_mut() else { return true };
+    if w.handle.is_finished() {
+        let w = pending.take().expect("pending present");
+        let age_ms = w.started.elapsed().as_millis();
+        let _ = w.handle.await;
+        eprintln!("patrol {label} worker reaped age_ms={age_ms}");
+        return true;
+    }
+    let age_ms = w.started.elapsed().as_millis() as u64;
+    if pending_worker_stuck(age_ms) && !w.stuck_logged {
+        w.stuck_logged = true;
+        eprintln!(
+            "patrol {label} worker stuck age_ms={age_ms} \
+             pending retained, no overlap");
+    }
+    false
 }
 pub const FAILED_LIMIT: u32 = 3;
 /// 0115: bounded cross-patrol recovery attempts; then Parked
@@ -938,14 +984,10 @@ impl Runtime {
             let data_dir = data_dir.clone();
             handles.push(tokio::spawn(async move {
                 let mut patrol = Patrol::new(data_dir);
-                let mut pending_read: Option<(
-                    tokio::task::JoinHandle<Result<Vec<Turn>, String>>,
-                    std::time::Instant,
-                )> = None;
-                let mut pending_watch: Option<(
-                    tokio::task::JoinHandle<crate::gpt_adapter::AdapterState>,
-                    std::time::Instant,
-                )> = None;
+                let mut pending_read: Option<
+                    PendingWorker<Result<Vec<Turn>, String>>> = None;
+                let mut pending_watch: Option<PendingWorker<
+                    crate::gpt_adapter::AdapterState>> = None;
                 let mut rx = hb.subscribe().expect("heartbeat");
                 let mut done = 0usize;
                 loop {
@@ -962,24 +1004,12 @@ impl Runtime {
                         // history read until the new watch sample.
                         snap.lock().unwrap().mark_state_pending();
                     }
-                    if pending_read.as_ref().is_some_and(|(h, started)| {
-                        h.is_finished()
-                            || pending_read_expired(started.elapsed().as_millis() as u64)
-                    }) {
-                        if let Some((h, started)) = pending_read.take() {
-                            if !h.is_finished() {
-                                // 0117: stuck read abandoned; blocking
-                                // thread detached, result discarded,
-                                // fresh read allowed this cycle.
-                                eprintln!(
-                                    "patrol read abandoned source={} age_ms={}",
-                                    agent.subject(),
-                                    started.elapsed().as_millis()
-                                );
-                                h.abort();
-                            }
-                        }
-                    }
+                    // PR74: release only after real finish+reap;
+                    // never abort a started blocking worker.
+                    reap_pending_worker(
+                        &mut pending_read,
+                        &format!("read source={}", agent.subject()),
+                    ).await;
                     let read = if pending_read.is_some() {
                         // Previous read still running: do not start
                         // another; not a real read result (unknown).
@@ -1012,8 +1042,8 @@ impl Runtime {
                                     tokio::time::timeout(Duration::from_secs(5), &mut read_handle)
                                         .await;
                                 if !read_handle.is_finished() {
-                                    pending_read =
-                                        Some((read_handle, std::time::Instant::now()));
+                                    pending_read = Some(
+                                        PendingWorker::new(read_handle));
                                 }
                                 // This executed read exceeded its
                                 // deadline: count ONE real failure.
@@ -1058,21 +1088,10 @@ impl Runtime {
                         // Forwarding first; no cross-cycle watch
                         // overlap. Until it lands the old state
                         // is unusable.
-                        if pending_watch.as_ref().is_some_and(|(h, started)| {
-                            h.is_finished()
-                                || pending_read_expired(
-                                    started.elapsed().as_millis() as u64)
-                        }) {
-                            if let Some((h, started)) = pending_watch.take() {
-                                if !h.is_finished() {
-                                    eprintln!(
-                                        "patrol watch abandoned source=muse age_ms={}",
-                                        started.elapsed().as_millis()
-                                    );
-                                    h.abort();
-                                }
-                            }
-                        }
+                        reap_pending_worker(
+                            &mut pending_watch,
+                            "watch source=muse",
+                        ).await;
                         let state = if pending_watch.is_some() {
                             // Previous watch still running:
                             // Unknown, never overlap a second one.
@@ -1096,10 +1115,8 @@ impl Runtime {
                                 Ok(Ok(s)) => s,
                                 _ => {
                                     if !watch_handle.is_finished() {
-                                        pending_watch = Some((
-                                            watch_handle,
-                                            std::time::Instant::now(),
-                                        ));
+                                        pending_watch = Some(
+                                            PendingWorker::new(watch_handle));
                                     }
                                     crate::gpt_adapter::AdapterState::Unknown
                                 }
@@ -3432,11 +3449,63 @@ mod tests {
             Some(State::Batch{reason,attempts:0,..}) if reason.is_empty()));
     }
     #[test]
-    fn pending_read_hard_timeout() {
-        assert!(!pending_read_expired(0));
-        assert!(!pending_read_expired(PENDING_READ_LIMIT_MS - 1));
-        assert!(pending_read_expired(PENDING_READ_LIMIT_MS));
-        assert!(pending_read_expired(600_000));
+    fn pending_worker_stuck_threshold() {
+        assert!(!pending_worker_stuck(0));
+        assert!(!pending_worker_stuck(PENDING_READ_LIMIT_MS - 1));
+        assert!(pending_worker_stuck(PENDING_READ_LIMIT_MS));
+        assert!(pending_worker_stuck(600_000));
+    }
+    #[tokio::test]
+    async fn pending_worker_released_only_after_real_finish() {
+        // PR74: a started blocking worker that overruns is
+        // never aborted to free its slot; repeated reap checks
+        // (patrol cycles) keep it pending (no overlap, no
+        // accumulation) until it really finishes, then the
+        // JoinHandle is reaped and the slot frees exactly once.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let started = Arc::new(AtomicUsize::new(0));
+        let finished = Arc::new(AtomicUsize::new(0));
+        let (s2, f2) = (started.clone(), finished.clone());
+        let handle = tokio::task::spawn_blocking(move || {
+            s2.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(400));
+            f2.fetch_add(1, Ordering::SeqCst);
+            7u32
+        });
+        let mut pending = Some(PendingWorker::new(handle));
+        // Simulate many patrol cycles while worker runs: slot
+        // never frees, no second worker is started by caller
+        // because pending stays Some.
+        for _ in 0..5 {
+            assert!(!reap_pending_worker(&mut pending, "test").await);
+            assert!(pending.is_some());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(started.load(Ordering::SeqCst), 1);
+        // After real finish, reap frees the slot.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(reap_pending_worker(&mut pending, "test").await);
+        assert!(pending.is_none());
+        assert_eq!(finished.load(Ordering::SeqCst), 1);
+        // Reaping an empty slot is a no-op success.
+        assert!(reap_pending_worker(&mut pending, "test").await);
+    }
+    #[tokio::test]
+    async fn pending_workers_are_independent_per_operation() {
+        // Reader stuck does not block Watch slot and vice versa:
+        // separate PendingWorker slots reap independently.
+        let slow = tokio::task::spawn_blocking(|| {
+            std::thread::sleep(Duration::from_millis(400));
+            "read"
+        });
+        let fast = tokio::task::spawn_blocking(|| "watch");
+        let mut read_pending = Some(PendingWorker::new(slow));
+        let mut watch_pending = Some(PendingWorker::new(fast));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(reap_pending_worker(&mut watch_pending, "watch").await);
+        assert!(!reap_pending_worker(&mut read_pending, "read").await);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(reap_pending_worker(&mut read_pending, "read").await);
     }
     #[test]
     fn recoverable_stage_restart_keeps_press_boundary() {

@@ -1,0 +1,7 @@
+[package]
+name="exp122"
+version="0.1.0"
+edition="2021"
+[dependencies]
+xa11y="0.17.2"
+axuielement="0.11.0"

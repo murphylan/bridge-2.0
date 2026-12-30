@@ -22,6 +22,38 @@ pub const FAILED_LIMIT: u32 = 3;
 /// 0115: bounded cross-patrol recovery attempts; then Parked
 /// retaining proof (ack/release head), never an infinite loop.
 pub const RECOVERY_LIMIT: u32 = 3;
+/// 0115 gate exception: minimized GPT makes patrol reads fail,
+/// snapshot invalid/fresh=false forever, and force-restore lives
+/// inside Sender downstream of the fresh gate (circular deadlock).
+/// After the snapshot has been invalid this long, allow ONE
+/// rate-limited Sender entry with retained last-valid turns;
+/// Sender force-restores and its own busy/session/draft checks
+/// decide. Never for recovery/proof states, never Muse.
+pub const GATE_EXCEPTION_INVALID_MS: u64 = 15_000;
+pub const GATE_EXCEPTION_BACKOFF_MS: u64 = 30_000;
+/// 3.12B: head blocked at least this long (cross-patrol) before
+/// a recovery batch may form; normal queueing never merges.
+pub const BATCH_BLOCKED_MS: u64 = 10_000;
+pub const BATCH_MAX_BYTES: usize = 32_000;
+fn gate_exception_due(target:&str, fresh:bool, turns:usize,
+    observed_at_ms:u64, last_attempt_ms:u64, now:u64) -> bool {
+    target=="gpt" && !fresh && turns>0 && observed_at_ms>0
+        && now.saturating_sub(observed_at_ms)>=GATE_EXCEPTION_INVALID_MS
+        && now.saturating_sub(last_attempt_ms)>=GATE_EXCEPTION_BACKOFF_MS
+}
+/// 3.12B merged body: explicit boundaries, originals verbatim,
+/// stream order, duplicates retained. Pure for tests.
+fn merge_batch_body(target:&str, members:&[(u64,String)]) -> String {
+    let mut out=format!("[Bridge backlog batch {target}:{}-{} count={}]\n",
+        members.first().map(|m|m.0).unwrap_or(0),
+        members.last().map(|m|m.0).unwrap_or(0), members.len());
+    for (seq,body) in members {
+        out.push_str(&format!("--- seq={seq} ---\n{body}\n"));
+    }
+    out
+}
+fn batch_id(target:&str)->String{format!("batch:{target}")}
+
 #[derive(Clone, Debug, PartialEq)]
 enum State {
     Attempting {
@@ -87,6 +119,22 @@ enum State {
     ClearIntent {
         stream: String,
         created: String,
+    },
+    /// 3.12B recovery batch, stored under id `batch:<target>`.
+    /// stage: sending|unknown|acking|failed_wait. Members are
+    /// (seq,fingerprint) in stream order; cursor = next member
+    /// to ACK. Persisted before the single merged submit;
+    /// Delivered (acking) persisted before any member ACK.
+    /// Restart/unknown: reconcile only, never resend or split.
+    Batch {
+        created: String,
+        cutoff: u64,
+        members: Vec<(u64,String)>,
+        merged_fingerprint: String,
+        before: Vec<Turn>,
+        stage: String,
+        cursor: usize,
+        started_ms: u64,
     },
 }
 #[derive(Debug, PartialEq)]
@@ -245,6 +293,13 @@ fn encode(state: &State) -> String {
             "reason":reason,"attempts":attempts}),
         State::ClearIntent { stream, created } => serde_json::json!({
             "v":2,"state":"clear_intent","stream":stream,"created":created}),
+        State::Batch { created, cutoff, members, merged_fingerprint,
+                       before, stage, cursor, started_ms } =>
+            serde_json::json!({"v":2,"state":"batch","created":created,
+            "cutoff":cutoff,"members":members,
+            "merged_fingerprint":merged_fingerprint,
+            "before":pairs(before),"stage":stage,"cursor":cursor,
+            "started_ms":started_ms}),
     };
     v.to_string()
 }
@@ -378,6 +433,16 @@ fn decode(value: &str, now: u64) -> Option<State> {
             stream: v["stream"].as_str()?.into(),
             created: v["created"].as_str()?.into(),
         }),
+        "batch" => Some(State::Batch {
+            created: v["created"].as_str()?.into(),
+            cutoff: v["cutoff"].as_u64()?,
+            members: serde_json::from_value(v["members"].clone()).ok()?,
+            merged_fingerprint: v["merged_fingerprint"].as_str()?.into(),
+            before: before()?,
+            stage: v["stage"].as_str()?.into(),
+            cursor: v["cursor"].as_u64()? as usize,
+            started_ms: v["started_ms"].as_u64().unwrap_or(now),
+        }),
         _ => None,
     }
 }
@@ -390,6 +455,7 @@ fn observation_state(state: &State) -> &'static str {
         State::Recoverable { .. } => "recoverable",
         State::Delivered => "delivered",
         State::ClearIntent { .. } => "clear_intent",
+        State::Batch { .. } => "batch",
     }
 }
 fn observe_delivery(id: &str, state: &str, reason: Option<&str>) {
@@ -424,6 +490,10 @@ pub struct Runtime {
     /// task API); None = task eligibility unavailable, reply
     /// nudge and all other modules unaffected.
     factory: Mutex<Option<crate::factory::Factory>>,
+    /// 0115: last gate-exception Sender entry per target.
+    gate_exception_last: Mutex<HashMap<String,u64>>,
+    /// 3.12B: (head_seq, since_ms) actually blocked per target.
+    blocked_head: Mutex<HashMap<String,(u64,u64)>>,
 }
 impl Runtime {
     pub fn new() -> Self {
@@ -497,6 +567,8 @@ impl Runtime {
             awaiting_reply: Mutex::new(None),
             last_nudge_ms: Mutex::new(HashMap::new()),
             factory: Mutex::new(None),
+            gate_exception_last: Mutex::new(HashMap::new()),
+            blocked_head: Mutex::new(HashMap::new()),
         }
     }
     fn proof_file(&self, id: &str) -> PathBuf {
@@ -1468,6 +1540,97 @@ impl Runtime {
     pub fn from_state_file(state_file: std::path::PathBuf) -> Self {
         Self::load(state_file)
     }
+    fn note_blocked(&self,target:&str,seq:u64){
+        let mut m=self.blocked_head.lock().unwrap();
+        let e=m.entry(target.to_string()).or_insert((seq,now_ms()));
+        if e.0!=seq { *e=(seq,now_ms()); }
+    }
+    fn blocked_due(&self,target:&str,seq:u64)->bool{
+        self.blocked_head.lock().unwrap().get(target)
+            .is_some_and(|(s,since)| *s==seq
+                && now_ms().saturating_sub(*since)>=BATCH_BLOCKED_MS)
+    }
+    fn clear_blocked(&self,target:&str){
+        self.blocked_head.lock().unwrap().remove(target);
+    }
+    /// 3.12B batch head handling. Some(result) = batch owns the
+    /// head this patrol; never resends, never splits, ACKs in
+    /// member order only after persisted Delivered (acking).
+    async fn deliver_batch_head(&self,target:&str,seq:u64,body:&str,
+        msg:&async_nats::jetstream::Message,
+        snapshot:&Arc<Mutex<Snapshot>>,heartbeat_ms:u64)
+        -> Option<DeliverResult> {
+        let bid=batch_id(target);
+        let Some(State::Batch{created,cutoff,members,
+            merged_fingerprint,before,stage,cursor,started_ms})
+            =self.state_of(&bid) else { return None; };
+        if stage=="acking" {
+            let Some((mseq,mfp))=members.get(cursor) else {
+                self.commit(&bid,None); self.clear_blocked(target);
+                return Some(DeliverResult::Done);
+            };
+            if seq!=*mseq || body_fingerprint(body)!=*mfp {
+                // Crash after ACK before cursor persist: FIFO
+                // delivery of a later member proves prior ACKs.
+                if let Some(pos)=members.iter().position(|(s2,f2)|
+                    *s2==seq && *f2==body_fingerprint(body)) {
+                    if pos>cursor && self.commit(&bid,Some(State::Batch{
+                        created:created.clone(),cutoff,
+                        members:members.clone(),
+                        merged_fingerprint:merged_fingerprint.clone(),
+                        before:before.clone(),stage:stage.clone(),
+                        cursor:pos,started_ms})) {
+                        return Some(DeliverResult::Waiting);
+                    }
+                }
+                eprintln!("deliver {target} seq={seq} outcome Waiting reason=batch_ack_mismatch expect={mseq} cursor={cursor}");
+                return Some(DeliverResult::Waiting);
+            }
+            if !Self::ack(msg,target,&format!("{target}:{seq}")).await {
+                return Some(DeliverResult::Waiting);
+            }
+            let next=cursor+1;
+            if next>=members.len() {
+                if !self.commit(&bid,None){
+                    return Some(DeliverResult::Error("persist_batch_done".into()));
+                }
+                self.clear_blocked(target);
+                eprintln!("deliver {target} batch ack complete members={}",members.len());
+            } else if !self.commit(&bid,Some(State::Batch{
+                created,cutoff,members,merged_fingerprint,before,
+                stage,cursor:next,started_ms})) {
+                return Some(DeliverResult::Error("persist_batch_cursor".into()));
+            }
+            return Some(DeliverResult::Done);
+        }
+        // sending/unknown/failed_wait: reconcile only. Merged
+        // body is reconstructed from peeked members is NOT done
+        // here; confirmation needs the exact merged text, so a
+        // fresh snapshot echo of the batch header+members is
+        // checked via fingerprint-bound proof file stage.
+        let proof=read_proof_file(&self.proof_file(&bid),&bid,
+            Some(&merged_fingerprint));
+        let snap=snapshot.lock().unwrap().clone();
+        let now=now_ms();
+        let echoed=snap.fresh(now,heartbeat_ms) && snap.turns.iter()
+            .any(|t|t.role=="user"
+                && body_fingerprint(&t.text)==merged_fingerprint);
+        let _=before;
+        if echoed {
+            if !self.commit(&bid,Some(State::Batch{created,cutoff,
+                members,merged_fingerprint,before:vec![],
+                stage:"acking".into(),cursor:0,started_ms})) {
+                return Some(DeliverResult::Error("persist_batch_delivered".into()));
+            }
+            self.note_delivered(target);
+            eprintln!("deliver {target} batch outcome Delivered reconciled");
+            return Some(DeliverResult::Waiting);
+        }
+        eprintln!("deliver {target} seq={seq} outcome Waiting reason=batch_unconfirmed stage={stage} proof={} age_ms={}",
+            proof.as_ref().map(|p|p.stage.as_str()).unwrap_or("none"),
+            now.saturating_sub(started_ms));
+        Some(DeliverResult::Waiting)
+    }
     pub async fn deliver_one(
         &self,
         ch: &Channel,
@@ -1531,6 +1694,9 @@ impl Runtime {
         // Protected decision captured under the fetch gate; a clear
         // resolving this marker cannot interleave before this point.
         drop(fetch_guard);
+        // 3.12B: an existing batch owns this direction's head.
+        if let Some(r)=self.deliver_batch_head(target,seq,&body,&msg,
+            snapshot,heartbeat_ms).await { return r; }
         match state {
             Some(State::Delivered) => {
                 // Terminal redelivery:补 ACK only, never resend.
@@ -1765,6 +1931,61 @@ impl Runtime {
                             })) { return DeliverResult::Error("persist_probe".into()); }
                             eprintln!("deliver {target} seq={seq} outcome Waiting reason=foreign_draft_probe probes={probes}");
                             return DeliverResult::Waiting;
+                        }
+                    }
+                }
+                // 3.12B: only a head actually blocked cross-patrol,
+                // now fresh again, with >=2 same-direction pending,
+                // forms a batch. Normal queueing never merges;
+                // recovery/proof/foreign heads never batch.
+                if target=="gpt" && self.blocked_due(target,seq)
+                    && matches!(&existing,None)
+                {
+                    let snap=snapshot.lock().unwrap().clone();
+                    if snap.fresh(now_ms(),heartbeat_ms) {
+                        if let Some((created,cutoff,members))=
+                            ch.peek_backlog(target,seq).await {
+                            if members.len()>=2
+                                && members[0].1==body {
+                                let merged=merge_batch_body(target,&members);
+                                if merged.len()>BATCH_MAX_BYTES {
+                                    eprintln!("deliver {target} seq={seq} outcome Waiting reason=batch_over_limit bytes={} members={}",merged.len(),members.len());
+                                    return DeliverResult::Waiting;
+                                }
+                                let bid=batch_id(target);
+                                let mf=body_fingerprint(&merged);
+                                let mem:Vec<(u64,String)>=members.iter()
+                                    .map(|(s2,b2)|(*s2,body_fingerprint(b2))).collect();
+                                let started=now_ms();
+                                if !self.commit(&bid,Some(State::Batch{
+                                    created:created.clone(),cutoff,
+                                    members:mem.clone(),
+                                    merged_fingerprint:mf.clone(),
+                                    before:snap.turns.clone(),
+                                    stage:"sending".into(),cursor:0,
+                                    started_ms:started})) {
+                                    return DeliverResult::Error("persist_batch".into());
+                                }
+                                eprintln!("deliver {target} batch submit members={} cutoff={cutoff} bytes={}",members.len(),merged.len());
+                                let outcome=self.send_bounded(&bid,target,
+                                    &merged,&snap.turns,gpt,muse,None).await;
+                                let stage=match &outcome {
+                                    Some(SendOutcome::Delivered(_))=>"acking",
+                                    Some(SendOutcome::Failed(_))=>"failed_wait",
+                                    _=>"unknown",
+                                };
+                                if !self.commit(&bid,Some(State::Batch{
+                                    created,cutoff,members:mem,
+                                    merged_fingerprint:mf,before:vec![],
+                                    stage:stage.into(),cursor:0,
+                                    started_ms:started})) {
+                                    return DeliverResult::Error("persist_batch_stage".into());
+                                }
+                                if stage=="acking" { self.note_delivered(target); }
+                                eprintln!("deliver {target} batch outcome stage={stage}");
+                                return DeliverResult::Waiting;
+                            }
+                            self.clear_blocked(target);
                         }
                     }
                 }
@@ -2054,15 +2275,31 @@ impl Runtime {
                     }
                     before.clone()
                 } else {
-                    let snap = snapshot.lock().unwrap();
+                    let snap = snapshot.lock().unwrap().clone();
                     let now = now_ms();
-                    if !snap.fresh(now, heartbeat_ms)
-                    {
-                        eprintln!("deliver {target} seq={seq} outcome Waiting reason=fresh_stable_gate valid={} fresh={} stable_ms={} turns={}",
-                            snap.valid, snap.fresh(now, heartbeat_ms), now.saturating_sub(snap.last_changed_at_ms), snap.turns.len());
-                        return DeliverResult::Waiting;
-                    }
-                    snap.turns.clone()
+                    if !snap.fresh(now, heartbeat_ms) {
+                        self.note_blocked(target,seq);
+                        // 0115 gate exception (see const): one
+                        // rate-limited Sender entry; Sender
+                        // force-restores, rescans, and refuses
+                        // busy/foreign/session mismatch itself.
+                        let last=*self.gate_exception_last.lock()
+                            .unwrap().get(target).unwrap_or(&0);
+                        if gate_exception_due(target,false,
+                            snap.turns.len(),snap.observed_at_ms,
+                            last,now) {
+                            self.gate_exception_last.lock().unwrap()
+                                .insert(target.to_string(),now);
+                            eprintln!("deliver {target} seq={seq} gate_exception sender_entry invalid_age_ms={} turns={}",
+                                now.saturating_sub(snap.observed_at_ms),
+                                snap.turns.len());
+                            snap.turns.clone()
+                        } else {
+                            eprintln!("deliver {target} seq={seq} outcome Waiting reason=fresh_stable_gate valid={} fresh={} stable_ms={} turns={}",
+                                snap.valid, snap.fresh(now, heartbeat_ms), now.saturating_sub(snap.last_changed_at_ms), snap.turns.len());
+                            return DeliverResult::Waiting;
+                        }
+                    } else { snap.turns.clone() }
                 };
                 let started_ms = now_ms();
                 let attempt_session = recover_proof.as_ref().map(|p| p.session.clone());
@@ -3006,6 +3243,31 @@ mod tests {
         assert!(!bad.commit("gpt:7", Some(parked(true))));
         assert!(bad.state_of("gpt:7").is_none());
         let _ = std::fs::remove_file(&file);
+    }
+    #[test]
+    fn gate_exception_and_batch_merge() {
+        // Minimized invalid snapshot: due only after 15s, GPT
+        // only, retained turns required, 30s backoff.
+        assert!(!gate_exception_due("gpt",false,3,90_000,0,104_999));
+        assert!(gate_exception_due("gpt",false,3,90_000,0,105_000));
+        assert!(!gate_exception_due("gpt",false,3,90_000,90_000,105_000));
+        assert!(!gate_exception_due("muse",false,3,1_000,0,99_000));
+        assert!(!gate_exception_due("gpt",true,3,1_000,0,99_000));
+        assert!(!gate_exception_due("gpt",false,0,1_000,0,99_000));
+        // Batch merge: order, boundaries, duplicates retained.
+        let m=vec![(183,"a".to_string()),(185,"a".to_string()),
+                   (190,"b".to_string())];
+        let merged=merge_batch_body("gpt",&m);
+        assert!(merged.starts_with("[Bridge backlog batch gpt:183-190 count=3]"));
+        assert_eq!(merged.matches("--- seq=").count(),3);
+        assert!(merged.find("seq=183").unwrap()
+            <merged.find("seq=185").unwrap());
+        // Batch state round-trips (restart: ack cursor kept).
+        let st=State::Batch{created:"c".into(),cutoff:190,
+            members:vec![(183,"f1".into()),(185,"f2".into())],
+            merged_fingerprint:"mf".into(),before:vec![],
+            stage:"acking".into(),cursor:1,started_ms:7};
+        assert_eq!(decode(&encode(&st),9),Some(st));
     }
     #[test]
     fn pending_read_hard_timeout() {

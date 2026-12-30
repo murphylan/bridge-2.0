@@ -366,6 +366,51 @@ impl Channel {
         .await
         .map_err(|_| "consumer timeout")?
     }
+    /// 3.12B read-only backlog peek: freeze cutoff=last_sequence,
+    /// walk raw messages from head_seq, collect same-subject
+    /// (seq,body) in stream order. Never consumes or ACKs.
+    /// None on any identity/config/ack-floor/decode ambiguity:
+    /// caller must not batch, split, truncate or clear.
+    pub async fn peek_backlog(&self,target:&str,head_seq:u64)
+        -> Option<(String,u64,Vec<(u64,String)>)> {
+        let deadline=Instant::now()+NET_LIMIT;
+        let mut stream=bounded(deadline,self.js.get_stream(&self.stream_name)).await?.ok()?;
+        let info=bounded(deadline,stream.info()).await?.ok()?;
+        if info.config.name!=self.stream_name { return None; }
+        let created=info.created.unix_timestamp_nanos().to_string();
+        let cutoff=info.state.last_sequence;
+        if head_seq>cutoff { return None; }
+        let ci=bounded(deadline,stream.consumer_info(
+            &format!("{target}-durable"))).await?.ok()?;
+        if ci.config.max_ack_pending!=MAX_ACK_PENDING
+            || ci.config.filter_subject!=format!("agent.{target}")
+            || ci.delivered.stream_sequence<head_seq { return None; }
+        let subject=format!("agent.{target}");
+        let mut out=Vec::new(); let mut seq=head_seq;
+        while seq<=cutoff {
+            if seq-head_seq>10_000 { return None; }
+            match bounded(deadline,stream.get_raw_message(seq)).await {
+                Some(Ok(raw))=>{
+                    if raw.sequence!=seq { return None; }
+                    if raw.subject.as_str()==subject {
+                        out.push((seq,String::from_utf8(
+                            raw.payload.to_vec()).ok()?));
+                    }
+                }
+                Some(Err(e)) if matches!(e.kind(),
+                    RawMessageErrorKind::NoMessageFound)=>{}
+                _=>return None,
+            }
+            seq=seq.checked_add(1)?;
+        }
+        if out.first().map(|m|m.0)!=Some(head_seq) { return None; }
+        // Stream generation must not change during the walk.
+        let info2=bounded(deadline,stream.info()).await?.ok()?;
+        if info2.created.unix_timestamp_nanos().to_string()!=created {
+            return None;
+        }
+        Some((created,cutoff,out))
+    }
     /// Actual backlog counts; None means the query itself failed.
     pub async fn consumer_info(&self, target: &str) -> Option<(u64, u64)> {
         let info = tokio::time::timeout(NET_LIMIT, async {

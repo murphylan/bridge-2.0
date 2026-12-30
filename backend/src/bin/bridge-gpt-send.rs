@@ -32,6 +32,11 @@ trait AxBackend {
     /// force_restore; never steals focus from a third app the user
     /// switched to meanwhile.
     fn restore_state(&mut self, guard: Self::RestoreGuard);
+    /// Pending SIGTERM/SIGINT recorded by the flag-only handler
+    /// (0 = none). Polled in normal context; on Some the caller
+    /// restores via restore_state, then exits 128+sig. Handler
+    /// itself never touches AX/Cocoa/logging.
+    fn signal_exit(&self) -> i32 { 0 }
     /// True iff the snapshot is the very window force_restore
     /// activated (window identity may change under the user).
     fn restore_window_matches(&self, guard: &Self::RestoreGuard,
@@ -191,6 +196,9 @@ fn async_maybe(proof_file: Option<&Path>, session: &str,
 }
 struct Sender<B> { backend: B, pause: PathBuf }
 impl<B: AxBackend> Sender<B> {
+    fn signal_err(&self) -> Option<i32> {
+        match self.backend.signal_exit() { 0 => None, sig => Some(128 + sig) }
+    }
     /// 0115 (8137092198) exhausted-retry disposal: clear ONLY a draft proven
     /// ours by persisted proof (session+id+fingerprint) with fresh
     /// scan evidence: exact draft, history ends with before, echo
@@ -207,13 +215,21 @@ impl<B: AxBackend> Sender<B> {
         // from a stale minimized AX tree; restore on every exit.
         let guard = match self.backend.force_restore() {
             Ok(g) => g,
-            Err(code) => { log_refuse(7, message_id, "force_restore"); return Err(code); }
+            // ax.m already rolled back if signal hit during pump.
+            Err(code) => return Err(self.signal_err().unwrap_or(code)),
         };
+        if let Some(code) = self.signal_err() {
+            self.backend.restore_state(guard);
+            return Err(code);
+        }
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.clear_own_draft_body(message, before, message_id, recover, &guard)
         }));
         self.backend.restore_state(guard);
-        match result { Ok(r) => r, Err(e) => std::panic::resume_unwind(e) }
+        match result {
+            Ok(r) => match self.signal_err() { Some(code) => Err(code), None => r },
+            Err(e) => std::panic::resume_unwind(e),
+        }
     }
     fn clear_own_draft_body(&mut self, message: &str, before: &[Row],
                        message_id: &str, recover: Option<&ProofIn>,
@@ -255,6 +271,7 @@ impl<B: AxBackend> Sender<B> {
             return Err(draft_blocked("window_changed"));
         }
         if !self.pause.is_file() { return Err(17); }
+        if let Some(code) = self.signal_err() { return Err(code); }
         if !self.backend.set_value(&initial.handle, "") { return Err(16); }
         let next = self.backend.scan().map_err(|_| 16)?;
         let n = &next.data;
@@ -280,11 +297,11 @@ impl<B: AxBackend> Sender<B> {
     /// (record state, unminimize+raise+activate, AX refresh) ->
     /// body rescans fresh, judges draft ownership, writes, exact
     /// readback, ONE press, echo confirm -> restore_state on every
-    /// outcome incl. early return, timeout and panic. Parent-kill:
-    /// native guard is armed in ax.m BEFORE first mutation for
-    /// SIGTERM/SIGINT (incl. during pump); parent terminate_worker
-    /// TERMs the group with grace, KILL only as last resort, so a
-    /// direct SIGKILL no longer bypasses restore.
+    /// outcome incl. early return, timeout and panic. Signals:
+    /// ONE flag-only handler (ax.m, installed before mutation);
+    /// normal-context polls (pump, loops, pre-write/pre-press,
+    /// wrapper exit) restore via restore_state then exit 128+sig.
+    /// Parent terminate_worker TERMs with grace, KILL last resort.
     fn send_inner_proof(&mut self, message: &str, before: &[Row],
                         message_id: &str, recover: Option<&ProofIn>,
                         proof_file: Option<&Path>)
@@ -297,19 +314,29 @@ impl<B: AxBackend> Sender<B> {
         let guard = match self.backend.force_restore() {
             Ok(g) => g,
             Err(code) => {
+                // Signal during pump: ax.m rolled back already.
+                if let Some(sig_code) = self.signal_err() { return Err(sig_code); }
                 log_refuse(7, message_id, "force_restore");
                 eprintln!("sender force_restore_failed code={code} message_id={message_id}");
                 return Err(code);
             }
         };
         eprintln!("sender force_restore_ok message_id={message_id}");
+        if let Some(code) = self.signal_err() {
+            self.backend.restore_state(guard);
+            eprintln!("sender restore_state_done message_id={message_id}");
+            return Err(code);
+        }
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.send_inner_proof_body(message, before, message_id, recover, proof_file, &guard)
         }));
         self.backend.restore_state(guard);
         eprintln!("sender restore_state_done message_id={message_id}");
         match result {
-            Ok(r) => r,
+            // Signal during body/restore: state already restored
+            // above in normal context; report 128+sig (proof file
+            // already persisted if press may have happened).
+            Ok(r) => match self.signal_err() { Some(code) => Err(code), None => r },
             Err(payload) => std::panic::resume_unwind(payload),
         }
     }
@@ -318,6 +345,7 @@ impl<B: AxBackend> Sender<B> {
                         proof_file: Option<&Path>,
                         guard: &B::RestoreGuard)
                         -> Result<&'static str, i32> {
+        if let Some(code) = self.signal_err() { return Err(code); }
         let total = self.backend.now() + Duration::from_secs(22);
         let initial = self.backend.scan()?;
         // Window identity: the fresh scan must be the window we
@@ -386,6 +414,7 @@ impl<B: AxBackend> Sender<B> {
         let prepress_deadline = std::cmp::min(self.backend.now() + Duration::from_secs(8), total);
         // recover=true: draft already proven ours; NEVER AXValue again.
         let own_write = strip(draft).is_empty() && recover.is_none();
+        if let Some(code) = self.signal_err() { return Err(code); }
         if own_write && !self.backend.set_value(&initial.handle, message) { return Err(postwrite("input_failed")); }
         let mut eligible = recover.is_some(); // exact recover draft proven; own_write until exact readback observed
 
@@ -393,6 +422,7 @@ impl<B: AxBackend> Sender<B> {
             message, &user_texts(&s.rows), true);
         let mut history_changed = false;
         let next = loop {
+            if let Some(code) = self.signal_err() { return Err(code); }
             if !self.pause.is_file() { return Err(postwrite("pause_lost")); }
             let remaining = prepress_deadline.saturating_duration_since(self.backend.now());
             if remaining.is_zero() {
@@ -570,6 +600,7 @@ impl<B: AxBackend> Sender<B> {
             user_texts(&f.rows).iter().map(|t| t.to_string()).collect();
         eprintln!("sender press press_no=1 message_id={message_id} button_label={:?} button_enabled={:?} draft_before={} history_changed={history_changed}",
             f.send_label, f.send_enabled, draft_state(f.draft.as_deref(), message));
+        if let Some(code) = self.signal_err() { return Err(code); }
         let code = self.backend.press(&fresh.handle);
         let pressed = code == 0;
         eprintln!("sender press_result code={code} press_no=1 message_id={message_id}");
@@ -581,6 +612,7 @@ impl<B: AxBackend> Sender<B> {
         let mut fresh_intact_at: Option<Instant> = None;
         let mut postpress_logged = false;
         loop {
+            if let Some(code) = self.signal_err() { return Err(code); }
             if !self.pause.is_file() { return Err(postwrite("pause_lost")); }
             let remaining = echo_deadline.saturating_duration_since(self.backend.now());
             if remaining.is_zero() { break; }
@@ -645,9 +677,7 @@ mod mac{
   fn bridge_ax_force_restore(status:*mut i32)->*mut c_void;
   fn bridge_ax_restore_state(handle:*mut c_void,force_reminimize:i32)->i32;
   fn bridge_ax_refuse_reason(editors:i32,sends:i32,busy:i32,draft_kind:i32,send_enabled:i32)->i32;
-  fn signal(sig:i32,handler:extern "C" fn(i32))->usize;
-  fn atexit(handler:extern "C" fn())->i32;
-  fn _exit(code:i32)->!;
+  fn bridge_ax_signal_exit()->i32;
   fn CFStringCreateWithBytes(a:*const c_void,bytes:*const u8,len:isize,enc:u32,ext:u8)->*const c_void;
   fn CFRelease(v:*const c_void);
   fn AXUIElementSetAttributeValue(e:*mut c_void,attr:*const c_void,val:*const c_void)->i32;
@@ -658,27 +688,15 @@ mod mac{
  struct Cf(*const c_void);
  impl Cf{fn new(s:&str)->Option<Self>{let p=unsafe{CFStringCreateWithBytes(ptr::null(),s.as_ptr(),s.len() as isize,0x08000100,0)};if p.is_null(){None}else{Some(Self(p))}}}
  impl Drop for Cf{fn drop(&mut self){unsafe{CFRelease(self.0)}}}
- // Armed restore handle for parent timeout kill: ax.m arms its
- // own guard before mutation; this Rust guard covers post-return.
- // Parent TERMs with grace before any SIGKILL (gpt_adapter).
- static ARMED: std::sync::atomic::AtomicPtr<c_void> =
-     std::sync::atomic::AtomicPtr::new(ptr::null_mut());
- extern "C" fn restore_on_signal(sig:i32){
-  let p=ARMED.swap(ptr::null_mut(),std::sync::atomic::Ordering::SeqCst);
-  if !p.is_null(){unsafe{bridge_ax_restore_state(p,0);}}
-  unsafe{_exit(128+sig);}
- }
- extern "C" fn restore_on_exit(){
-  let p=ARMED.swap(ptr::null_mut(),std::sync::atomic::Ordering::SeqCst);
-  if !p.is_null(){unsafe{bridge_ax_restore_state(p,0);}}
- }
+ // RestoreHandle Drop is a NORMAL-context backstop only; the
+ // signal handler (ax.m flagSignalExit) only sets a sig_atomic_t.
+ // Unified restore entry: bridge_ax_restore_state, called by
+ // restore_state() below or this Drop, never from signal context.
  pub struct RestoreHandle(*mut c_void);
  impl Drop for RestoreHandle{
   fn drop(&mut self){
    if !self.0.is_null(){
-    // Backstop only: wrapper normally consumes via restore_state.
-    let p=ARMED.swap(ptr::null_mut(),std::sync::atomic::Ordering::SeqCst);
-    if p==self.0{unsafe{bridge_ax_restore_state(self.0,0);}}
+    unsafe{bridge_ax_restore_state(self.0,0);}
     self.0=ptr::null_mut();
    }
   }
@@ -688,19 +706,17 @@ mod mac{
   type Handle=Handle;
   type RestoreGuard=RestoreHandle;
   fn force_restore(&mut self)->Result<RestoreHandle,i32>{
+   // ax.m installs the flag-only handler before first mutation.
    let mut st=24;let p=unsafe{bridge_ax_force_restore(&mut st)};
    if p.is_null(){return Err(st);}
-   ARMED.store(p,std::sync::atomic::Ordering::SeqCst);
-   unsafe{signal(15,restore_on_signal);signal(2,restore_on_signal);atexit(restore_on_exit);}
    Ok(RestoreHandle(p))
   }
   fn restore_state(&mut self,mut guard:RestoreHandle){
-   let p=ARMED.swap(ptr::null_mut(),std::sync::atomic::Ordering::SeqCst);
-   let target=if p.is_null(){guard.0}else{p};
-   guard.0=ptr::null_mut();
+   let target=guard.0;guard.0=ptr::null_mut();
    if !target.is_null(){let rc=unsafe{bridge_ax_restore_state(target,0)};
     eprintln!("sender restore_state rc={rc}");}
   }
+  fn signal_exit(&self)->i32{unsafe{bridge_ax_signal_exit()}}
   fn restore_window_matches(&self,guard:&RestoreHandle,handle:&Handle)->bool{
    // State dict and snapshot dict share pid/window keys (ax.m).
    unsafe{bridge_ax_same_window(guard.0,handle.0)!=0}
@@ -744,14 +760,15 @@ mod tests {
         clock: Instant, sets: usize, presses: usize, press_ok: bool,
         pressed_handles: Vec<u32>,
         events: Vec<&'static str>, force_err: Option<i32>,
-        restore_match: bool,
+        restore_match: bool, sig: i32, sig_on_wait: bool, sig_after_press: bool,
     }
     impl Fake {
         fn new(scans: Vec<Result<Snapshot<u32>, i32>>) -> Self {
             Self { scans: scans.into_iter().map(|s| (Duration::ZERO,s)).collect(),
                 clock: Instant::now(), sets: 0, presses: 0, press_ok: true,
                 pressed_handles: Vec::new(), events: Vec::new(),
-                force_err: None, restore_match: true }
+                force_err: None, restore_match: true, sig: 0,
+                sig_on_wait: false, sig_after_press: false }
         }
     }
     fn row(t: &str) -> Row { Row { role: "user".into(), text: t.into() } }
@@ -768,6 +785,7 @@ mod tests {
             match self.force_err { Some(c) => Err(c), None => Ok(()) }
         }
         fn restore_state(&mut self, _guard: ()) { self.events.push("restore_state"); }
+        fn signal_exit(&self) -> i32 { self.sig }
         fn restore_window_matches(&self, _g: &(), _h: &u32) -> bool { self.restore_match }
         fn scan(&mut self) -> Result<Snapshot<u32>, i32> {
             self.events.push("scan");
@@ -779,9 +797,9 @@ mod tests {
         fn same_window(&self,a:&u32,b:&u32)->bool { a == b || (*a != 2 && *b != 2) }
         fn current_window(&self,_:&u32)->bool { true }
         fn set_value(&mut self,_:&u32,_:&str)->bool { self.events.push("set_value"); self.sets += 1; true }
-        fn press(&mut self,h:&u32)->i32 { self.events.push("press"); self.presses += 1; self.pressed_handles.push(*h); if self.press_ok { 0 } else { -25204 } }
+        fn press(&mut self,h:&u32)->i32 { self.events.push("press"); self.presses += 1; self.pressed_handles.push(*h); if self.sig_after_press { self.sig = 15; } if self.press_ok { 0 } else { -25204 } }
         fn now(&self)->Instant { self.clock }
-        fn wait(&mut self,d:Duration) { self.clock += d; }
+        fn wait(&mut self,d:Duration) { self.clock += d; if self.sig_on_wait { self.sig = 15; } }
     }
     #[test]
     fn g01_recovery_and_timeout() {
@@ -1346,6 +1364,47 @@ mod tests {
         assert_eq!(s.clear_own_draft("msg",&before,"gpt:7",Some(&proof)),Err(34));
         assert_eq!(s.backend.events,vec!["force_restore","scan","restore_state"]);
         assert_eq!((s.backend.sets,s.backend.presses),(0,0));
+    }
+    #[test]
+    fn signal_flag_restores_in_normal_context() {
+        // Handler only sets a flag (ax.m); every case below must
+        // restore via restore_state in normal context, exit 143.
+        let p = Pause::new();
+        let before = vec![row("hi")];
+        let after = vec![row("hi"), row("msg")];
+        // Signal during force_restore pump, handle returned:
+        // restore immediately, zero scan/write/press.
+        let mut f = Fake::new(vec![Ok(data("",before.clone()))]); f.sig = 15;
+        let mut s = Sender{backend:f,pause:p.0.clone()};
+        assert_eq!(s.send_message("msg",&before),Err(143));
+        assert_eq!(s.backend.events,vec!["force_restore","restore_state"]);
+        assert_eq!((s.backend.sets,s.backend.presses),(0,0));
+        // Signal during pump, ax.m rolled back + NULL handle:
+        // 143, no scan, no double restore.
+        let mut f = Fake::new(vec![Ok(data("",before.clone()))]);
+        f.sig = 15; f.force_err = Some(24);
+        let mut s = Sender{backend:f,pause:p.0.clone()};
+        assert_eq!(s.send_message("msg",&before),Err(143));
+        assert_eq!(s.backend.events,vec!["force_restore"]);
+        // Signal during prepress wait (parent timeout): abort
+        // before press, restore runs, single write already done.
+        let mut f = Fake::new(vec![Ok(data("",before.clone())),
+            Ok(data("msg",before.clone()))]);
+        f.sig_on_wait = true;
+        let mut s = Sender{backend:f,pause:p.0.clone()};
+        assert_eq!(s.send_message("msg",&before),Err(143));
+        assert_eq!((s.backend.sets,s.backend.presses),(1,0));
+        assert_eq!(s.backend.events.last(),Some(&"restore_state"));
+        // Signal just after the single press: no fabricated
+        // delivery, restore runs, exactly one press.
+        let mut f = Fake::new(vec![Ok(data("",before.clone())),
+            Ok(data("msg",before.clone())), Ok(data("msg",before.clone())),
+            Ok(data("",after.clone()))]);
+        f.sig_after_press = true;
+        let mut s = Sender{backend:f,pause:p.0.clone()};
+        assert_eq!(s.send_message("msg",&before),Err(143));
+        assert_eq!(s.backend.presses,1);
+        assert_eq!(s.backend.events.last(),Some(&"restore_state"));
     }
     #[test]
     fn fr3_refuse_reason_classification() {

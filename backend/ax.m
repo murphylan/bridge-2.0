@@ -406,8 +406,18 @@ static int guard(NSArray *before, NSArray *rows, BOOL probe) {
 // Restore original window+focus on EVERY outcome via bridge_ax_restore_state.
 static AXObserverRef gObs; static int gNotes;
 static void onNotify(AXObserverRef o,AXUIElementRef e,CFStringRef n,void *c){gNotes++;}
+// Async-signal safety (PR91 re-review): the handler ONLY records
+// the first signal in a sig_atomic_t. No AX/Cocoa/logging/_exit in
+// signal context. Normal-context code polls bridge_ax_signal_exit()
+// (pump, force_restore steps, Rust sender loops) and then runs the
+// ONE unified restore entry (bridge_ax_restore_state / rollback)
+// before exiting 128+sig. SIGKILL remains uncatchable; parent
+// terminate_worker TERMs with grace first, KILL only last resort.
+static volatile sig_atomic_t gSignalExit;
+static void flagSignalExit(int sig){ if(!gSignalExit)gSignalExit=sig; }
+int bridge_ax_signal_exit(void){ return (int)gSignalExit; }
 static void pump(double sec){NSDate *end=[NSDate dateWithTimeIntervalSinceNow:sec];
- while(end.timeIntervalSinceNow>0){CFRunLoopRunInMode(kCFRunLoopDefaultMode,0.05,false);usleep(50000);}}
+ while(end.timeIntervalSinceNow>0&&!gSignalExit){CFRunLoopRunInMode(kCFRunLoopDefaultMode,0.05,false);usleep(50000);}}
 // refuse reasons (FR3 subdivision): 0 ok 1 busy 2 draft_other 3 draft_unreadable
 // 4 editors_ne_1 5 sends_ne_1 6 send_disabled 7 window_lost 8 session_mismatch
 int bridge_ax_refuse_reason(int editors,int sends,int busy,int draftKind,int sendEnabled){
@@ -515,17 +525,10 @@ static BOOL chatWindowOnScreen(pid_t pid){
  if(list)CFRelease(list);
  return found;
 }
-// Armed-before-mutation state: SIGTERM/SIGINT during the 1.5s pump
-// (before Rust even receives the handle) must still roll back.
-// SIGKILL cannot be caught anywhere; parent must TERM+grace first
-// (gpt_adapter terminate_worker), KILL only as last resort.
-static void *gArmedState;
-int bridge_ax_restore_state(void *handle,int forceReminimize);
-static void restoreOnSignal(int sig){
- void *h=gArmedState; gArmedState=NULL;
- if(h)bridge_ax_restore_state(h,0);
- _exit(128+sig);
-}
+// Signal flag is installed BEFORE first mutation (below) so a
+// SIGTERM/SIGINT during the 1.5s pump is recorded; pump aborts
+// early and force_restore rolls back in normal context, then the
+// Rust caller exits 128+sig. No armed-state duplicate mechanism:
 // Rollback a partially-applied force-restore: re-minimize the ORIGINAL
 // window iff it was minimized/not visible, refocus original app only
 // if ChatGPT is still frontmost (never steal from a third app).
@@ -571,24 +574,27 @@ void *bridge_ax_force_restore(int *status){
    @"was_minimized":@(wasMin),@"was_visible":@(wasVisible),
    @"front_pid":@(frontPid)};
   void *handle=(__bridge_retained void *)state;
-  gArmedState=handle;
-  signal(SIGTERM,restoreOnSignal); signal(SIGINT,restoreOnSignal);
+  signal(SIGTERM,flagSignalExit); signal(SIGINT,flagSignalExit);
   // Ignore flag: always force restore (flag observed lying, FR series).
   // Every failure after this point rolls back before returning NULL.
   int rc=AXUIElementSetAttributeValue(AX(origWin),kAXMinimizedAttribute,kCFBooleanFalse);
   if(rc!=kAXErrorSuccess){
    fprintf(stderr,"sender force_restore unminimize=%d was_minimized=%d was_visible=%d\n",rc,wasMin,wasVisible);
-   gArmedState=NULL; rollbackRestore(origWin,wasMin,wasVisible,chat.processIdentifier,frontPid,"unminimize_failed");
+   rollbackRestore(origWin,wasMin,wasVisible,chat.processIdentifier,frontPid,"unminimize_failed");
    CFRelease(handle); *status=24; return NULL;
   }
   int raiseRc=AXUIElementPerformAction(AX(origWin),kAXRaiseAction);
   BOOL act=[chat activateWithOptions:0];
   fprintf(stderr,"sender force_restore unminimize=%d raise=%d activate=%d was_minimized=%d was_visible=%d notes=%d\n",rc,raiseRc,act,wasMin,wasVisible,gNotes);
   if(raiseRc!=kAXErrorSuccess||!act){
-   gArmedState=NULL; rollbackRestore(origWin,wasMin,wasVisible,chat.processIdentifier,frontPid,"raise_activate_failed");
+   rollbackRestore(origWin,wasMin,wasVisible,chat.processIdentifier,frontPid,"raise_activate_failed");
    CFRelease(handle); *status=24; return NULL;
   }
   pump(1.5);
+  if(gSignalExit){ // TERM/INT during pump: rollback here, normal context
+   rollbackRestore(origWin,wasMin,wasVisible,chat.processIdentifier,frontPid,"signal_exit");
+   CFRelease(handle); *status=24; return NULL;
+  }
   // Reacquire fresh app/window for AX refresh, but bind identity:
   // reacquired must be the original window, never a substitute.
   id app2=CFBridgingRelease(AXUIElementCreateApplication(chat.processIdentifier));
@@ -596,22 +602,21 @@ void *bridge_ax_force_restore(int *status){
   (void)attr(app2,@"AXFocusedUIElement"); (void)attr(app2,@"AXMainWindow");
   id win2=window(app2);
   if(!win2||![win2 isEqual:origWin]){
-   gArmedState=NULL; rollbackRestore(origWin,wasMin,wasVisible,chat.processIdentifier,frontPid,win2?"window_identity_changed":"window_lost_after_restore");
+   rollbackRestore(origWin,wasMin,wasVisible,chat.processIdentifier,frontPid,win2?"window_identity_changed":"window_lost_after_restore");
    CFRelease(handle); *status=win2?23:11; return NULL;
   }
-  *status=0; return handle; // still armed until restore_state
+  *status=0; return handle; // Rust polls signal flag, restores via bridge_ax_restore_state
  }
 }
 // Restore original window state + focus. Call on success/failure/timeout.
 // Only re-minimize if it was minimized OR flag was lying but user had it
 // minimized: caller passes forceReminimize when original state unknown-min.
 // Avoid disturbing user: if frontmost changed to a third app during send,
-// do not steal focus back. Disarms the signal guard first (idempotent
-// with Rust ARMED swap: whichever path runs first owns the handle).
+// do not steal focus back. THE unified restore entry: normal context
+// only (wrapper exit, Drop backstop, post-signal-flag check).
 int bridge_ax_restore_state(void *handle,int forceReminimize){
  @autoreleasepool{
   if(!handle)return 0;
-  if(gArmedState==handle)gArmedState=NULL;
   NSDictionary *s=(__bridge NSDictionary *)handle;
   int rc=0;
   if([s[@"was_minimized"] boolValue]||![s[@"was_visible"] boolValue]||forceReminimize)

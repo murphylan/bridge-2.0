@@ -19,9 +19,10 @@ static NSString *configuredBundle(void) {
 }
 static id window(id app) {
     NSArray *wins=attr(app,@"AXWindows");
+    if(wins.count==1) return wins.firstObject;
     id w=attr(app,@"AXFocusedWindow");
     if(w && [wins containsObject:w]) return w;
-    return wins.count==1?wins.firstObject:nil;
+    return nil;
 }
 static NSMutableArray *turns;
 static id editor, sendButton;

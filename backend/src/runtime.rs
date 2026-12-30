@@ -1,7 +1,7 @@
 use crate::channel::{Channel, FETCH_BUSY};
 use crate::gpt_adapter::{body_fingerprint, confirm_delivery, merge_latest_stage, read_proof_file, reconcile_confirm, reconcile_confirm_maybe, verify_reconcile_credential, ClearOutcome, GptAdapter, RecoverProof, SendOutcome, Turn};
 use crate::heartbeat::{Heartbeat, Tick};
-use crate::muse_adapter::MuseAdapter;
+use crate::muse_adapter::{MuseAdapter, WATCH_TIMEOUT_SECS};
 use crate::patrol::{now_ms, Agent, Patrol, Snapshot};
 use std::collections::HashMap;
 use std::io::Write;
@@ -849,7 +849,6 @@ impl Runtime {
                         ok = next_tick(&mut rx) => if !ok { break; }
                     }
                     done += 1;
-                    let cycle_start = std::time::Instant::now();
                     if agent == Agent::Muse {
                         // Old state unusable from before this cycle's
                         // history read until the new watch sample.
@@ -931,12 +930,14 @@ impl Runtime {
                     let source_session = if agent == Agent::Muse { Some(muse.session_id.as_str()) } else { None };
                     let capture = patrol.tick_source(agent, source_session, read, &ch, &snap).await;
                     if agent == Agent::Muse && read_ok {
-                        // Finite watch sample after history publish,
-                        // sharing this cycle's 5s budget with history:
-                        // no cross-cycle overlap, forwarding first.
-                        // Until it lands the old state is unusable.
-                        let remaining = Duration::from_secs(5)
-                            .saturating_sub(cycle_start.elapsed());
+                        // Finite watch sample after history publish.
+                        // History and watch are independent: each
+                        // has its own fixed timeout and neither
+                        // deducts from the other (no shared cycle
+                        // budget, no remaining-time calculation).
+                        // Forwarding first; no cross-cycle watch
+                        // overlap. Until it lands the old state
+                        // is unusable.
                         if pending_watch.as_ref().is_some_and(|(h, started)| {
                             h.is_finished()
                                 || pending_read_expired(
@@ -952,21 +953,25 @@ impl Runtime {
                                 }
                             }
                         }
-                        let state = if remaining < Duration::from_secs(1)
-                            || pending_watch.is_some()
-                        {
-                            // Insufficient budget or previous watch
-                            // still running: Unknown, no overlap.
+                        let state = if pending_watch.is_some() {
+                            // Previous watch still running:
+                            // Unknown, never overlap a second one.
                             crate::gpt_adapter::AdapterState::Unknown
                         } else {
                             let m = muse.clone();
-                            let budget = remaining.as_secs();
                             let mut watch_handle =
                                 tokio::task::spawn_blocking(move || {
-                                    m.watch_state(budget)
+                                    m.watch_state()
                                 });
-                            match tokio::time::timeout(remaining, &mut watch_handle)
-                                .await
+                            // Single watch timeout: the same fixed
+                            // bound the adapter enforces on the
+                            // subprocess, independent of how long
+                            // history took this cycle.
+                            match tokio::time::timeout(
+                                Duration::from_secs(WATCH_TIMEOUT_SECS),
+                                &mut watch_handle,
+                            )
+                            .await
                             {
                                 Ok(Ok(s)) => s,
                                 _ => {

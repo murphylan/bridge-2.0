@@ -416,6 +416,7 @@ impl<B: AxBackend> Sender<B> {
         let own_write = strip(draft).is_empty() && recover.is_none();
         if let Some(code) = self.signal_err() { return Err(code); }
         if own_write && !self.backend.set_value(&initial.handle, message) { return Err(postwrite("input_failed")); }
+        if own_write { if let Some(path)=proof_file { if !write_proof_stage(path,&s.session,message_id,message,"write_pending",&user_texts(&s.rows),false) { return Err(postwrite("proof_persist_failed")); } } }
         let mut eligible = recover.is_some(); // exact recover draft proven; own_write until exact readback observed
 
         let write_timeout = || async_maybe(proof_file, &s.session, message_id,
@@ -1029,7 +1030,7 @@ mod tests {
         let pp=mk();
         let mut s=Sender{backend:Fake::new(vec![Ok(data("",before.clone())),Ok(data("edited",before.clone()))]),pause:p.0.clone()};
         assert_eq!(s.send_inner_proof("msg",&before,"gpt:9",None,Some(&pp)),Err(16));
-        assert!(!pp.exists());
+        assert!(fs::read_to_string(&pp).unwrap().contains("write_pending"));
         // Mismatch with echo risen: async maybe proof.
         let pp=mk();
         let mut s=Sender{backend:Fake::new(vec![Ok(data("",before.clone())),Ok(data("edited",vec![row("hi"),row("msg")]))]),pause:p.0.clone()};
@@ -1244,10 +1245,10 @@ mod tests {
         let mut s=Sender{backend:Fake::new(vec![Ok(data("foreign",before.clone()))]),pause:p.0.clone()};
         assert_eq!(s.send_inner_proof("msg",&before,"gpt:7",None,Some(&proof_path)),Err(34));
         assert!(!proof_path.exists());
-        // Readback mismatch after AXValue: no proof (not pre-written).
+        // Readback mismatch after AXValue: write_pending proof retained.
         let mut s=Sender{backend:Fake::new(vec![Ok(data("",before.clone())),Ok(data("edited",before.clone()))]),pause:p.0.clone()};
         assert_eq!(s.send_inner_proof("msg",&before,"gpt:7",None,Some(&proof_path)),Err(16));
-        assert!(!proof_path.exists());
+        assert!(fs::read_to_string(&proof_path).unwrap().contains("write_pending"));
         // Own write + exact readback: proof persisted, then delivered.
         let mut s=Sender{backend:Fake::new(vec![Ok(data("",before.clone())),Ok(data("msg",before.clone())),Ok(data("msg",before.clone())),Ok(data("",vec![row("hi"),row("msg")]))]),pause:p.0.clone()};
         assert_eq!(s.send_inner_proof("msg",&before,"gpt:7",None,Some(&proof_path)),Ok("full_history"));

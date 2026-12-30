@@ -146,9 +146,13 @@ function Tasks({onTask,open}:{onTask:(id:string)=>void;open:()=>void}){
  const entries=tasks?.items??[];
  const color=(t:{id:string;status:string})=>t.id===recommended&&t.status==='Pending'?'Recommended':t.status;
  const order=['Completed','InProgress','Recommended','Pending','Cancelled'];
- const visible=[...entries].sort((a,b)=>Number(!['InProgress','Recommended'].includes(color(a)))-Number(!['InProgress','Recommended'].includes(color(b)))).sort((a,b)=>order.indexOf(color(a))-order.indexOf(color(b)));
+ const visible=[...entries].sort((a,b)=>order.indexOf(color(a))-order.indexOf(color(b)));
+ const ref=useRef<HTMLDivElement>(null);const [box,setBox]=useState({w:0,h:0});
+ useEffect(()=>{const el=ref.current;if(!el)return;const ro=new ResizeObserver(()=>setBox({w:el.clientWidth,h:el.clientHeight}));ro.observe(el);return()=>ro.disconnect();},[]);
+ const n=visible.length;let cols=Math.max(1,n),rows=1,best=1e9;
+ for(let c=1;c<=Math.max(1,n);c++){const r=Math.ceil(n/c);const bw=box.w?box.w/c:1,bh=box.h?box.h/r:1;const score=Math.abs(Math.log(bw/bh))+(c*r-n)/Math.max(1,n)*0.5;if(score<best){best=score;cols=c;rows=r;}}
  const rec=metrics&&recommended?1:0;
- return <section className="panel tasks-panel"><Name icon="grid" title="任务全貌" action="全部任务" onClick={open}/><div className="row"><span className="big"><Num value={metrics?.completed}/></span><em>/ {metrics?.total??'—'} 项完成</em><b className="push g rate"><Num value={metrics?.completionRate==null?null:metrics.completionRate*100} format={n=>n.toFixed(0)+'%'}/></b></div><div className="matrix" style={{gridTemplateColumns:`repeat(${Math.max(1,Math.ceil(Math.sqrt(visible.length*2.2)))},minmax(0,1fr))`,gridTemplateRows:`repeat(${Math.max(1,Math.ceil(visible.length/Math.max(1,Math.ceil(Math.sqrt(visible.length*2.2)))) )},minmax(0,1fr))`}}>
+ return <section className="panel tasks-panel"><Name icon="grid" title="任务全貌" action="全部任务" onClick={open}/><div className="row"><span className="big"><Num value={metrics?.completed}/></span><em>/ {metrics?.total??'—'} 项完成</em><b className="push g rate"><Num value={metrics?.completionRate==null?null:metrics.completionRate*100} format={n=>n.toFixed(0)+'%'}/></b></div><div className="matrix" ref={ref} style={{gridTemplateColumns:`repeat(${cols},minmax(0,1fr))`,gridTemplateRows:`repeat(${rows},minmax(0,1fr))`}}>
  {visible.map(t=>{const tip=t.id+' · '+t.title+' · '+state(t.status)+(t.assignee?' · '+t.assignee:'')+(t.prNumber?' · PR #'+t.prNumber:' · 未关联 PR')+(t.branch?' · '+t.branch:'');return <button type="button" key={t.id} data-task-id={t.id} className={'block '+color(t)} title={tip} aria-label={tip} onClick={()=>onTask(t.id)}/>;})}
  {!visible.length&&<span className="matrix-empty muted">{tasks?'暂无任务':'等待项目数据'}</span>}
  </div><div className="row legend"><span><i className="g"/>完成 {metrics?.completed??'—'}</span><span><i className="b"/>进行 {metrics?.inProgress??'—'}</span><span><i className="a"/>推荐 {metrics?rec:'—'}</span><span><i className="dim"/>待办 {metrics?.pending==null?'—':Math.max(0,metrics.pending-rec)}</span></div></section>

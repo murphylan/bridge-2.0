@@ -507,23 +507,68 @@ int bridge_ax_current_window(void *handle){
     }
 }
 
-// Was any sizable layer-0 window of this pid on screen? AXMinimized
-// lies (FR series), so visibility decides re-minimize: a window the
-// user had visible (even background) must not be minimized after
-// send; a minimized/occluded one is re-minimized.
-static BOOL chatWindowOnScreen(pid_t pid){
+// Tri-state window facts: 1=true, 0=false, -1=unknown. Unknown is
+// never folded to false (0115 M11-M15: AXMinimized readback said
+// minimized, Sender recorded was_minimized=0/was_visible=1 and
+// restore never re-minimized). Visibility is bound to the ORIGINAL
+// window by matching its AX bounds against CG on-screen bounds;
+// other same-pid windows (permission panels, menu bar) never count.
+static const char *triName(int v){return v>0?"true":v==0?"false":"unknown";}
+static int minimizedTri(id win){
+ id min=win?attr(win,@"AXMinimized"):nil;
+ if(![min isKindOfClass:NSNumber.class] ||
+    CFGetTypeID((__bridge CFTypeRef)min)!=CFBooleanGetTypeID())return -1;
+ return [min boolValue]?1:0;
+}
+static BOOL axWindowBounds(id win,CGRect *out){
+ id pos=attr(win,@"AXPosition"),size=attr(win,@"AXSize");
+ if(!pos||!size)return NO;
+ if(AXValueGetType((__bridge AXValueRef)pos)!=kAXValueCGPointType)return NO;
+ if(AXValueGetType((__bridge AXValueRef)size)!=kAXValueCGSizeType)return NO;
+ CGPoint pt;CGSize sz;
+ if(!AXValueGetValue((__bridge AXValueRef)pos,kAXValueCGPointType,&pt))return NO;
+ if(!AXValueGetValue((__bridge AXValueRef)size,kAXValueCGSizeType,&sz))return NO;
+ *out=CGRectMake(pt.x,pt.y,sz.width,sz.height);
+ return YES;
+}
+// 1 = origWin itself on screen (unique bounds match), 0 = no match
+// (minimized/occluded/other space), -1 = cannot tell (no AX bounds
+// or ambiguous duplicate bounds). *candidates counts same-pid
+// layer-0 on-screen windows for diagnostics only.
+static int boundWindowOnScreen(id win,pid_t pid,int *candidates){
+ *candidates=0;
+ CGRect axb;
+ if(!axWindowBounds(win,&axb))return -1;
  CFArrayRef list=CGWindowListCopyWindowInfo(
   kCGWindowListOptionOnScreenOnly|kCGWindowListExcludeDesktopElements,
   kCGNullWindowID);
- BOOL found=NO;
+ int matches=0;
  for(NSDictionary *w in (__bridge NSArray *)list){
   if([w[(id)kCGWindowOwnerPID] intValue]!=pid)continue;
   if([w[(id)kCGWindowLayer] intValue]!=0)continue;
+  (*candidates)++;
   NSDictionary *b=w[(id)kCGWindowBounds];
-  if([b[@"Width"] doubleValue]>200&&[b[@"Height"] doubleValue]>200){found=YES;break;}
+  if(fabs([b[@"X"] doubleValue]-axb.origin.x)<=2 &&
+     fabs([b[@"Y"] doubleValue]-axb.origin.y)<=2 &&
+     fabs([b[@"Width"] doubleValue]-axb.size.width)<=2 &&
+     fabs([b[@"Height"] doubleValue]-axb.size.height)<=2)matches++;
  }
  if(list)CFRelease(list);
- return found;
+ return matches==1?1:matches==0?0:-1;
+}
+// Re-minimize decision (GPT freeze 2026-12-30): restore minimized
+// ONLY on pre-submit evidence the original window was minimized:
+// wasMin==1 (AXMinimized true), or wasVisible==0 (bound origWin
+// proven off-screen; covers the flag-lying minimized case, and
+// occluded/other-space as before). Unknown alone never minimizes:
+// wasMin unknown + wasVisible==1 is a normally-displayed window and
+// stays visible; both unknown has no minimized evidence and stays
+// visible (the round then fails its evidence check honestly rather
+// than disturbing the user); wasMin==0 + wasVisible unknown also
+// stays. force is explicit caller-asserted minimized evidence
+// (Rust caller currently always passes 0).
+static BOOL shouldReminimize(int wasMin,int wasVisible,int force){
+ return force||wasMin==1||wasVisible==0;
 }
 // Signal flag is installed BEFORE first mutation (below) so a
 // SIGTERM/SIGINT during the 1.5s pump is recorded; pump aborts
@@ -532,16 +577,20 @@ static BOOL chatWindowOnScreen(pid_t pid){
 // Rollback a partially-applied force-restore: re-minimize the ORIGINAL
 // window iff it was minimized/not visible, refocus original app only
 // if ChatGPT is still frontmost (never steal from a third app).
-static void rollbackRestore(id win,BOOL wasMin,BOOL wasVisible,pid_t chatPid,pid_t frontPid,const char *why){
+static void rollbackRestore(id win,int wasMin,int wasVisible,pid_t chatPid,pid_t frontPid,const char *why){
+ int attempted=shouldReminimize(wasMin,wasVisible,0)?1:0;
  int rc=0;
- if(wasMin||!wasVisible)
+ if(attempted)
   rc=AXUIElementSetAttributeValue(AX(win),kAXMinimizedAttribute,kCFBooleanTrue);
  NSRunningApplication *now=NSWorkspace.sharedWorkspace.frontmostApplication;
  if(frontPid && now.processIdentifier==chatPid && frontPid!=chatPid){
   NSRunningApplication *front=[NSRunningApplication runningApplicationWithProcessIdentifier:frontPid];
   if(front)[front activateWithOptions:0];
  }
- fprintf(stderr,"sender force_restore_rollback why=%s reminimize=%d\n",why,rc);
+ int postMin=attempted?minimizedTri(win):-1;
+ int cand=0;int postOn=attempted?boundWindowOnScreen(win,chatPid,&cand):-1;
+ fprintf(stderr,"sender force_restore_rollback why=%s attempted=%d reminimize_rc=%d post_minimized=%s post_onscreen=%s\n",
+  why,attempted,rc,triName(postMin),triName(postOn));
 }
 // Returns retained state handle or NULL; *status: 0 ok, 11 no window,
 // 23 window identity changed, 24 restore failed (rolled back).
@@ -564,9 +613,10 @@ void *bridge_ax_force_restore(int *status){
     AXObserverAddNotification(gObs,AX(app),(__bridge CFStringRef)n,NULL);
    CFRunLoopAddSource(CFRunLoopGetCurrent(),AXObserverGetRunLoopSource(gObs),kCFRunLoopDefaultMode);}
   id origWin=window(app); *status=11; if(!origWin)return NULL;
-  id min=attr(origWin,@"AXMinimized");
-  BOOL wasMin=[min isKindOfClass:NSNumber.class]&&[min boolValue];
-  BOOL wasVisible=chatWindowOnScreen(chat.processIdentifier);
+  int wasMin=minimizedTri(origWin);
+  int cgCandidates=0;
+  int wasVisible=boundWindowOnScreen(origWin,chat.processIdentifier,&cgCandidates);
+  NSArray *axWins=attr(app,@"AXWindows");
   pid_t frontPid=front.processIdentifier?:0;
   // Build+arm state BEFORE first mutation so signal/rollback paths
   // always know the original window and focus.
@@ -579,13 +629,17 @@ void *bridge_ax_force_restore(int *status){
   // Every failure after this point rolls back before returning NULL.
   int rc=AXUIElementSetAttributeValue(AX(origWin),kAXMinimizedAttribute,kCFBooleanFalse);
   if(rc!=kAXErrorSuccess){
-   fprintf(stderr,"sender force_restore unminimize=%d was_minimized=%d was_visible=%d\n",rc,wasMin,wasVisible);
+   fprintf(stderr,"sender force_restore unminimize=%d was_minimized=%d was_minimized_state=%s was_visible=%d was_visible_state=%s ax_windows=%lu cg_candidates=%d\n",
+   rc,wasMin,triName(wasMin),wasVisible,triName(wasVisible),
+   (unsigned long)axWins.count,cgCandidates);
    rollbackRestore(origWin,wasMin,wasVisible,chat.processIdentifier,frontPid,"unminimize_failed");
    CFRelease(handle); *status=24; return NULL;
   }
   int raiseRc=AXUIElementPerformAction(AX(origWin),kAXRaiseAction);
   BOOL act=[chat activateWithOptions:0];
-  fprintf(stderr,"sender force_restore unminimize=%d raise=%d activate=%d was_minimized=%d was_visible=%d notes=%d\n",rc,raiseRc,act,wasMin,wasVisible,gNotes);
+  fprintf(stderr,"sender force_restore unminimize=%d raise=%d activate=%d was_minimized=%d was_minimized_state=%s was_visible=%d was_visible_state=%s ax_windows=%lu cg_candidates=%d notes=%d\n",
+   rc,raiseRc,act,wasMin,triName(wasMin),wasVisible,triName(wasVisible),
+   (unsigned long)axWins.count,cgCandidates,gNotes);
   if(raiseRc!=kAXErrorSuccess||!act){
    rollbackRestore(origWin,wasMin,wasVisible,chat.processIdentifier,frontPid,"raise_activate_failed");
    CFRelease(handle); *status=24; return NULL;
@@ -618,8 +672,11 @@ int bridge_ax_restore_state(void *handle,int forceReminimize){
  @autoreleasepool{
   if(!handle)return 0;
   NSDictionary *s=(__bridge NSDictionary *)handle;
+  int wasMin=[s[@"was_minimized"] intValue];
+  int wasVisible=[s[@"was_visible"] intValue];
+  int attempted=shouldReminimize(wasMin,wasVisible,forceReminimize)?1:0;
   int rc=0;
-  if([s[@"was_minimized"] boolValue]||![s[@"was_visible"] boolValue]||forceReminimize)
+  if(attempted)
    rc=AXUIElementSetAttributeValue(AX(s[@"window"]),kAXMinimizedAttribute,kCFBooleanTrue);
   pid_t frontPid=[s[@"front_pid"] intValue];
   NSRunningApplication *now=NSWorkspace.sharedWorkspace.frontmostApplication;
@@ -628,7 +685,17 @@ int bridge_ax_restore_state(void *handle,int forceReminimize){
    NSRunningApplication *front=[NSRunningApplication runningApplicationWithProcessIdentifier:frontPid];
    if(front)[front activateWithOptions:0];
   }
-  fprintf(stderr,"sender restore_state reminimize=%d notes=%d\n",rc,gNotes);
+  // Post-restore readback on the exact original window: attempted
+  // distinguishes "not executed" from rc=0 success (0115 evidence).
+  int postMin=-1,postOn=-1;
+  if(attempted){
+   pump(0.3);
+   postMin=minimizedTri(s[@"window"]);
+   int cand=0;postOn=boundWindowOnScreen(s[@"window"],[s[@"pid"] intValue],&cand);
+  }
+  fprintf(stderr,"sender restore_state attempted=%d reminimize_rc=%d post_minimized=%s post_onscreen=%s was_minimized_state=%s was_visible_state=%s notes=%d\n",
+   attempted,rc,triName(postMin),triName(postOn),
+   triName(wasMin),triName(wasVisible),gNotes);
   CFRelease(handle); return rc;
  }
 }

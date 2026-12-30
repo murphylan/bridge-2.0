@@ -13,10 +13,56 @@ use std::time::Duration;
 /// serializes candidate construction + atomic replace + memory
 /// commit. The lock is never held across NATS or Agent calls.
 pub const UNKNOWN_LIMIT_MS: u64 = 30_000;
-/// 0117: hard cap for a stuck pending patrol read (3 cycles).
+/// 0117 PR74: age after which a pending patrol worker is
+/// reported stuck (3 cycles). Reporting only: a started
+/// blocking worker cannot be aborted, so its pending slot is
+/// released ONLY after the worker really finishes and its
+/// JoinHandle is reaped. Same target+operation never overlaps;
+/// the stuck direction degrades to read_unknown/Unknown while
+/// heartbeat and the other direction keep running (separate
+/// patrol tasks). Adapter subprocesses are already bounded
+/// (kill+reap process group), so a healthy worker finishes
+/// well before this threshold.
 pub const PENDING_READ_LIMIT_MS: u64 = 15_000;
-fn pending_read_expired(age_ms: u64) -> bool {
+fn pending_worker_stuck(age_ms: u64) -> bool {
     age_ms >= PENDING_READ_LIMIT_MS
+}
+/// One in-flight blocking patrol worker (Reader or Watch).
+struct PendingWorker<T> {
+    handle: tokio::task::JoinHandle<T>,
+    started: std::time::Instant,
+    stuck_logged: bool,
+}
+impl<T> PendingWorker<T> {
+    fn new(handle: tokio::task::JoinHandle<T>) -> Self {
+        Self { handle, started: std::time::Instant::now(),
+               stuck_logged: false }
+    }
+}
+/// Reap a finished pending worker (awaiting its JoinHandle
+/// confirms real termination; result discarded). Returns true
+/// when the slot is free for a new worker. An unfinished
+/// worker is NEVER aborted/dropped to free the slot.
+async fn reap_pending_worker<T>(
+    pending: &mut Option<PendingWorker<T>>,
+    label: &str,
+) -> bool {
+    let Some(w) = pending.as_mut() else { return true };
+    if w.handle.is_finished() {
+        let w = pending.take().expect("pending present");
+        let age_ms = w.started.elapsed().as_millis();
+        let _ = w.handle.await;
+        eprintln!("patrol {label} worker reaped age_ms={age_ms}");
+        return true;
+    }
+    let age_ms = w.started.elapsed().as_millis() as u64;
+    if pending_worker_stuck(age_ms) && !w.stuck_logged {
+        w.stuck_logged = true;
+        eprintln!(
+            "patrol {label} worker stuck age_ms={age_ms} \
+             pending retained, no overlap");
+    }
+    false
 }
 pub const FAILED_LIMIT: u32 = 3;
 /// 0115: bounded cross-patrol recovery attempts; then Parked
@@ -938,14 +984,10 @@ impl Runtime {
             let data_dir = data_dir.clone();
             handles.push(tokio::spawn(async move {
                 let mut patrol = Patrol::new(data_dir);
-                let mut pending_read: Option<(
-                    tokio::task::JoinHandle<Result<Vec<Turn>, String>>,
-                    std::time::Instant,
-                )> = None;
-                let mut pending_watch: Option<(
-                    tokio::task::JoinHandle<crate::gpt_adapter::AdapterState>,
-                    std::time::Instant,
-                )> = None;
+                let mut pending_read: Option<
+                    PendingWorker<Result<Vec<Turn>, String>>> = None;
+                let mut pending_watch: Option<PendingWorker<
+                    crate::gpt_adapter::AdapterState>> = None;
                 let mut rx = hb.subscribe().expect("heartbeat");
                 let mut done = 0usize;
                 loop {
@@ -962,24 +1004,12 @@ impl Runtime {
                         // history read until the new watch sample.
                         snap.lock().unwrap().mark_state_pending();
                     }
-                    if pending_read.as_ref().is_some_and(|(h, started)| {
-                        h.is_finished()
-                            || pending_read_expired(started.elapsed().as_millis() as u64)
-                    }) {
-                        if let Some((h, started)) = pending_read.take() {
-                            if !h.is_finished() {
-                                // 0117: stuck read abandoned; blocking
-                                // thread detached, result discarded,
-                                // fresh read allowed this cycle.
-                                eprintln!(
-                                    "patrol read abandoned source={} age_ms={}",
-                                    agent.subject(),
-                                    started.elapsed().as_millis()
-                                );
-                                h.abort();
-                            }
-                        }
-                    }
+                    // PR74: release only after real finish+reap;
+                    // never abort a started blocking worker.
+                    reap_pending_worker(
+                        &mut pending_read,
+                        &format!("read source={}", agent.subject()),
+                    ).await;
                     let read = if pending_read.is_some() {
                         // Previous read still running: do not start
                         // another; not a real read result (unknown).
@@ -1012,8 +1042,8 @@ impl Runtime {
                                     tokio::time::timeout(Duration::from_secs(5), &mut read_handle)
                                         .await;
                                 if !read_handle.is_finished() {
-                                    pending_read =
-                                        Some((read_handle, std::time::Instant::now()));
+                                    pending_read = Some(
+                                        PendingWorker::new(read_handle));
                                 }
                                 // This executed read exceeded its
                                 // deadline: count ONE real failure.
@@ -1058,21 +1088,10 @@ impl Runtime {
                         // Forwarding first; no cross-cycle watch
                         // overlap. Until it lands the old state
                         // is unusable.
-                        if pending_watch.as_ref().is_some_and(|(h, started)| {
-                            h.is_finished()
-                                || pending_read_expired(
-                                    started.elapsed().as_millis() as u64)
-                        }) {
-                            if let Some((h, started)) = pending_watch.take() {
-                                if !h.is_finished() {
-                                    eprintln!(
-                                        "patrol watch abandoned source=muse age_ms={}",
-                                        started.elapsed().as_millis()
-                                    );
-                                    h.abort();
-                                }
-                            }
-                        }
+                        reap_pending_worker(
+                            &mut pending_watch,
+                            "watch source=muse",
+                        ).await;
                         let state = if pending_watch.is_some() {
                             // Previous watch still running:
                             // Unknown, never overlap a second one.
@@ -1096,10 +1115,8 @@ impl Runtime {
                                 Ok(Ok(s)) => s,
                                 _ => {
                                     if !watch_handle.is_finished() {
-                                        pending_watch = Some((
-                                            watch_handle,
-                                            std::time::Instant::now(),
-                                        ));
+                                        pending_watch = Some(
+                                            PendingWorker::new(watch_handle));
                                     }
                                     crate::gpt_adapter::AdapterState::Unknown
                                 }
@@ -3432,11 +3449,228 @@ mod tests {
             Some(State::Batch{reason,attempts:0,..}) if reason.is_empty()));
     }
     #[test]
-    fn pending_read_hard_timeout() {
-        assert!(!pending_read_expired(0));
-        assert!(!pending_read_expired(PENDING_READ_LIMIT_MS - 1));
-        assert!(pending_read_expired(PENDING_READ_LIMIT_MS));
-        assert!(pending_read_expired(600_000));
+    fn pending_worker_stuck_threshold() {
+        assert!(!pending_worker_stuck(0));
+        assert!(!pending_worker_stuck(PENDING_READ_LIMIT_MS - 1));
+        assert!(pending_worker_stuck(PENDING_READ_LIMIT_MS));
+        assert!(pending_worker_stuck(600_000));
+    }
+    #[tokio::test]
+    async fn pending_worker_released_only_after_real_finish() {
+        // PR74: a started blocking worker that overruns is
+        // never aborted to free its slot; repeated reap checks
+        // (patrol cycles) keep it pending (no overlap, no
+        // accumulation) until it really finishes, then the
+        // JoinHandle is reaped and the slot frees exactly once.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let started = Arc::new(AtomicUsize::new(0));
+        let finished = Arc::new(AtomicUsize::new(0));
+        let (s2, f2) = (started.clone(), finished.clone());
+        let handle = tokio::task::spawn_blocking(move || {
+            s2.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(400));
+            f2.fetch_add(1, Ordering::SeqCst);
+            7u32
+        });
+        let mut pending = Some(PendingWorker::new(handle));
+        // Simulate many patrol cycles while worker runs: slot
+        // never frees, no second worker is started by caller
+        // because pending stays Some.
+        for _ in 0..5 {
+            assert!(!reap_pending_worker(&mut pending, "test").await);
+            assert!(pending.is_some());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(started.load(Ordering::SeqCst), 1);
+        // After real finish, reap frees the slot.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(reap_pending_worker(&mut pending, "test").await);
+        assert!(pending.is_none());
+        assert_eq!(finished.load(Ordering::SeqCst), 1);
+        // Reaping an empty slot is a no-op success.
+        assert!(reap_pending_worker(&mut pending, "test").await);
+    }
+    #[tokio::test]
+    async fn pending_workers_are_independent_per_operation() {
+        // Reader stuck does not block Watch slot and vice versa:
+        // separate PendingWorker slots reap independently.
+        let slow = tokio::task::spawn_blocking(|| {
+            std::thread::sleep(Duration::from_millis(400));
+            "read"
+        });
+        let fast = tokio::task::spawn_blocking(|| "watch");
+        let mut read_pending = Some(PendingWorker::new(slow));
+        let mut watch_pending = Some(PendingWorker::new(fast));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(reap_pending_worker(&mut watch_pending, "watch").await);
+        assert!(!reap_pending_worker(&mut read_pending, "read").await);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(reap_pending_worker(&mut read_pending, "read").await);
+    }
+    // ---- 0117 PR100 isolation: REAL subprocess fault injection ----
+    // Fake AX worker script: counts starts, records its pid, hangs
+    // (optionally ignoring SIGTERM to force SIGKILL escalation)
+    // while the hang flag file exists; otherwise prints a valid
+    // snapshot. Exercises the production Reader path end to end:
+    // spawn_blocking -> GptAdapter::read_session_classified ->
+    // run_worker_split 5s deadline -> terminate_worker
+    // (SIGTERM group -> 2s grace -> SIGKILL group -> wait reap),
+    // with the patrol PendingWorker slot held until real finish.
+    fn fake_ax_worker(
+        name: &str,
+        ignore_term: bool,
+    ) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "bridge2-0117-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (script, hang, starts, pidfile) = (
+            dir.join("fake-ax.sh"), dir.join("hang"),
+            dir.join("starts"), dir.join("pid"));
+        let trap = if ignore_term { "trap '' TERM\n" } else { "" };
+        std::fs::write(&script, format!(
+            "#!/bin/sh\n\
+             echo x >> '{starts}'\n\
+             echo $$ > '{pid}'\n\
+             if [ -f '{hang}' ]; then\n{trap}\
+             while true; do sleep 0.05; done\n\
+             fi\n\
+             echo '[{{\"session\":\"s\",\"role\":\"user\",\"text\":\"hi\"}}]'\n",
+            starts = starts.display(), pid = pidfile.display(),
+            hang = hang.display(), trap = trap)).unwrap();
+        std::fs::set_permissions(
+            &script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (script, hang, starts, pidfile)
+    }
+    fn fake_adapter(script: &Path) -> GptAdapter {
+        GptAdapter {
+            ax_bin: script.to_path_buf(),
+            sender_bin: script.to_path_buf(),
+            bundle_id: "com.example.fake".into(),
+        }
+    }
+    fn start_count(starts: &Path) -> usize {
+        std::fs::read_to_string(starts)
+            .map(|s| s.lines().count()).unwrap_or(0)
+    }
+    fn recorded_pid(pidfile: &Path) -> u32 {
+        std::fs::read_to_string(pidfile).unwrap()
+            .trim().parse().unwrap()
+    }
+    fn pid_alive(pid: u32) -> bool {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status().map(|s| s.success()).unwrap_or(false)
+    }
+    #[tokio::test]
+    async fn reader_real_subprocess_timeout_killed_reaped_recovers() {
+        // Worker ignores SIGTERM: only SIGKILL escalation after the
+        // 2s grace can end it. Patrol slot must stay pending (no
+        // overlap, starts stays 1) across many reap cycles until
+        // the subprocess is really dead and reaped; then clearing
+        // the fault must restore reads, timed.
+        let (script, hang, starts, pidfile) =
+            fake_ax_worker("reader-kill", true);
+        std::fs::write(&hang, "1").unwrap();
+        let adapter = fake_adapter(&script);
+        let t0 = std::time::Instant::now();
+        let handle = tokio::task::spawn_blocking(move || {
+            adapter.read_session_classified()
+        });
+        let mut pending = Some(PendingWorker::new(handle));
+        // Wait for the subprocess to actually start.
+        while start_count(&starts) == 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(t0.elapsed() < Duration::from_secs(5),
+                    "fake worker never started");
+        }
+        let pid = recorded_pid(&pidfile);
+        assert!(pid_alive(pid), "hanging worker should be alive");
+        // Patrol cycles during the fault: slot never frees early,
+        // no second worker ever starts.
+        let mut cycles = 0usize;
+        while !reap_pending_worker(&mut pending, "isotest-read").await {
+            cycles += 1;
+            assert_eq!(start_count(&starts), 1,
+                       "overlap: second worker started during fault");
+            assert!(t0.elapsed() < Duration::from_secs(15),
+                    "worker not terminated/reaped within bound");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let fault_ms = t0.elapsed().as_millis();
+        // 5s deadline + 2s TERM grace (ignored) + SIGKILL + reap.
+        assert!(fault_ms >= 5_000, "ended before deadline: {fault_ms}ms");
+        assert!(fault_ms < 12_000, "reap too slow: {fault_ms}ms");
+        assert!(!pid_alive(pid),
+                "subprocess pid {pid} still alive after reap (zombie/leak)");
+        assert_eq!(start_count(&starts), 1);
+        eprintln!("0117 isotest reader fault_ms={fault_ms} \
+                   patrol_cycles_held={cycles} pid={pid} reaped=true");
+        // Fault clears: patrol recovers on the next read, timed
+        // from fault removal to successful snapshot.
+        std::fs::remove_file(&hang).unwrap();
+        let t1 = std::time::Instant::now();
+        let adapter = fake_adapter(&script);
+        let turns = tokio::task::spawn_blocking(move || {
+            adapter.read_session_classified()
+        }).await.unwrap()
+            .expect("read must recover after fault clears");
+        let recovery_ms = t1.elapsed().as_millis();
+        assert_eq!(turns.len(), 1);
+        assert!(recovery_ms < 3_000, "recovery too slow: {recovery_ms}ms");
+        assert_eq!(start_count(&starts), 2);
+        eprintln!("0117 isotest reader recovery_ms={recovery_ms}");
+        let _ = std::fs::remove_dir_all(script.parent().unwrap());
+    }
+    #[tokio::test]
+    async fn continuous_fault_no_overlap_no_accumulation() {
+        // Two consecutive hanging-Reader faults through the same
+        // patrol slot (TERM-responsive worker: 5s deadline, then
+        // group SIGTERM ends it). Each fault starts exactly one
+        // subprocess, the previous pid is dead before the next
+        // starts, and no process accumulates.
+        let (script, hang, starts, pidfile) =
+            fake_ax_worker("reader-repeat", false);
+        std::fs::write(&hang, "1").unwrap();
+        let mut pids = Vec::new();
+        for round in 1..=2usize {
+            let adapter = fake_adapter(&script);
+            let t0 = std::time::Instant::now();
+            let handle = tokio::task::spawn_blocking(move || {
+                adapter.read_session_classified()
+            });
+            let mut pending = Some(PendingWorker::new(handle));
+            while start_count(&starts) < round {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert!(t0.elapsed() < Duration::from_secs(5),
+                        "round {round} worker never started");
+            }
+            let pid = recorded_pid(&pidfile);
+            // No earlier worker may still be alive (no overlap).
+            for old in &pids {
+                assert!(!pid_alive(*old),
+                        "round {round}: previous pid {old} still alive");
+            }
+            pids.push(pid);
+            while !reap_pending_worker(&mut pending, "isotest-repeat").await {
+                assert_eq!(start_count(&starts), round,
+                           "round {round}: overlap start during fault");
+                assert!(t0.elapsed() < Duration::from_secs(12),
+                        "round {round}: not reaped within bound");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            assert!(!pid_alive(pid),
+                    "round {round}: pid {pid} leaked after reap");
+            eprintln!("0117 isotest repeat round={round} pid={pid} \
+                       fault_ms={} starts={}",
+                      t0.elapsed().as_millis(), start_count(&starts));
+        }
+        assert_eq!(start_count(&starts), 2);
+        assert_ne!(pids[0], pids[1]);
+        let _ = std::fs::remove_dir_all(script.parent().unwrap());
     }
     #[test]
     fn recoverable_stage_restart_keeps_press_boundary() {

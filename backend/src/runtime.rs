@@ -2197,7 +2197,7 @@ impl Runtime {
             }
             existing => {
                 // Foreign-draft block unchanged: read-only probe
-                // rounds, zero Sender entry; every 6th patrol one
+                // rounds, zero Sender entry; next patrol one
                 // prewrite probe re-checks the editor. Head held,
                 // subsequent queue never consumed.
                 if target == "gpt" {

@@ -185,3 +185,5 @@
 .factory .status-bar button:hover .status-dot,.factory .status-bar button:focus-visible .status-dot{background:currentColor}
 .factory .collab-toggle{flex:0 0 auto;display:flex;align-items:center;gap:.6em;border:1px solid var(--line);border-radius:8px;padding:0 .9em;background:#12233d;white-space:nowrap}
 .factory .collab-toggle b{font-weight:400;color:#40dfba}
+
+.runtime-panel .spread{gap:.35vh}.runtime-panel .pair{margin:0}

@@ -1365,6 +1365,7 @@ impl Runtime {
         snapshot: &Arc<Mutex<Snapshot>>,
         heartbeat_ms: u64,
     ) {
+        if crate::collaboration::is_stopped() { return; }
         let enabled = std::env::var("BRIDGE_PM_NUDGE").as_deref() == Ok("1");
         if !enabled {
             eprintln!("nudge {target} outcome Waiting reason=disabled");

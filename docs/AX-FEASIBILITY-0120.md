@@ -29,3 +29,5 @@ minimize_rc=0；1122ms minimized=1 draft_len=1 sends=0；write_rc=0；3 秒后 d
 ## 能力边界与重新评估条件
 
 Observer 可用于可见窗口草稿变化快速通知（约 35ms，重复 2 次需合并）；不能解决最小化写入延迟，不能可靠监听回复正文。未来 ChatGPT 客户端大版本升级后，用保留探针 `docs/evidence/0120/ax_probe.m` 复测 T01/T03/T04；若回复正文通知可靠且最小化投影及时，再重新评估。探针不纳入生产运行链路。
+
+> 后续探索见 docs/AX-CRATE-FEASIBILITY-0122.md（双写机制与 AXPress 延迟）。

@@ -975,7 +975,7 @@ impl GptAdapter {
                             _ => "postwrite_uncertain",
                         };
                         SendOutcome::Unknown(reason.into())
-                    } else if proof_file.is_some_and(|p| !p.exists()) {
+                    } else if proof_file.is_some_and(|p| matches!(p.try_exists(), Ok(false))) {
                         // R03: AXValue is always preceded by a
                         // persisted write_pending proof, so an
                         // absent proof proves zero write this

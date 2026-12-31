@@ -2469,7 +2469,7 @@ impl Runtime {
                     let now = now_ms();
                     let continuous = recovery_scan_ok(scan.as_ref(), &proof.session, before, &body);
                     let ready = recovery_ready(&proof.stage, &snap, now, heartbeat_ms);
-                    let uncertain = !matches!(proof.stage.as_str(), "readback" | "write_pending" | "maybe_submitted");
+                    let uncertain = !matches!(proof.stage.as_str(), "readback" | "write_pending");
                     if uncertain && !unknown_expired(recover_started, now) {
                         eprintln!("deliver {target} seq={seq} outcome Waiting reason=maybe_submitted_reconcile_only");
                         return DeliverResult::Waiting;
@@ -2883,10 +2883,10 @@ impl Runtime {
                                             if let Some(b) = pr.body.clone() {
                                                 let bf: Vec<Turn> = pr.pre_submit_users.iter().map(|u| Turn { role: "user".into(), text: u.clone() }).collect();
                                                 let (g, i, pr2) = (gpt.clone(), pr.message_id.clone(), pr.clone());
-                                                let outcome = tokio::task::spawn_blocking(move || { let scan = g.read_snapshot().unwrap_or_default(); if reconcile_confirm_proof(&pr2, &scan, &bf, &b) { return ClearOutcome::Delivered; } if pr2.stage == "readback" { g.clear_own_draft(&b, &bf, &i, &pr2) } else { ClearOutcome::Retry } }).await.unwrap_or(ClearOutcome::Retry);
+                                                let outcome = tokio::task::spawn_blocking(move || { let scan = g.read_snapshot().unwrap_or_default(); if reconcile_confirm_proof(&pr2, &scan, &bf, &b) { return ClearOutcome::Delivered; } if pr2.stage == "readback" || pr2.stage == "maybe_submitted" { g.clear_own_draft(&b, &bf, &i, &pr2) } else { ClearOutcome::Retry } }).await.unwrap_or(ClearOutcome::Retry);
                                                 eprintln!("deliver {target} seq={seq} own_draft_recovery outcome={outcome:?} prior={}", pr.message_id);
-                                                if outcome == ClearOutcome::Cleared {
-                                                    let _ = self.commit(&pr.message_id, Some(State::Recoverable { before: pr.pre_submit_users.iter().map(|u| Turn { role: "user".into(), text: u.clone() }).collect(), started_ms: now_ms(), session: pr.session.clone(), message_id: pr.message_id.clone(), fingerprint: pr.fingerprint.clone(), stage: "readback".into(), reason: "own_draft_cleared_resend_pending".into(), attempts: 0 }));
+                                                if outcome == ClearOutcome::Delivered { if !self.commit(&pr.message_id, Some(State::Delivered)) { eprintln!("own_draft persist_delivered_failed id={}", pr.message_id); } } else if outcome == ClearOutcome::Cleared {
+                                                    if !self.commit(&pr.message_id, Some(State::Recoverable { before: pr.pre_submit_users.iter().map(|u| Turn { role: "user".into(), text: u.clone() }).collect(), started_ms: now_ms(), session: pr.session.clone(), message_id: pr.message_id.clone(), fingerprint: pr.fingerprint.clone(), stage: pr.stage.clone(), reason: "own_draft_cleared_reconcile_pending".into(), attempts: 0 }) { eprintln!("own_draft persist_failed id={}", pr.message_id); }
                                                 }
                                             }
                                         }

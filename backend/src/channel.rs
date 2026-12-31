@@ -187,6 +187,15 @@ impl Channel {
         let mut deleted = 0u64;
         for seq in 1..=floor {
             if protected.contains(&seq) { continue; }
+            // Repeat init: already-deleted seqs are absent, and
+            // delete_message on them errors (10057) instead of
+            // returning false. Skip only provably absent seqs;
+            // every other error still propagates.
+            match stream.get_raw_message(seq).await {
+                Ok(_) => {}
+                Err(e) if matches!(e.kind(), RawMessageErrorKind::NoMessageFound) => continue,
+                Err(e) => return Err(Box::new(e)),
+            }
             if stream.delete_message(seq).await? { deleted += 1; }
         }
         Ok(deleted)

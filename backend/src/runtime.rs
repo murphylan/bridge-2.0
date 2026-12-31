@@ -1015,7 +1015,6 @@ impl Runtime {
         token: tokio_util::sync::CancellationToken,
         data_dir: PathBuf,
     ) {
-        crate::collaboration::load(&data_dir);
         let snapshots: [Arc<Mutex<Snapshot>>; 2] = [
             Arc::new(Mutex::new(Snapshot::default())),
             Arc::new(Mutex::new(Snapshot::default())),
@@ -3975,6 +3974,140 @@ mod tests {
         assert_eq!(consumed(&telemetry), 3,
             "consumed stable after drain");
         let _ = std::fs::remove_file(&file);
+    }
+    #[tokio::test]
+    #[ignore]
+    async fn v0121_isolated_stop_start() {
+        let url = std::env::var("BRIDGE_TEST_NATS")
+            .expect("BRIDGE_TEST_NATS must name an isolated NATS instance");
+        assert!(!url.contains(":14222"), "refusing production NATS port: {url}");
+        let token = std::env::var("BRIDGE_TEST_NATS_TOKEN").ok();
+        let telemetry = crate::telemetry::Telemetry::new();
+        crate::telemetry::init(telemetry.clone());
+        let consumed = |t: &Arc<crate::telemetry::Telemetry>|
+            t.snapshot(None).4.get("gpt")
+                .map(|c| c.consumed).unwrap_or(0);
+        let run = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
+        let dir = std::env::temp_dir().join(format!("v0121-{run}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pref = dir.join("bridge.toml");
+        std::fs::write(&pref, "nudge_enabled=true\n").unwrap();
+        let stream = format!("AGENT_V0121_{run}");
+        let ch = Channel::connect_stream(&url, &stream, token.as_deref())
+            .await.expect("connect isolated");
+        for i in 0..2 {
+            let r = ch.publish_with_id("gpt", &format!("v0121-{run}-{i}"),
+                "muse", &format!("v0121-{run}-{i}")).await.unwrap();
+            assert!(!r.duplicate);
+        }
+        let submissions = Arc::new(Mutex::new(Vec::<String>::new()));
+        let gpt = Arc::new(GptAdapter {
+            ax_bin: PathBuf::from("/nonexistent-ax"),
+            sender_bin: PathBuf::from("/nonexistent-sender"),
+            bundle_id: "com.example.v0121".into(),
+            test_submissions: Some(submissions.clone()),
+        });
+        let muse = Arc::new(crate::muse_adapter::MuseAdapter {
+            cli: vec![], session_id: String::new() });
+        let file = tmp_state(&format!("v0121-{run}"));
+        let _ = std::fs::remove_file(&file);
+        let rt = Runtime::load(file.clone());
+        let snap = Arc::new(Mutex::new(Snapshot {
+            valid: true, observed_at_ms: now_ms(),
+            last_changed_at_ms: now_ms(),
+            turns: vec![Turn { role: "user".into(), text: "before".into() }],
+            ..Snapshot::default() }));
+        // Create durable consumer before stopping so
+        // pending is observable (no fetch).
+        let _ = ch.consumer("gpt").await.expect("consumer");
+        let (p0, a0) = ch.consumer_info("gpt").await.expect("info");
+        assert_eq!((p0, a0), (2, 0), "pre-stop pending");
+        let inflight = crate::collaboration::enter()
+            .expect("enter while running");
+        crate::collaboration::set(&dir, true).unwrap();
+        assert_eq!(crate::collaboration::effective(), "stopping",
+            "in-flight guard held: stopping");
+        assert!(crate::collaboration::enter().is_none(),
+            "new enter refused while stopping");
+        drop(inflight);
+        assert_eq!(crate::collaboration::effective(), "stopped",
+            "guard released: stopped");
+        assert!(crate::collaboration::enter().is_none(),
+            "reader/watch guard closed while stopped");
+        let mut hb = crate::heartbeat::Heartbeat::start(
+            Duration::from_secs(1)).unwrap();
+        let mut ticks = hb.subscribe().unwrap();
+        let mut tick_count = 0u64;
+        let t0 = std::time::Instant::now();
+        while t0.elapsed() < Duration::from_secs(40) {
+            for mode in ["1", "0"] {
+                std::env::set_var("BRIDGE_PM_NUDGE", mode);
+                rt.maybe_nudge("gpt", &ch, &gpt, &muse, &snap, 5_000).await;
+                rt.maybe_nudge("muse", &ch, &gpt, &muse, &snap, 5_000).await;
+            }
+            // Production loop guard: no enter, no fetch.
+            if let Some(_g) = crate::collaboration::enter() {
+                let _ = rt.deliver_one(&ch, "gpt", &gpt, &muse, &snap, 5_000).await;
+                panic!("enter must be refused while stopped");
+            }
+            assert!(submissions.lock().unwrap().is_empty(),
+                "zero forwarding/nudge while stopped");
+            loop { match ticks.try_recv() { Ok(_) => tick_count += 1, Err(tokio::sync::broadcast::error::TryRecvError::Lagged(n)) => tick_count += n, Err(_) => break } }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        loop { match ticks.try_recv() { Ok(_) => tick_count += 1, Err(tokio::sync::broadcast::error::TryRecvError::Lagged(n)) => tick_count += n, Err(_) => break } }
+        assert!(tick_count >= 30, "heartbeat ticks={tick_count}");
+        let (pending, ack_pending) = ch.consumer_info("gpt").await.unwrap();
+        assert_eq!((pending, ack_pending), (2, 0),
+            "zero consumption while stopped");
+        assert_eq!(consumed(&telemetry), 0,
+            "consumed unchanged while stopped");
+        eprintln!("v0121 V01 stopped_secs={} ticks={tick_count} pending={pending}",
+            t0.elapsed().as_secs());
+        assert!(crate::collaboration::load(&dir));
+        assert!(crate::collaboration::is_stopped());
+        crate::collaboration::set(&dir, false).unwrap();
+        assert_eq!(crate::collaboration::effective(), "running");
+        assert!(crate::collaboration::enter().is_some(),
+            "enter allowed after recovery");
+        assert_eq!(std::fs::read_to_string(&pref).unwrap(),
+            "nudge_enabled=true\n", "nudge preference unchanged");
+        let mut done = 0;
+        for _ in 0..60 {
+            if done >= 2 { break; }
+            { snap.lock().unwrap().observed_at_ms = now_ms(); }
+            match rt.deliver_one(&ch, "gpt", &gpt, &muse, &snap, 5_000).await {
+                DeliverResult::Done => done += 1,
+                DeliverResult::Idle | DeliverResult::Waiting =>
+                    tokio::time::sleep(Duration::from_millis(300)).await,
+                other => panic!("resume deliver: {other:?}"),
+            }
+        }
+        assert_eq!(done, 2, "both backlog members delivered");
+        {
+            let subs = submissions.lock().unwrap();
+            let joined = subs.join("\n");
+            for i in 0..2 {
+                assert_eq!(joined.matches(&format!("v0121-{run}-{i}")).count(), 1,
+                    "member {i} delivered exactly once: {subs:?}");
+            }
+            assert!(joined.find(&format!("v0121-{run}-0")).unwrap()
+                < joined.find(&format!("v0121-{run}-1")).unwrap(),
+                "order preserved: {subs:?}");
+        }
+        let (pending, ack_pending) = ch.consumer_info("gpt").await.unwrap();
+        assert_eq!((pending, ack_pending), (0, 0), "ACK drained");
+        let subs_before = submissions.lock().unwrap().len();
+        let r = rt.deliver_one(&ch, "gpt", &gpt, &muse, &snap, 5_000).await;
+        assert!(matches!(r, DeliverResult::Idle), "idle after drain: {r:?}");
+        assert_eq!(submissions.lock().unwrap().len(), subs_before,
+            "no resubmission after drain");
+        eprintln!("v0121 V03 done={done} submissions={} pending=0 ack_pending=0", submissions.lock().unwrap().len());
+        hb.shutdown().await.unwrap();
+        crate::collaboration::set(&dir, false).unwrap();
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
     fn historical_same_body_protection() {

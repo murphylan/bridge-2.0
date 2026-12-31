@@ -2879,20 +2879,19 @@ impl Runtime {
                                 // re-entering Sender every patrol.
                                 if target == "gpt" {
                                     if let Some(fp) = reason.strip_prefix("prewrite_code=34:foreign_draft:") {
-                                        if let Some(pr) = match_own_draft(&self.state_file, target, seq, fp).filter(|p| p.stage == "readback") {
+                                        if let Some(pr) = match_own_draft(&self.state_file, target, seq, fp) {
                                             if let Some(b) = pr.body.clone() {
                                                 let bf: Vec<Turn> = pr.pre_submit_users.iter().map(|u| Turn { role: "user".into(), text: u.clone() }).collect();
                                                 let (g, i, pr2) = (gpt.clone(), pr.message_id.clone(), pr.clone());
-                                                let outcome = tokio::task::spawn_blocking(move || g.clear_own_draft(&b, &bf, &i, &pr2)).await.unwrap_or(ClearOutcome::Retry);
+                                                let outcome = tokio::task::spawn_blocking(move || { let scan = g.read_snapshot().unwrap_or_default(); if reconcile_confirm_proof(&pr2, &scan, &bf, &b) { return ClearOutcome::Delivered; } if pr2.stage == "readback" { g.clear_own_draft(&b, &bf, &i, &pr2) } else { ClearOutcome::Retry } }).await.unwrap_or(ClearOutcome::Retry);
                                                 eprintln!("deliver {target} seq={seq} own_draft_recovery outcome={outcome:?} prior={}", pr.message_id);
                                             }
                                         }
                                     }
                                 }
-                                let next = if matches!(reason.as_str(),
-                                    "prewrite_code=34:foreign_draft"
-                                    | "prewrite_code=34:unknown"
-                                    | "prewrite_code=34") {
+                                let next = if reason.starts_with("prewrite_code=34:foreign_draft")
+                                    || reason == "prewrite_code=34:unknown"
+                                    || reason == "prewrite_code=34" {
                                     Some(State::Failed { attempts,
                                         reason: "foreign_draft_wait".into(),
                                         draft_probes: preserved_draft_probes(&existing) })

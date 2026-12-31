@@ -161,9 +161,9 @@ fn write_proof_stage(path: &Path, session: &str, message_id: &str,
         "presses": if stage == "write_pending" { Some(0) } else { None },
         "submission_not_invoked":stage == "write_pending"}).to_string();
     let ok = (|| -> io::Result<()> {
-        let mut f = fs::File::create(&tmp)?;
+        let mut f = { use std::os::unix::fs::OpenOptionsExt; fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)? };
         f.write_all(body.as_bytes())?;
-        f.sync_all()?; { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600)); }
+        f.sync_all()?;
         drop(f);
         fs::rename(&tmp, path)?;
         Ok(())

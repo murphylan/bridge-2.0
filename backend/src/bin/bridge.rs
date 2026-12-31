@@ -538,15 +538,15 @@ fn backup_init(c:&Config,p:&StartConfig,backup:&Path)->R<()>{
     }
     Ok(())
 }
-fn restore_init(c:&Config,backup:&Path)->R<()>{
+fn restore_init(c:&Config,p:&StartConfig,backup:&Path)->R<()>{
     for name in ["bridge.sqlite3","bridge.sqlite3-wal","bridge.sqlite3-shm","backend.log","web.log","nats.log","patrol-gpt-capture.json","patrol-muse-capture.json"]{
         let src=backup.join(name);
         if src.exists(){fs::copy(&src,c.data_dir.join(name)).map_err(|e|e.to_string())?;}
     }
     let js=backup.join("nats-store");
-    if js.exists(){let _=Command::new("cp").args(["-R"]).arg(&js).arg(c.data_dir.join("nats-store-restore")).status();}
+    if js.exists(){let _=Command::new("cp").args(["-R"]).arg(&js).arg(&p.store).status();}
     let st=backup.join("state.json");
-    if st.exists(){let _=fs::copy(&st,c.data_dir.join("state.json"));}
+    if st.exists(){let _=fs::copy(&st,&p.state);}
     Ok(())
 }
 fn init_inner(c:&Config,path:Option<&Path>)->R<()>{
@@ -572,7 +572,7 @@ fn init_inner(c:&Config,path:Option<&Path>)->R<()>{
         Ok(())
     })();
     if let Err(e)=result{
-        match restore_init(c,&backup){Ok(())=>{match start_inner(c,path){Ok(())=>return Err(format!("init failed, restored: {e}")),Err(se)=>return Err(format!("init failed {e}; restore ok but start failed: {se}"))}},Err(re)=>return Err(format!("init failed {e}; restore failed: {re}"))}
+        match restore_init(c,&p,&backup){Ok(())=>{match start_inner(c,path){Ok(())=>return Err(format!("init failed, restored: {e}")),Err(se)=>return Err(format!("init failed {e}; restore ok but start failed: {se}"))}},Err(re)=>return Err(format!("init failed {e}; restore failed: {re}"))}
     }
     start_inner(c,path)?;
     let _=fs::remove_file(&stage);

@@ -279,6 +279,19 @@ fn prior_unclosed_proof(state_file: &Path, target: &str, seq: u64) -> Option<Str
         read_proof_file(&e.path(), &id, None).map(|_| id)
     })
 }
+fn match_own_draft(state_file: &Path, target: &str, seq: u64, fp: &str) -> Option<RecoverProof> {
+    let dir = state_file.parent()?;
+    let prefix = format!("{}.proof-{target}-", state_file.file_name()?.to_string_lossy());
+    let mut found: Vec<RecoverProof> = Vec::new();
+    for e in std::fs::read_dir(dir).ok()?.filter_map(|e| e.ok()) {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(s) = name.strip_prefix(&prefix).and_then(|n| n.strip_suffix(".json")).and_then(|n| n.parse::<u64>().ok()) else { continue };
+        if s >= seq { continue; }
+        let id = format!("{target}:{s}");
+        if let Some(p) = read_proof_file(&e.path(), &id, Some(fp)) { found.push(p); }
+    }
+    if found.len() == 1 { found.pop() } else { None }
+}
 fn proof_file_path(state_file: &Path, id: &str) -> PathBuf {
     let sanitized: String = id.chars().map(|c|
         if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c }

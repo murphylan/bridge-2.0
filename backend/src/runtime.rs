@@ -1,3 +1,5 @@
+const SEND_WAIT_SECS: u64 = 30;
+const SEND_REAP_SECS: u64 = 10;
 use crate::channel::{Channel, FETCH_BUSY};
 use crate::gpt_adapter::{body_fingerprint, confirm_delivery, merge_latest_stage, read_proof_file, reconcile_confirm, reconcile_confirm_proof, verify_reconcile_credential, ClearOutcome, GptAdapter, RecoverProof, SendOutcome, Turn};
 use crate::heartbeat::{Heartbeat, Tick};
@@ -854,10 +856,10 @@ impl Runtime {
             }
             outcome
         });
-        match tokio::time::timeout(Duration::from_secs(30), &mut handle).await {
+        match tokio::time::timeout(Duration::from_secs(SEND_WAIT_SECS), &mut handle).await {
             Ok(Ok(outcome)) => Some(outcome),
             Ok(Err(e)) => Some(SendOutcome::Unknown(format!("send_join:{e}"))),
-            Err(_) => match tokio::time::timeout(Duration::from_secs(10), &mut handle).await {
+            Err(_) => match tokio::time::timeout(Duration::from_secs(SEND_REAP_SECS), &mut handle).await {
                 Ok(Ok(outcome)) => Some(outcome),
                 Ok(Err(e)) => Some(SendOutcome::Unknown(format!("send_join:{e}"))),
                 Err(_) => {

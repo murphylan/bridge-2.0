@@ -166,9 +166,9 @@ const steps=['会话读取','解析去重','通道排队','PM 转发','送达确
 // Single selection rule shared by lane rendering and the
 // flow animation trigger: prefer an in-flight message,
 // otherwise the latest normal message for the target.
-function laneRow(snap:any,t:Target){
- const candidates=snap?.recentCommunications?.filter((r:any)=>r.target===t&&r.kind==='normal').sort((a:any,b:any)=>b.atMs-a.atMs)??[];
- return candidates.find((r:any)=>['attempting','waiting','recoverable'].includes(r.state))??candidates[0];
+function laneRow(snap:Snapshot|null,t:Target){
+ const candidates=snap?.recentCommunications?.filter(r=>r.target===t&&r.kind==='normal').sort((a,b)=>b.atMs-a.atMs)??[];
+ return candidates.find(r=>['attempting','waiting','recoverable'].includes(r.state))??candidates[0];
 }
 function elapsed(ms?:number|null){
  if(ms==null||ms<0||!Number.isFinite(ms))return '—';

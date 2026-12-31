@@ -133,6 +133,11 @@ pub struct ProjectCreate {
     #[serde(default)]
     pub repository: Option<String>,
 }
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProjectPatch {
+    pub repository: Option<String>,
+}
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskCheck {
@@ -551,6 +556,12 @@ impl Factory {
         }
         tx.commit().await.map_err(db_err)?;
         self.project(&input.id).await
+    }
+    pub async fn patch_project_repository(&self, id: &str, repository: Option<String>) -> Result<Project, FactoryError> {
+        let r = sqlx::query("UPDATE projects SET repository=? WHERE id=?")
+            .bind(&repository).bind(id).execute(&self.pool).await.map_err(db_err)?;
+        if r.rows_affected() == 0 { return Err(FactoryError::NotFound(format!("project {id}"))); }
+        self.project(id).await
     }
     pub async fn project(&self, id: &str) -> Result<Project, FactoryError> {
         let r = sqlx::query("SELECT id,name,root,repository,created_at FROM projects WHERE id=?")

@@ -3598,6 +3598,11 @@ mod tests {
         assert_eq!(merged.matches("--- seq=").count(),3);
         assert!(merged.find("seq=183").unwrap()
             <merged.find("seq=185").unwrap());
+        // D08: merged body exact content, order, boundaries.
+        let m3=vec![(11,"first".to_string()),(12,"second".to_string()),
+                    (13,"third".to_string())];
+        assert_eq!(merge_batch_body("gpt",&m3),
+            "[Bridge backlog batch gpt:11-13 count=3]\n--- seq=11 ---\nfirst\n--- seq=12 ---\nsecond\n--- seq=13 ---\nthird\n");
         // Batch state round-trips (restart: ack cursor kept).
         let st=State::Batch{created:"c".into(),cutoff:190,
             members:vec![(183,"f1".into()),(185,"f2".into())],

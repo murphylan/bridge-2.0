@@ -590,7 +590,7 @@ fn init_inner(c:&Config,path:Option<&Path>)->R<()>{
         let rt=tokio::runtime::Runtime::new().map_err(|e|e.to_string())?;
         let token=c.nats_token().map_err(|e|e.to_string())?;
         rt.block_on(async{
-            let ch=Channel::connect(&c.services.nats_url,&token).await.map_err(|e|e.to_string())?;
+            let ch=Channel::connect(&c.nats_url,&token).await.map_err(|e|e.to_string())?;
             ch.purge_acked_history(&protected).await.map_err(|e|e.to_string())
         })?;
     }

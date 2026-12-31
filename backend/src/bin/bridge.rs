@@ -542,7 +542,7 @@ fn command_lock(c:&Config)->R<File>{
         match f.try_lock() {
             Ok(()) => return Ok(f),
             Err(fs::TryLockError::Error(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => return Err("another CLI command running".into()),
+            Err(e) => return Err(format!("another CLI command running: {e:?}")),
         }
     }
 }

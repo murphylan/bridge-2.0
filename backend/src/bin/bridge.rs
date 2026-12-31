@@ -543,18 +543,24 @@ fn restore_init(c:&Config,backup:&Path)->R<()>{
         let src=backup.join(name);
         if src.exists(){fs::copy(&src,c.data_dir.join(name)).map_err(|e|e.to_string())?;}
     }
+    let js=backup.join("nats-store");
+    if js.exists(){let _=Command::new("cp").args(["-R"]).arg(&js).arg(c.data_dir.join("nats-store-restore")).status();}
+    let st=backup.join("state.json");
+    if st.exists(){let _=fs::copy(&st,c.data_dir.join("state.json"));}
     Ok(())
 }
 fn init_inner(c:&Config,path:Option<&Path>)->R<()>{
     let p=preflight(c,path)?;
+    let stamp0=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d|d.as_secs()).unwrap_or(0);
+    if c.data_dir.join(format!("backup-init-{stamp0}")).exists(){return Err("backup dir exists".into());}
     stop_inner(c)?;
     let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d|d.as_secs()).unwrap_or(0);
     let backup=c.data_dir.join(format!("backup-init-{stamp}"));
     let stage=c.data_dir.join(".init-stage");
     if backup.exists(){return Err("backup dir exists".into());}
-    let _=fs::write(&stage,format!("BackingUp {}",backup.display()));
+    fs::write(&stage,format!("BackingUp {}",backup.display())).map_err(|e|e.to_string())?;
     if let Err(e)=backup_init(c,&p,&backup){let _=start_inner(c,path);return Err(format!("backup failed, original retained: {e}"));}
-    let _=fs::write(&stage,format!("Cleaning {}",backup.display()));
+    fs::write(&stage,format!("Cleaning {}",backup.display())).map_err(|e|e.to_string())?;
     let result=(||->R<()>{
         let db=c.data_dir.join("bridge.sqlite3");
         if db.exists(){
@@ -568,8 +574,8 @@ fn init_inner(c:&Config,path:Option<&Path>)->R<()>{
     if let Err(e)=result{
         match restore_init(c,&backup){Ok(())=>{match start_inner(c,path){Ok(())=>return Err(format!("init failed, restored: {e}")),Err(se)=>return Err(format!("init failed {e}; restore ok but start failed: {se}"))}},Err(re)=>return Err(format!("init failed {e}; restore failed: {re}"))}
     }
-    let _=fs::remove_file(&stage);
     start_inner(c,path)?;
+    let _=fs::remove_file(&stage);
     println!("init complete; backup {}",backup.display());
     Ok(())
 }

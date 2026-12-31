@@ -372,10 +372,10 @@ pub fn protected_seqs(state_file: &Path) -> Result<std::collections::HashSet<u64
         if let State::Batch { members, .. } = &s {
             for (seq, _) in members { out.insert(*seq); }
         }
-        if k.starts_with("gpt:") || k.starts_with("muse:") {
-            let seq = k.rsplit(':').next().and_then(|x| x.parse::<u64>().ok()).ok_or("state id parse failed")?;
-            out.insert(seq);
-        } else if k.starts_with("batch:") || k.starts_with("nudge:") {
+        if let Some(rest) = k.strip_prefix("gpt:").or_else(|| k.strip_prefix("muse:")) {
+            if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) { return Err("state id parse failed".into()); }
+            out.insert(rest.parse::<u64>().map_err(|_| "state id parse failed")?);
+        } else if matches!(k, "batch:gpt" | "batch:muse") || (k.starts_with("nudge:gpt:") || k.starts_with("nudge:muse:")) {
         } else {
             return Err("unknown state id".into());
         }

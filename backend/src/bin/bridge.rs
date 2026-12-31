@@ -524,24 +524,51 @@ fn command_lock(c:&Config)->R<File>{
     f.try_lock().map_err(|_| "another CLI command running")?;
     Ok(f)
 }
-fn init_inner(c:&Config,path:Option<&Path>)->R<()>{
-    preflight(c,path)?;
-    stop_inner(c)?;
-    let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d|d.as_secs()).unwrap_or(0);
-    let backup=c.data_dir.join(format!("backup-init-{stamp}"));
-    fs::create_dir_all(&backup).map_err(|e|e.to_string())?;
-    for name in ["bridge.sqlite3","bridge.sqlite3-wal","bridge.sqlite3-shm","backend.log","web.log","runtime-state.json","patrol-state.json"]{
+fn backup_init(c:&Config,p:&StartConfig,backup:&Path)->R<()>{
+    fs::create_dir_all(backup).map_err(|e|e.to_string())?;
+    for name in ["bridge.sqlite3","bridge.sqlite3-wal","bridge.sqlite3-shm","backend.log","web.log","nats.log","patrol-gpt-capture.json","patrol-muse-capture.json"]{
         let src=c.data_dir.join(name);
         if src.exists(){fs::copy(&src,backup.join(name)).map_err(|e|e.to_string())?;}
     }
-    // Clean completed tasks and shell history via sqlite3 CLI if available
-    let db=c.data_dir.join("bridge.sqlite3");
-    if db.exists(){
-        let sql="BEGIN; DELETE FROM task_checks WHERE task_id IN (SELECT id FROM tasks WHERE status='Completed'); DELETE FROM tasks WHERE status='Completed'; DELETE FROM shell_executions WHERE status IN ('succeeded','failed','timed_out','spawn_failed') AND notify_status NOT IN ('pending','queued','unknown'); COMMIT;";
-        let st=Command::new("sqlite3").arg(&db).arg(sql).status().map_err(|e|e.to_string())?;
-        if !st.success(){return Err("init cleanup failed; backup retained".into());}
+    if p.state.exists(){fs::copy(&p.state,backup.join("state.json")).map_err(|e|e.to_string())?;}
+    if p.store.exists(){
+        let dst=backup.join("nats-store"); fs::create_dir_all(&dst).map_err(|e|e.to_string())?;
+        let st=Command::new("cp").args(["-R"]).arg(&p.store).arg(&dst).status().map_err(|e|e.to_string())?;
+        if !st.success(){return Err("jetstream backup failed".into());}
     }
-    for name in ["backend.log","web.log"]{let f=c.data_dir.join(name);if f.exists(){let _=fs::write(&f,"");}}
+    Ok(())
+}
+fn restore_init(c:&Config,backup:&Path)->R<()>{
+    for name in ["bridge.sqlite3","backend.log","web.log","nats.log"]{
+        let src=backup.join(name);
+        if src.exists(){fs::copy(&src,c.data_dir.join(name)).map_err(|e|e.to_string())?;}
+    }
+    Ok(())
+}
+fn init_inner(c:&Config,path:Option<&Path>)->R<()>{
+    let p=preflight(c,path)?;
+    stop_inner(c)?;
+    let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d|d.as_secs()).unwrap_or(0);
+    let backup=c.data_dir.join(format!("backup-init-{stamp}"));
+    let stage=c.data_dir.join(".init-stage");
+    let result=(||->R<()>{
+        backup_init(c,&p,&backup)?;
+        fs::write(&stage,backup.display().to_string()).map_err(|e|e.to_string())?;
+        let db=c.data_dir.join("bridge.sqlite3");
+        if db.exists(){
+            let sql="BEGIN; DELETE FROM task_checks WHERE task_id IN (SELECT id FROM tasks WHERE status='Completed'); DELETE FROM tasks WHERE status='Completed'; DELETE FROM shell_executions WHERE status IN ('succeeded','failed','timed_out','spawn_failed') AND notify_status='unavailable'; COMMIT;";
+            let st=Command::new("sqlite3").arg(&db).arg(sql).status().map_err(|e|e.to_string())?;
+            if !st.success(){return Err("init cleanup failed".into());}
+        }
+        for name in ["backend.log","web.log","nats.log"]{let f=c.data_dir.join(name);if f.exists(){fs::write(&f,"").map_err(|e|e.to_string())?;}}
+        Ok(())
+    })();
+    if let Err(e)=result{
+        let _=restore_init(c,&backup);
+        let _=start_inner(c,path);
+        return Err(format!("init failed, restored: {e}"));
+    }
+    let _=fs::remove_file(&stage);
     start_inner(c,path)?;
     println!("init complete; backup {}",backup.display());
     Ok(())

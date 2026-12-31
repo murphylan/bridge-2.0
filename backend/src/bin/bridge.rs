@@ -396,8 +396,10 @@ fn stop_record(c:&Config,s:&Svc,r:&Record,mut child:Option<&mut Child>)->R<()>{
     }
     let r=&effective;
     if owned(&r.root)? { signal(&r.root)?; }
+    if let Some(l)=&r.listener { if l.pid!=r.root.pid && owned(l)? { signal(l)?; } }
     let deadline=Instant::now()+Duration::from_secs(65);
-    let mut child_signalled=false;
+    let mut killed=false;
+    let mut kill_deadline=None;
     loop {
         if let Some(p)=child.as_deref_mut(){let _=p.try_wait();}
         let root=identity(r.root.pid)?;
@@ -406,7 +408,6 @@ fn stop_record(c:&Config,s:&Svc,r:&Record,mut child:Option<&mut Child>)->R<()>{
             Some(l) if l.pid!=r.root.pid=>{
                 let current=identity(l.pid)?;
                 if current.as_ref().is_some_and(|id|id!=l){return Err("listener pid reused during stop".into());}
-                if root.is_none()&&current.is_some()&&!child_signalled{signal(l)?;child_signalled=true;}
                 current.is_some()
             }
             _=>false,
@@ -416,7 +417,15 @@ fn stop_record(c:&Config,s:&Svc,r:&Record,mut child:Option<&mut Child>)->R<()>{
             match fs::remove_file(c.data_dir.join(s.file)) {Ok(())=>{},Err(e) if e.kind()==io::ErrorKind::NotFound=>{},Err(e)=>return Err(e.to_string())}
             return Ok(());
         }
-        if Instant::now()>=deadline { return Err("stop timeout; record retained".into()); }
+        if Instant::now()>=deadline && !killed {
+            killed=true;
+            let mut any=false;
+            if owned(&r.root)? { any|=Command::new("kill").args(["-KILL",&r.root.pid.to_string()]).status().map(|s|s.success()).unwrap_or(false); }
+            if let Some(l)=&r.listener { if l.pid!=r.root.pid && owned(l)? { any|=Command::new("kill").args(["-KILL",&l.pid.to_string()]).status().map(|s|s.success()).unwrap_or(false); } }
+            if !any { return Err("stop timeout; record retained".into()); }
+            kill_deadline=Some(Instant::now()+Duration::from_secs(5));
+        }
+        if kill_deadline.is_some_and(|d|Instant::now()>=d) { return Err("stop timeout after SIGKILL; record retained".into()); }
         thread::sleep(Duration::from_millis(100));
     }
 }
@@ -578,6 +587,23 @@ mod tests{
         let dotted="services.nudge_enabled = true # c\r\n";
         assert!(stamp_matches_text(stamp_of(dotted.as_bytes()),"services.nudge_enabled = false # c\r\n"));
         assert!(!stamp_matches_text(stamp_of(dotted.as_bytes()),"services.nudge_enabled=false # c\r\n"));
+    }
+    #[test]
+    fn stop_record_sigkills_sigterm_ignoring_process(){
+        let dir=std::env::temp_dir().join(format!("bridge-stop-test-{}",std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut c=Config::defaults().unwrap(); c.data_dir=dir.clone();
+        let s=Svc{name:"web",file:"web.pid",port:19999};
+        let mut child=Command::new("sh").args(["-c","trap '' TERM; while :; do :; done"]).spawn().unwrap();
+        thread::sleep(Duration::from_millis(300));
+        let id=identity(child.id()).unwrap().unwrap();
+        let r=Record{role:"web".into(),port:19999,config_stamp:0,root:id.clone(),listener:Some(id)};
+        fs::write(dir.join("web.pid"),serde_json::to_string(&r).unwrap()).unwrap();
+        let result=stop_record(&c,&s,&r,Some(&mut child));
+        let _=child.kill(); let _=child.wait();
+        assert!(result.is_ok(),"{result:?}");
+        assert!(!dir.join("web.pid").exists());
+        fs::remove_dir_all(&dir).unwrap();
     }
     #[test]
     fn snapshot_requires_actual_pid(){

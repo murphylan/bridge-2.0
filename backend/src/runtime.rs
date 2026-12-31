@@ -3961,15 +3961,15 @@ mod tests {
         let muse = Arc::new(crate::muse_adapter::MuseAdapter{cli:vec![muse_cli.to_string_lossy().into_owned()],session_id:"sess-1".into()});
         let file = tmp_state(&format!("t0124-{run}")); let _ = std::fs::remove_file(&file);
         let proof_path = proof_file_path(&file,"gpt:1");
-        std::fs::write(&proof_path, serde_json::json!({"async_write":false,"fingerprint":fp,"message_id":"gpt:1","pre_submit_users":["before"],"presses":null,"readback":true,"session":"s","stage":"maybe_submitted","submission_not_invoked":false,"wrote":true,"body":body1}).to_string()).unwrap();
         let rt = Arc::new(Runtime::load(file.clone()));
         rt.commit("gpt:1", Some(State::Parked{before:vec![Turn{role:"user".into(),text:"before".into()}],first_unknown_ms:now_ms(),reason:"maybe_submitted_unconfirmed".into(),ack_confirmed:true,session:Some("s".into()),message_id:Some("gpt:1".into()),fingerprint:Some(fp.clone()),stage:Some("maybe_submitted".into()),attempts:1}));
+        std::fs::write(&proof_path, serde_json::json!({"async_write":false,"fingerprint":fp,"message_id":"gpt:1","pre_submit_users":["before"],"presses":null,"readback":true,"session":"s","stage":"maybe_submitted","submission_not_invoked":false,"wrote":true,"body":body1}).to_string()).unwrap();
         let hb = Arc::new(crate::heartbeat::Heartbeat::start(Duration::from_secs(5)).unwrap());
         let cancel = tokio_util::sync::CancellationToken::new();
         let task = { let (rt,hb,gpt,muse,ch,cancel,dir)=(rt.clone(),hb.clone(),gpt.clone(),muse.clone(),ch.clone(),cancel.clone(),dir.clone()); tokio::spawn(async move{rt.run_ticks(&hb,&gpt,&muse,&ch,0,5_000,cancel,dir).await;}) };
         tokio::time::sleep(Duration::from_secs(25)).await; cancel.cancel(); let _ = tokio::time::timeout(Duration::from_secs(10),task).await;
         let c = telemetry.snapshot(None).4.get("gpt").cloned().unwrap_or_default();
-        eprintln!("t0124 delivered={} ack={} info={:?} state={:?}",c.delivered,c.ack,ch.consumer_info("gpt").await,rt.states.lock().unwrap().get("gpt:1"));
+        eprintln!("t0124 proof_path={} exists={} read_none={:?} read_fp={:?} state_file={}",proof_path.display(),proof_path.exists(),crate::gpt_adapter::read_proof_file(&proof_path,"gpt:1",None).map(|p|p.stage),crate::gpt_adapter::read_proof_file(&proof_path,"gpt:1",Some(&fp)).map(|p|p.stage),file.display()); eprintln!("t0124 delivered={} ack={} info={:?} state={:?}",c.delivered,c.ack,ch.consumer_info("gpt").await,rt.states.lock().unwrap().get("gpt:1"));
         assert_eq!(ch.consumer_info("gpt").await, Some((0,0)));
     }
     #[tokio::test]

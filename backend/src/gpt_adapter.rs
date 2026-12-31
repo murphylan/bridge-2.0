@@ -975,6 +975,14 @@ impl GptAdapter {
                             _ => "postwrite_uncertain",
                         };
                         SendOutcome::Unknown(reason.into())
+                    } else if proof_file.is_some_and(|p| !p.exists()) {
+                        // R03: AXValue is always preceded by a
+                        // persisted write_pending proof, so an
+                        // absent proof proves zero write this
+                        // attempt (timeout in restore/scan):
+                        // safe Wait retry, never Parked.
+                        eprintln!("proof_absent_zero_write message_id={message_id}");
+                        SendOutcome::Failed("prewrite_code=32".into())
                     } else {
                         SendOutcome::Unknown("worker_uncertain".into())
                     }

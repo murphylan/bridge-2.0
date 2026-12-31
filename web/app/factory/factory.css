@@ -35,6 +35,10 @@
 .factory .communication-panel .big .num{font-size:1.15em}
 .factory .communication-panel .direction-count{font-size:.85em}
 .factory .communication-panel{padding-bottom:.4em}
+.factory .flow-grid b{font-size:1em;line-height:1.1}
+.factory .communication-panel .main-delivered small{font-size:.8em}
+.factory .flow-grid b{font-size:1em;line-height:1.1}
+.factory .communication-panel .main-delivered small{font-size:.8em}
 .factory .flow-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:.05em .5em}
 .factory .flow-grid button{display:flex;flex-direction:row;align-items:baseline;gap:.35em}
 .factory .num{display:inline-block;font-variant-numeric:tabular-nums;white-space:nowrap}

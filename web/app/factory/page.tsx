@@ -175,16 +175,34 @@ function Scene({onMessage}:{onMessage:(id:string)=>void}){
  const alarms={gpt:backlogAlarm(snap,'gpt',now,chanFresh),muse:backlogAlarm(snap,'muse',now,chanFresh)};
  const live=!stale&&snap?.communication?.state==='fresh';
  const prior=useRef<Record<string,string>>({});
+ const [flowing,setFlowing]=useState<Record<string,boolean>>({});
+ const flowTimers=useRef<Record<string,ReturnType<typeof setTimeout>>>({});
  const motion=live&&chanFresh&&snap?.heartbeat?.value?.running&&snap.heartbeat.state==='fresh'&&!heartbeatCountdown(snap.heartbeat,now).overdue;
+ // Current-flow light only on a real new message event while
+ // motion is live and the page is visible; it stops by itself
+ // and never simulates business data.
+ useEffect(()=>{
+  const stop=()=>{Object.values(flowTimers.current).forEach(clearTimeout);flowTimers.current={};setFlowing({});};
+  const onVis=()=>{if(document.visibilityState!=='visible')stop();};
+  document.addEventListener('visibilitychange',onVis);
+  if(!motion)stop();
+  return ()=>document.removeEventListener('visibilitychange',onVis);
+ },[motion]);
  useEffect(()=>{
   const next:Record<string,string>={};
   for(const t of ['gpt','muse']){
    const r=snap?.recentCommunications?.filter(x=>x.target===t&&x.kind==='normal').sort((a,b)=>b.atMs-a.atMs)[0];
    if(!motion||!r)continue;
    next[t]=r.id+':'+r.state+':'+r.atMs;
-   if(prior.current[t]&&prior.current[t]!==next[t]&&!window.matchMedia('(prefers-reduced-motion: reduce)').matches){
+   if(prior.current[t]&&prior.current[t]!==next[t]&&document.visibilityState==='visible'&&!window.matchMedia('(prefers-reduced-motion: reduce)').matches){
+    // Flow traverses only arrows before the actual current
+    // station (.passed); waiting/exception states never light
+    // later nodes. Node glow delay matches segment travel.
+    setFlowing(f=>({...f,[t]:true}));
+    clearTimeout(flowTimers.current[t]);
+    flowTimers.current[t]=setTimeout(()=>setFlowing(f=>({...f,[t]:false})),900);
     document.querySelectorAll('.route-map .'+t+' .station.passed').forEach((el,i)=>{
-     el.animate([{boxShadow:'none'},{boxShadow:'0 0 1em var(--lane)'},{boxShadow:'none'}],{delay:i*130,duration:450});
+     el.animate([{boxShadow:'none'},{boxShadow:'0 0 1em var(--lane)'},{boxShadow:'none'}],{delay:(i+1)*130,duration:450});
     });
    }
   }
@@ -218,7 +236,7 @@ function Scene({onMessage}:{onMessage:(id:string)=>void}){
   const confirm=done&&attempt&&active?elapsed(active.atMs-attempt.atMs):'—';
   const age=queued?elapsed(alarms[t].pending.blockedMs):live&&active&&['waiting','attempting','recoverable'].includes(active.state)?elapsed(now-active.atMs):'—';
   const tone=issue?'bad':queued||active?.state==='waiting'?'a':done?'g':'b';
-  return <div className={'lane '+t+' '+(rev?'reverse':'forward')}>
+  return <div className={'lane '+t+' '+(rev?'reverse':'forward')+(flowing[t]?' flowing':'')}>
     <div className="lane-title"><span>{from} → {to}</span>
      <small>{active?'#'+active.id.split(':').pop():''}</small>
      <span className={'push '+tone}>{!live?'快照未更新':label}{done&&confirm!=='—'?' · 确认 '+confirm:age!=='—'?' · '+age:''}</span>

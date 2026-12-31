@@ -234,4 +234,14 @@
 .factory .current-panel .track{flex-shrink:0}
 .factory .current-panel .spread{gap:2px}
 
+/* D12 current-flow: light travels the existing connector
+   arrows only while a real event is flowing (.flowing set
+   from page.tsx motion + new message). Forward lane
+   GPT->Muse left-to-right; reverse lane Muse->GPT
+   right-to-left via reversed animation. Only .passed
+   arrows (before the actual current station) flow. */
+@keyframes currentflow{from{background-position:200% 0}to{background-position:-100% 0}}
+.factory .lane.flowing .station.passed:not(:last-child)::after{background:linear-gradient(90deg,var(--lane) 0%,#ffffff 50%,var(--lane) 100%);background-size:200% 100%;animation:currentflow .52s linear}
+.factory .lane.reverse.flowing .station.passed:not(:last-child)::after{animation-direction:reverse}
+@media(prefers-reduced-motion:reduce){.factory .lane.flowing .station.passed:not(:last-child)::after{animation:none}}
 .factory .r{color:#f87171}

@@ -306,7 +306,7 @@ function StatusBar(){
    const data=await r.json().catch(()=>null);
    if(!r.ok||!data?.effective)throw new Error('切换失败 '+(data?.error??r.status));
    setLocal({v:data.effective,at:Date.now()});
-  }catch(e){setErr(e instanceof Error?e.message:'切换失败');setLocal(null);setRecoverAt(Date.now());}
+  }catch(e){setErr(e instanceof Error?e.message:'切换失败');setLocal(null);setRecoverAt(snap?.generatedAtMs??0);}
   finally{busyRef.current=false;setBusy(false);}
  };
  const inspect=useContext(OpenDetail),now=useNow();

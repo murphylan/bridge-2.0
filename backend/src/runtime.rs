@@ -827,6 +827,7 @@ impl Runtime {
             if let Some(t) = crate::telemetry::global() {
                 let nudge = id_owned.starts_with("nudge:");
                 t.record(if nudge { "nudge_attempt" } else { "attempt" }, "runtime", Some(&target_owned), Some(&id_owned), None);
+                if !nudge { t.record("consumed", "runtime", Some(&target_owned), Some(&id_owned), None); }
                 t.recent_upsert(&id_owned, &target_owned, if nudge { "nudge" } else { "normal" }, "attempting", &body, None);
             }
             let outcome = if is_gpt {
@@ -1101,7 +1102,9 @@ impl Runtime {
                     // completion; consumer_info below is telemetry
                     // only and must not delay publication (fresh
                     // window has zero margin vs patrol period).
+                    let patrol_start = std::time::Instant::now();
                     let capture = patrol.tick_source(agent, source_session, read, &ch, &snap).await;
+                    if let Some(t) = crate::telemetry::global() { t.patrol_ms(agent.subject(), patrol_start.elapsed().as_millis() as u64); }
                     if agent == Agent::Gpt && read_ok {
                         // Wake gpt deliver now: gate sees age~0
                         // instead of next-heartbeat phase delay.

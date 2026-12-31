@@ -1133,7 +1133,7 @@ impl Factory {
     /// (total, running, latest) for the factory snapshot.
     pub async fn shell_snapshot(
         &self,
-    ) -> Result<(i64, i64, Option<ShellExecution>), FactoryError> {
+    ) -> Result<(i64, i64, i64, i64, Option<ShellExecution>), FactoryError> {
         let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM shell_executions")
             .fetch_one(&self.pool)
             .await
@@ -1151,6 +1151,8 @@ impl Factory {
         .await
         .map_err(db_err)?;
         let latest = row.as_ref().map(shell_from_row).transpose()?;
-        Ok((total, running, latest))
+        let succeeded: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM shell_executions WHERE status='succeeded'").fetch_one(&self.pool).await.map_err(db_err)?;
+        let failed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM shell_executions WHERE status IN ('failed','timed_out','spawn_failed')").fetch_one(&self.pool).await.map_err(db_err)?;
+        Ok((total, running, succeeded, failed, latest))
     }
 }

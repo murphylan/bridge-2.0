@@ -1104,13 +1104,13 @@ async fn shell_sample(st: &ApiState, now: i64) -> serde_json::Value {
         return sample("unavailable", None, "executor", json!({"tools":tools}));
     };
     match f.shell_snapshot().await {
-        Ok((total, running, latest)) => sample(
+        Ok((total, running, succeeded, failed, latest)) => sample(
             "fresh",
             Some(now),
             "executor",
             json!({
                 "total": total,
-                "running": running,
+                "running": running, "succeeded": succeeded, "failed": failed,
                 "inFlight": st.shell.running(),
                 "latest": latest.map(|e| json!({
                     "requestId": e.request_id,

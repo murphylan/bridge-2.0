@@ -53,6 +53,10 @@ pub fn parse_task_id(body: &str) -> Option<String> {
 #[serde(rename_all = "camelCase")]
 pub struct Counts {
     pub published: u64,
+    pub discovered: u64,
+    pub deduped: u64,
+    pub consumed: u64,
+    pub patrol_last_ms: Option<u64>,
     pub attempts: u64,
     pub delivered: u64,
     pub failed: u64,
@@ -126,6 +130,7 @@ struct Inner {
     recent: VecDeque<Recent>,
     counts: HashMap<String, Counts>,
     failed_ids: std::collections::HashSet<String>,
+    consumed_ids: std::collections::HashSet<String>,
     nudge_attempts: u64,
     nudge_delivered: u64,
     alerts: HashMap<String, String>,
@@ -150,6 +155,7 @@ impl Telemetry {
                 recent: VecDeque::new(),
                 counts: HashMap::new(),
                 failed_ids: std::collections::HashSet::new(),
+                consumed_ids: std::collections::HashSet::new(),
                 nudge_attempts: 0,
                 nudge_delivered: 0,
                 alerts: HashMap::new(),
@@ -180,10 +186,14 @@ impl Telemetry {
                 && failed_key.as_ref().is_some_and(|k| g.failed_ids.insert(k.clone()));
             let uncount_failed = kind == "delivered"
                 && failed_key.as_ref().is_some_and(|k| g.failed_ids.remove(k));
+            let consumed_new = kind == "consumed" && failed_key.as_ref().is_some_and(|k| g.consumed_ids.insert(k.clone()));
             if let Some(t) = target {
                 let c = g.counts.entry(t.to_string()).or_default();
                 match kind {
                     "published" => c.published += 1,
+                    "discovered" => c.discovered += 1,
+                    "deduped" => c.deduped += 1,
+                    "consumed" => { if consumed_new { c.consumed += 1; } }
                     "attempt" => c.attempts += 1,
                     "delivered" => { c.delivered += 1;
                         if uncount_failed { c.failed = c.failed.saturating_sub(1); } }
@@ -310,6 +320,11 @@ impl Telemetry {
                 g.last_recovered = Some((key.clone(), now_ms()));
             }
             else { g.alerts.insert(key, "consumer_info_unavailable".into()); }
+        }
+    }
+    pub fn patrol_ms(&self, target: &str, ms: u64) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.counts.entry(target.into()).or_default().patrol_last_ms = Some(ms);
         }
     }
     pub fn agent_snapshot(&self, target: &str, valid: bool, observed: u64, changed: u64) {

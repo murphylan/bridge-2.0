@@ -624,7 +624,7 @@ impl Patrol {
             if stream.as_ref().is_some_and(|s| retry_protected(&p, s, now_ms(), same_session)) {
                 match Self::publish_intent(agent, &p, ch).await {
                     Some(ack) => {
-                        if !ack.duplicate { outcome.published += 1; }
+                        if ack.duplicate { crate::telemetry::record("deduped", agent.subject(), Some(agent.other().subject()), Some(&p.id), None); } else { outcome.published += 1; }
                         outcome.confirmed = self.commit_pending(agent);
                     }
                     _ => Self::diagnostic(agent, "capture_unknown", "pending_puback_unknown"),
@@ -674,6 +674,7 @@ impl Patrol {
                 Self::diagnostic(agent, "capture_unknown", "stream_metadata");
                 return outcome;
             };
+            crate::telemetry::record("discovered", agent.subject(), Some(agent.other().subject()), Some(&candidate.id), None);
             let p = Pending {
                 id: candidate.id, body: candidate.body, target: agent.other().subject().into(),
                 stream: identity, at_ms: now_ms(), after: candidate.after, unknown: false,
@@ -682,7 +683,7 @@ impl Patrol {
             self.local_pending[idx] = true;
             match Self::publish_intent(agent, &p, ch).await {
                 Some(ack) => {
-                    if !ack.duplicate { outcome.published += 1; }
+                    if ack.duplicate { crate::telemetry::record("deduped", agent.subject(), Some(agent.other().subject()), Some(&p.id), None); } else { outcome.published += 1; }
                     if !self.commit_pending(agent) { return outcome; }
                     outcome.confirmed = true;
                 }

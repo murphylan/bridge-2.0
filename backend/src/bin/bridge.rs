@@ -617,13 +617,13 @@ fn init_inner(c:&Config,path:Option<&Path>)->R<()>{
             rt.block_on(async{let ch=Channel::connect(&c.nats_url,&token).await.map_err(|e|e.to_string())?;ch.purge_acked_history(&protected).await.map_err(|e|e.to_string())})?;
             Ok(())
         })();
-        let stop=match state(c,&nats){St::Running(r)=>stop_record(c,&nats,&r,None),_=>Ok(())};
+        let stop=match state(c,&nats){St::Running(r)=>stop_record(c,&nats,&r,None),St::Stopped=>Ok(()),_=>Err("nats state unknown".into())};
         stop?; purge?;
         for name in ["backend.log","web.log","nats.log"]{let f=c.data_dir.join(name);if f.exists(){fs::write(&f,"").map_err(|e|e.to_string())?;}}
         Ok(())
     })();
     if let Err(e)=result{
-        if let Ok(list)=svcs(c){if list.iter().any(|s|matches!(state(c,s),St::Running(_))){return Err(format!("init failed {e}; service still running, backup retained {}",backup.display()));}}
+        let list=svcs(c)?; if !list.iter().all(|s|matches!(state(c,s),St::Stopped)){return Err(format!("init failed {e}; services not confirmed stopped, backup retained {}",backup.display()));}
         match restore_init(c,&p,&backup){Ok(())=>{if let Err(se)=write_stage(&stage,"Cleaned",&backup){return Err(format!("stage update failed: {se}"));}match start_inner(c,path){Ok(())=>return Err(format!("init failed, restored: {e}")),Err(se)=>return Err(format!("init failed {e}; restore ok but start failed: {se}"))}},Err(re)=>return Err(format!("init failed {e}; restore failed: {re}"))}
     }
     write_stage(&stage,"Cleaned",&backup)?;

@@ -334,7 +334,7 @@ function Runtime({open}:{open:()=>void}){
  const consecNote=readStateNote(gptCounts?.lastReadState,consecStale,comm?.state);
  const cpu=useMetric('cpu'),mem=useMetric('memory'),gptConsec=useMetric('gptConsecFail'),inspect=useContext(OpenDetail);
  return <section className="panel runtime-panel"><Name icon="cpu" title="运行与系统" action={'最近巡检 '+lastRead} onClick={open}/><div className="spread">{([{id:'cpu',label:'CPU',value:cpu,c:'b'},{id:'memory',label:'内存',value:mem,c:'p'}] as const).map(x=><button key={x.id} className="meter" onClick={()=>inspect({kind:'metric',id:x.id})}><span>{x.label}</span><div className="track">{x.value!==null&&<i className={x.c} style={{width:percent(x.value)+'%'}}/>}</div><b><Num value={x.value} format={fmt} animate={sys?.state==='fresh'}/></b></button>)}<div className="pair readfail-row"><button onClick={()=>inspect({kind:'metric',id:'gptConsecFail'})} title={consecNote}>GPT 连续读取失败　<Num value={gptConsec}/></button>
- <button onClick={()=>inspect({kind:'scene',id:'heartbeat'})}>心跳　<span className="g">{(()=>{const h=heartbeatCountdown(stale?undefined:hb,now);return h.secs==null?'—':h.overdue?'过期':h.secs+' s'})()}</span></button></div>
+ <button onClick={()=>inspect({kind:'scene',id:'heartbeat'})}>心跳　{(()=>{const h=heartbeatCountdown(stale?undefined:hb,now);return <span className={h.overdue||h.secs==null?"r":"g"}>{h.secs==null?'—':h.overdue?'过期':h.secs+' s'}</span>})()}</button></div>
  </div></section>
 }
 type Recent=Snapshot['recentCommunications'][number];

@@ -230,3 +230,6 @@
  .factory .route-map{font-size:1.86vw}
 }
 .factory .step-count{font-size:.83em}
+
+.factory .current-panel .track{flex-shrink:0}
+.factory .current-panel .spread{gap:2px}

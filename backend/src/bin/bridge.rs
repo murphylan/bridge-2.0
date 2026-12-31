@@ -561,7 +561,7 @@ fn recover_init_stage(c:&Config,path:Option<&Path>)->R<()>{
         "BackingUp"|"BackedUp"=>{let _=fs::remove_file(&stage);Ok(())}
         "Cleaning"=>{stop_inner(c)?;let p=preflight(c,path)?;restore_init(c,&p,&backup)?;fs::remove_file(&stage).map_err(|e|e.to_string())}
         "Cleaned"=>{let _=fs::remove_file(&stage);Ok(())}
-        "Starting"=>{fs::remove_file(&stage).map_err(|e|e.to_string())?;Ok(())}
+        "Starting"=>{let p=preflight(c,path)?;let list=svcs(c)?;if !list.iter().all(|s|matches!(state(c,s),St::Running(ref r) if ready(c,s,r,&p.token))){return Err("starting recovery: services not healthy".into());}fs::remove_file(&stage).map_err(|e|e.to_string())?;Ok(())}
         _=>Err("unknown init stage".into()),
     }
 }

@@ -116,6 +116,7 @@ struct Inner {
     events: VecDeque<Event>,
     recent: VecDeque<Recent>,
     counts: HashMap<String, Counts>,
+    failed_ids: std::collections::HashSet<String>,
     nudge_attempts: u64,
     nudge_delivered: u64,
     alerts: HashMap<String, String>,
@@ -139,6 +140,7 @@ impl Telemetry {
                 events: VecDeque::new(),
                 recent: VecDeque::new(),
                 counts: HashMap::new(),
+                failed_ids: std::collections::HashSet::new(),
                 nudge_attempts: 0,
                 nudge_delivered: 0,
                 alerts: HashMap::new(),
@@ -161,15 +163,26 @@ impl Telemetry {
                 g.alerts.keys().cloned().collect();
             g.seq += 1;
             let seq = g.seq;
+            // failed = final failed messages, once per id:
+            // unknown/parked count once; later delivered uncounts.
+            let failed_key = match (target, corr) {
+                (Some(t), Some(id)) => Some(format!("{t}:{id}")), _ => None };
+            let count_failed = matches!(kind, "unknown" | "parked")
+                && failed_key.as_ref().is_some_and(|k| g.failed_ids.insert(k.clone()));
+            let uncount_failed = kind == "delivered"
+                && failed_key.as_ref().is_some_and(|k| g.failed_ids.remove(k));
             if let Some(t) = target {
                 let c = g.counts.entry(t.to_string()).or_default();
                 match kind {
                     "published" => c.published += 1,
                     "attempt" => c.attempts += 1,
-                    "delivered" => c.delivered += 1,
-                    "failed" => c.failed += 1,
-                    "unknown" => c.unknown += 1,
-                    "parked" => c.parked += 1,
+                    "delivered" => { c.delivered += 1;
+                        if uncount_failed { c.failed = c.failed.saturating_sub(1); } }
+                    "failed" => {}
+                    "unknown" => { c.unknown += 1;
+                        if count_failed { c.failed += 1; } }
+                    "parked" => { c.parked += 1;
+                        if count_failed { c.failed += 1; } }
                     "ack" => c.ack += 1,
                     "patrol_ok" => {
                         c.patrol_rounds += 1;

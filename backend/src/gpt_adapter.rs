@@ -887,7 +887,7 @@ impl GptAdapter {
             if let Some(existing) = proof_recoverable() {
                 return SendOutcome::Recoverable(existing);
             }
-            if let Some(p) = proof_file { let _ = std::fs::remove_file(p); }
+            if let Some(p) = proof_file { let existed=p.exists(); let removed=std::fs::remove_file(p).is_ok(); eprintln!("proof_delete reason=pre_send_stale existed={existed} removed={removed} message_id={message_id}"); }
         }
         let worker = run_worker(&self.sender_bin, &self.bundle_id, &req.to_string(), 30);
         let file = proof_recoverable();
@@ -1051,6 +1051,9 @@ mod tests {
         assert!(press_diagnostic("sender restore_state rc=0"));
         assert!(!press_diagnostic("sender force_restore hello"));
         assert!(!press_diagnostic("sender refuse reason=busy"));
+        assert!(press_diagnostic("sender proof_mismatch reason=identity_mismatch session_ok=false message_id=gpt:7"));
+        assert!(press_diagnostic("sender proof_mismatch reason=draft_mismatch message_id=batch:gpt:1"));
+        assert!(!press_diagnostic("sender proof_mismatch reason=x message_id=evil:1"));
         // exit35/exit16 with non-empty stderr: stdout JSON intact.
         for code in [35, 16] {
             let path = std::env::temp_dir().join(format!(

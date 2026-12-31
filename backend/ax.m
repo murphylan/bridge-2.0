@@ -627,8 +627,12 @@ void *bridge_ax_force_restore(int *status){
    @"front_pid":@(frontPid)};
   void *handle=(__bridge_retained void *)state;
   signal(SIGTERM,flagSignalExit); signal(SIGINT,flagSignalExit);
-  // Ignore flag: always force restore (flag observed lying, FR series).
-  // Every failure after this point rolls back before returning NULL.
+  // Visible non-frontmost: direct AX, never raise/activate.
+  // Minimized/offscreen/unknown keep the 0115 restore flow.
+  if(wasVisible==1 && wasMin!=1 && frontPid && frontPid!=chat.processIdentifier){
+   fprintf(stderr,"sender force_restore skipped=visible_nonfront was_minimized=%d was_visible=%d\n",wasMin,wasVisible);
+   *status=0; return handle;
+  }
   int rc=AXUIElementSetAttributeValue(AX(origWin),kAXMinimizedAttribute,kCFBooleanFalse);
   if(rc!=kAXErrorSuccess){
    fprintf(stderr,"sender force_restore unminimize=%d was_minimized=%d was_minimized_state=%s was_visible=%d was_visible_state=%s ax_windows=%lu cg_candidates=%d\n",

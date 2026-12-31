@@ -168,7 +168,7 @@ fn press_diagnostic(line: &str) -> bool {
     }
     if !matches!(name, Some("async_maybe"|"prepress_scan"|"press"|"press_intent"|"prepress"|"press_result"|"postpress"|"history_changed_proceed"|"fresh_scan_failed"|"fresh_scan_mismatch"|"refuse"|"force_restore_ok"|"force_restore_failed"|"restore_state_done"|"proof_mismatch")) { return false; }
     rest.iter().any(|t| t.strip_prefix("message_id=")
-        .is_some_and(|id| id.starts_with("gpt:") || id.starts_with("nudge:gpt:")))
+        .is_some_and(|id| id.starts_with("gpt:") || id.starts_with("nudge:gpt:") || id.starts_with("batch:gpt")))
         && rest.iter().all(|t| t.contains('='))
 }
 /// Worker result with stdout/stderr kept separate. Sender callers

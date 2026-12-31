@@ -601,3 +601,17 @@ mod tests{
         Command::new("kill").args(["-KILL",&id.pid.to_string()]).status().unwrap();
         assert!(child.wait().unwrap().code().is_none());
     }
+    #[test]
+    fn snapshot_requires_actual_pid(){
+        assert_eq!(snapshot_pid(br#"{"pid":42}"#),Some(42));
+        assert_eq!(snapshot_pid(br#"{"pid":"42"}"#),None);
+        assert_eq!(snapshot_pid(br#"{"pid":4294967296}"#),None);
+    }
+}
+    #[test]
+    fn snapshot_requires_actual_pid(){
+        assert_eq!(snapshot_pid(br#"{"pid":42}"#),Some(42));
+        assert_eq!(snapshot_pid(br#"{"pid":"42"}"#),None);
+        assert_eq!(snapshot_pid(br#"{"pid":4294967296}"#),None);
+    }
+}

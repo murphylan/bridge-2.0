@@ -597,7 +597,7 @@ fn init_inner(c:&Config,path:Option<&Path>)->R<()>{
         Ok(())
     })();
     if let Err(e)=result{
-        match restore_init(c,&p,&backup){Ok(())=>{match write_stage(&stage,"Cleaned",&backup){Err(e)=>return Err(format!("stage update failed: {e}")),Ok(())=>match start_inner(c,path){Ok(())=>return Err(format!("init failed, restored: {e}")),Err(se)=>return Err(format!("init failed {e}; restore ok but start failed: {se}"))}},Err(re)=>return Err(format!("init failed {e}; restore failed: {re}"))}}}
+        match restore_init(c,&p,&backup){Ok(())=>{match write_stage(&stage,"Cleaned",&backup){Err(e)=>return Err(format!("stage update failed: {e}")),Ok(())=>match start_inner(c,path){Ok(())=>return Err(format!("init failed, restored: {e}")),Err(se)=>return Err(format!("init failed {e}; restore ok but start failed: {se}"))}},Err(re)=>return Err(format!("init failed {e}; restore failed: {re}"))}}
     }
     write_stage(&stage,"Cleaned",&backup)?;
     write_stage(&stage,"Starting",&backup)?;

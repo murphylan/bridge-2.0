@@ -546,7 +546,7 @@ fn recover_init_stage(c:&Config,path:Option<&Path>)->R<()>{
         "BackingUp"|"BackedUp"=>{let _=fs::remove_file(&stage);Ok(())}
         "Cleaning"=>{stop_inner(c)?;let p=preflight(c,path)?;restore_init(c,&p,&backup)?;fs::remove_file(&stage).map_err(|e|e.to_string())}
         "Cleaned"=>{let _=fs::remove_file(&stage);Ok(())}
-        "Starting"=>{let _=fs::remove_file(&stage);Ok(())}
+        "Starting"=>{fs::remove_file(&stage).map_err(|e|e.to_string())?;Ok(())}
         _=>Err("unknown init stage".into()),
     }
 }
@@ -702,7 +702,7 @@ mod tests{
         backup_init(&c,&p,&backup).unwrap();
         assert_eq!(fs::read_to_string(backup.join("bridge.sqlite3")).unwrap(),"db");
         assert_eq!(fs::read_to_string(backup.join("nats-store/sub/f")).unwrap(),"js");
-        fs::write(dir.join("bridge.sqlite3"),"corrupt").unwrap();
+        assert!(backup.join("state.json.proof-gpt-123.json").exists()); fs::remove_file(dir.join("state.json.proof-gpt-123.json")).unwrap(); fs::write(dir.join("bridge.sqlite3"),"corrupt").unwrap();
         restore_init(&c,&p,&backup).unwrap();
         assert_eq!(fs::read_to_string(dir.join("bridge.sqlite3")).unwrap(),"db");
         assert!(!dir.join("store/nats-store").exists()); assert_eq!(fs::read_to_string(dir.join("state.json.proof-gpt-123.json")).unwrap(),"proof");

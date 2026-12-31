@@ -3926,6 +3926,100 @@ mod tests {
     }
     #[tokio::test]
     #[ignore]
+    async fn n01_isolated_blocked_nudge_no_burst() {
+        use std::os::unix::fs::PermissionsExt;
+        let url = std::env::var("BRIDGE_TEST_NATS")
+            .expect("BRIDGE_TEST_NATS must name an isolated NATS instance");
+        assert!(!url.contains(":14222"), "refusing production NATS port: {url}");
+        std::env::set_var("BRIDGE_PM_NUDGE", "1");
+        let token = std::env::var("BRIDGE_TEST_NATS_TOKEN").ok();
+        let telemetry = crate::telemetry::Telemetry::new();
+        crate::telemetry::init(telemetry.clone());
+        assert!(Arc::ptr_eq(&telemetry, &crate::telemetry::global().unwrap()));
+        let counts = |t: &Arc<crate::telemetry::Telemetry>| t.snapshot(None).4.get("gpt").cloned().unwrap_or_default();
+        let run = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
+        let dir = std::env::temp_dir().join(format!("bridge-n01-{run}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fault = dir.join("fault");
+        let reply = dir.join("reply");
+        let ax_starts = dir.join("ax-starts");
+        let muse_starts = dir.join("muse-starts");
+        let overlap = dir.join("overlap");
+        let ax = dir.join("fake-ax.sh");
+        std::fs::write(&ax, format!("#!/bin/sh\nsleep 0.2\nif [ -f '{fault}' ]; then exit 1; fi\nif [ -f '{reply}' ]; then printf '%s\\n' '[{{\"session\":\"s\",\"role\":\"user\",\"text\":\"before\"}},{{\"session\":\"s\",\"role\":\"assistant\",\"text\":\"BRIDGE-BEGIN-MUSE\\nlegal-reply\\nBRIDGE-END-MUSE\"}}]'; else printf '%s\\n' '[{{\"session\":\"s\",\"role\":\"user\",\"text\":\"before\"}}]'; fi\n", fault = fault.display(), reply = reply.display())).unwrap();
+        let muse_cli = dir.join("fake-muse.sh");
+        std::fs::write(&muse_cli, format!("#!/bin/sh\ncase \"$1\" in\nhistory) echo x >> '{starts}'; printf '[{{\"role\":\"user\",\"text\":\"hi\"}}'; if [ -f '{dir}/muse-sent' ]; then while IFS= read -r l; do printf ',{{\"role\":\"user\",\"text\":\"%s\"}}' \"$l\"; done < '{dir}/muse-sent'; fi; echo ']' ;;\nsend) for a in \"$@\"; do last=\"$a\"; done; echo \"$last\" >> '{dir}/muse-sent'; echo ok ;;\nwatch) echo '{{\"event\":\"task.status\",\"status\":\"idle\"}}'; echo '{{\"event\":\"agent.status\",\"status\":\"online\"}}' ;;\nstatus) echo '{{\"sessions\":1}}' ;;\nthreads) echo '[{{\"session_id\":\"sess-1\"}}]' ;;\n*) echo '{{}}' ;;\nesac\n", starts = muse_starts.display(), dir = dir.display())).unwrap();
+        for f in [&ax, &muse_cli] { std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755)).unwrap(); }
+        std::fs::write(&fault, "1").unwrap();
+        let stream = format!("AGENT_N01_RT_{run}");
+        let ch = Arc::new(Channel::connect_stream(&url, &stream, token.as_deref()).await.expect("connect isolated"));
+        let body = format!("n01-rt-{run}");
+        ch.publish_with_id("gpt", &body, "muse", &body).await.unwrap();
+        let mbody = format!("n01-muse-{run}");
+        ch.publish_with_id("muse", &mbody, "gpt", &mbody).await.unwrap();
+        let _ = ch.consumer("gpt").await;
+        let _ = ch.consumer("muse").await;
+        let submissions = Arc::new(Mutex::new(Vec::<String>::new()));
+        let gpt = Arc::new(GptAdapter { ax_bin: ax.clone(), sender_bin: ax.clone(), bundle_id: "com.example.n01".into(), test_submissions: Some(submissions.clone()) });
+        let muse = Arc::new(crate::muse_adapter::MuseAdapter { cli: vec![muse_cli.to_string_lossy().into_owned()], session_id: "sess-1".into() });
+        let file = tmp_state(&format!("n01-rt-{run}"));
+        let _ = std::fs::remove_file(&file);
+        let rt = Arc::new(Runtime::load(file.clone()));
+        rt.note_delivered("gpt");
+        let hb = Arc::new(crate::heartbeat::Heartbeat::start(Duration::from_secs(5)).expect("heartbeat"));
+        let seq0 = hb.status().sequence;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let task = { let (rt, hb, gpt, muse, ch, cancel, dir) = (rt.clone(), hb.clone(), gpt.clone(), muse.clone(), ch.clone(), cancel.clone(), dir.clone()); tokio::spawn(async move { rt.run_ticks(&hb, &gpt, &muse, &ch, 0, 5_000, cancel, dir).await; }) };
+        let nudges = |s: &Arc<Mutex<Vec<String>>>| s.lock().unwrap().iter().filter(|b| b.trim() == "继续").count();
+        let blocked_start = std::time::Instant::now();
+        tokio::time::sleep(Duration::from_secs(92)).await;
+        let blocked_secs = blocked_start.elapsed().as_secs_f64();
+        assert!(submissions.lock().unwrap().is_empty(), "no gpt submission while blocked: {:?}", submissions.lock().unwrap());
+        let muse_counts = counts(&telemetry);
+        let _ = muse_counts;
+        let mc = telemetry.snapshot(None).4.get("muse").cloned().unwrap_or_default();
+        assert!(mc.patrol_ok >= 10, "muse patrol_ok growth: {}", mc.patrol_ok);
+        assert!(mc.delivered >= 1 && mc.ack >= 1, "muse delivered/ack: {}/{}", mc.delivered, mc.ack);
+        assert_eq!(ch.consumer_info("muse").await, Some((0, 0)), "muse queue drained");
+        let t0 = std::time::Instant::now();
+        std::fs::remove_file(&fault).unwrap();
+        let delivered_base = counts(&telemetry).delivered;
+        let mut normal_at = None;
+        let mut nudge_times: Vec<Duration> = vec![]; let mut last_nudge_records: Vec<u64> = Vec::new();
+        let mut seen = 0usize;
+        while t0.elapsed() < Duration::from_secs(110) && nudge_times.len() < 2 {
+            if normal_at.is_none() && counts(&telemetry).delivered > delivered_base { normal_at = Some(t0.elapsed()); }
+            let n = nudges(&submissions);
+            if n > seen { seen = n; nudge_times.push(t0.elapsed()); if let Some(v) = rt.last_nudge_ms.lock().unwrap().get("gpt").copied() { if last_nudge_records.last() != Some(&v) { last_nudge_records.push(v); } } }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(nudge_times.len(), 2, "nudges after recovery: {nudge_times:?} subs={:?}", submissions.lock().unwrap());
+        let gap = nudge_times[1] - nudge_times[0];
+        assert!(last_nudge_records.len() >= 2 && last_nudge_records[1] - last_nudge_records[0] >= 30_000, "burst catch-up last_nudge records {last_nudge_records:?} sampled gap {gap:?}");
+        let subs = submissions.lock().unwrap().clone();
+        assert_eq!(subs.iter().filter(|b| b.contains(&body)).count(), 1, "queued normal once: {subs:?}");
+        let gpt_ok_before = counts(&telemetry).patrol_ok;
+        let published_before = telemetry.snapshot(None).4.get("muse").map(|c| c.published).unwrap_or(0);
+        let muse_delivered_before = telemetry.snapshot(None).4.get("muse").map(|c| c.delivered).unwrap_or(0);
+        let muse_ack_before = telemetry.snapshot(None).4.get("muse").map(|c| c.ack).unwrap_or(0);
+        std::fs::write(&reply, "1").unwrap();
+        tokio::time::sleep(Duration::from_secs(40)).await;
+        assert!(rt.awaiting_reply.lock().unwrap().as_deref() != Some("gpt"), "awaiting cleared: {:?} gpt_ok={} gpt_fail={} muse_delivered={}", rt.awaiting_reply.lock().unwrap(), counts(&telemetry).patrol_ok, counts(&telemetry).patrol_fail, telemetry.snapshot(None).4.get("muse").map(|c| c.delivered).unwrap_or(0));
+        assert!(counts(&telemetry).patrol_ok > gpt_ok_before, "patrol continues after reply");
+        assert!(telemetry.snapshot(None).4.get("muse").map(|c| c.published).unwrap_or(0) > published_before, "legal reply published");
+        assert!(telemetry.snapshot(None).4.get("muse").map(|c| c.delivered).unwrap_or(0) > muse_delivered_before, "muse delivered growth");
+        assert!(telemetry.snapshot(None).4.get("muse").map(|c| c.ack).unwrap_or(0) > muse_ack_before, "muse ack growth");
+        assert_eq!(nudges(&submissions), 2, "legal reply stops nudging: {:?}", submissions.lock().unwrap());
+        let normal_at = normal_at.expect("normal delivered time");
+        assert!(nudge_times[0] >= Duration::from_millis(29500) && nudge_times[0] > normal_at, "first nudge from new eligibility, not history burst: normal={normal_at:?} nudge1={:?}", nudge_times[0]);
+        eprintln!("n01 blocked_secs={blocked_secs:.1} nudge1_ms={} nudge2_ms={} gap_ms={} normal_ms={} muse_patrol_ok={} muse_delivered={} muse_ack={}", nudge_times[0].as_millis(), nudge_times[1].as_millis(), gap.as_millis(), normal_at.as_millis(), mc.patrol_ok, mc.delivered, mc.ack);
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(10), task).await;
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[tokio::test]
+    #[ignore]
     async fn d08_runtime_isolated_batch_merge() {
         // D08 Runtime isolation: real deliver_one /
         // deliver_batch_head against an isolated NATS stream

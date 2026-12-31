@@ -590,6 +590,30 @@ mod tests{
         assert!(!stamp_matches_text(stamp_of(dotted.as_bytes()),"services.nudge_enabled=false # c\r\n"));
     }
     #[test]
+    fn sigterm_ignoring_process_is_sigkilled_after_identity_recheck(){
+        let mut child=Command::new("sh").args(["-c","trap '' TERM; sleep 30"]).spawn().unwrap();
+        let id=identity(child.id()).unwrap().unwrap();
+        assert!(owned(&id).unwrap());
+        signal(&id).unwrap();
+        thread::sleep(Duration::from_millis(200));
+        assert!(child.try_wait().unwrap().is_none());
+        assert!(owned(&id).unwrap());
+        Command::new("kill").args(["-KILL",&id.pid.to_string()]).status().unwrap();
+        assert!(child.wait().unwrap().code().is_none());
+    }
+    #[test]
+    fn sigterm_ignoring_process_is_sigkilled_after_identity_recheck(){
+        let mut child=Command::new("sh").args(["-c","trap '' TERM; sleep 30"]).spawn().unwrap();
+        let id=identity(child.id()).unwrap().unwrap();
+        assert!(owned(&id).unwrap());
+        signal(&id).unwrap();
+        thread::sleep(Duration::from_millis(200));
+        assert!(child.try_wait().unwrap().is_none());
+        assert!(owned(&id).unwrap());
+        Command::new("kill").args(["-KILL",&id.pid.to_string()]).status().unwrap();
+        assert!(child.wait().unwrap().code().is_none());
+    }
+    #[test]
     fn snapshot_requires_actual_pid(){
         assert_eq!(snapshot_pid(br#"{"pid":42}"#),Some(42));
         assert_eq!(snapshot_pid(br#"{"pid":"42"}"#),None);

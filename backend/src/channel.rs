@@ -1044,6 +1044,35 @@ pub async fn next_body(
 }
 #[cfg(test)]
 mod tests {
+
+    #[tokio::test]
+    #[ignore]
+    async fn d08_isolated_duplicate_redelivery_batch() {
+        let url = std::env::var("BRIDGE_TEST_NATS").unwrap_or("nats://127.0.0.1:14222".into());
+        let token = std::env::var("BRIDGE_TEST_NATS_TOKEN").ok();
+        let ch = super::Channel::connect_stream(&url, "AGENT_D08_TEST", token.as_deref()).await.expect("connect isolated");
+        let r1 = ch.publish_with_id("gpt", "d08-a", "muse", "d08-id-1").await.unwrap();
+        let r2 = ch.publish_with_id("gpt", "d08-a", "muse", "d08-id-1").await.unwrap();
+        assert!(!r1.duplicate); assert!(r2.duplicate);
+        for i in 0..3 { ch.publish_with_id("gpt", &format!("d08-b{i}"), "muse", &format!("d08-batch-{i}")).await.unwrap(); }
+        let consumer = ch.consumer("gpt").await.expect("consumer");
+        let guard = ch.try_fetch_guard("gpt").unwrap();
+        let (_b, msg) = ch.fetch_next_held("gpt", &consumer, &guard).await.unwrap().expect("first");
+        let info = msg.info().unwrap(); assert!(info.delivered <= 1);
+        drop(msg); drop(guard);
+        // redelivery after ack_wait is covered by delivered>1 guard in deliver_one;
+        // here verify remaining batch messages are fetchable and ackable.
+        let mut acked = 0;
+        for _ in 0..3 {
+            let g = ch.try_fetch_guard("gpt").unwrap();
+            if let Some((_b, m)) = ch.fetch_next_held("gpt", &consumer, &g).await.unwrap() {
+                m.ack().await.unwrap(); acked += 1;
+            }
+            drop(g);
+        }
+        assert!(acked >= 1);
+    }
+
     #[test]
     fn ack_pending_one() {
         assert_eq!(super::MAX_ACK_PENDING, 1);

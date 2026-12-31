@@ -130,7 +130,6 @@ struct Inner {
     recent: VecDeque<Recent>,
     counts: HashMap<String, Counts>,
     failed_ids: std::collections::HashSet<String>,
-    consumed_ids: std::collections::HashSet<String>,
     nudge_attempts: u64,
     nudge_delivered: u64,
     alerts: HashMap<String, String>,
@@ -155,7 +154,6 @@ impl Telemetry {
                 recent: VecDeque::new(),
                 counts: HashMap::new(),
                 failed_ids: std::collections::HashSet::new(),
-                consumed_ids: std::collections::HashSet::new(),
                 nudge_attempts: 0,
                 nudge_delivered: 0,
                 alerts: HashMap::new(),
@@ -186,15 +184,13 @@ impl Telemetry {
                 && failed_key.as_ref().is_some_and(|k| g.failed_ids.insert(k.clone()));
             let uncount_failed = kind == "delivered"
                 && failed_key.as_ref().is_some_and(|k| g.failed_ids.remove(k));
-            if g.consumed_ids.len() > 10000 { g.consumed_ids.clear(); }
-            let consumed_new = kind == "consumed" && failed_key.as_ref().is_some_and(|k| g.consumed_ids.insert(k.clone()));
             if let Some(t) = target {
                 let c = g.counts.entry(t.to_string()).or_default();
                 match kind {
                     "published" => c.published += 1,
                     "discovered" => c.discovered += 1,
                     "deduped" => c.deduped += 1,
-                    "consumed" => { if consumed_new { c.consumed += 1; } }
+                    "consumed" => c.consumed += 1,
                     "attempt" => c.attempts += 1,
                     "delivered" => { c.delivered += 1;
                         if uncount_failed { c.failed = c.failed.saturating_sub(1); } }
@@ -467,7 +463,6 @@ mod tests {
         let t = Telemetry::new();
         t.record("discovered","gpt",Some("muse"),Some("gpt:1"),None);
         t.record("deduped","gpt",Some("muse"),Some("gpt:1"),None);
-        t.record("consumed","channel",Some("muse"),Some("gpt:1"),None);
         t.record("consumed","channel",Some("muse"),Some("gpt:1"),None);
         let c = t.snapshot(None).4;
         assert_eq!(c["muse"].discovered,1); assert_eq!(c["muse"].deduped,1); assert_eq!(c["muse"].consumed,1);

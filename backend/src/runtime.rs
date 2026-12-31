@@ -603,17 +603,7 @@ impl Runtime {
                         if !name.starts_with(&prefix)
                             || !name.ends_with(".json") { continue; }
                         let live = states.iter().any(|(id, s)|
-                            proof_file_path(&state_file, id) == path
-                            && matches!(s, State::Unknown { .. }
-                                | State::Attempting { .. }
-                                | State::Recoverable { .. }
-                                // Batch unknown/parking disposal
-                                // needs the merged proof across
-                                // restart; deleting it here made
-                                // proven own-draft clear impossible.
-                                | State::Batch { .. }
-                                | State::Parked {
-                                    ack_confirmed: false, .. }));
+                            proof_file_path(&state_file, id) == path && Self::keep_proof(Some(s)));
                         if !live { let _ = std::fs::remove_file(&path); }
                     }
                 }
@@ -746,6 +736,19 @@ impl Runtime {
         })();
         write.is_ok()
     }
+    fn keep_proof(state: Option<&State>) -> bool {
+        match state {
+            Some(State::Parked { ack_confirmed, reason, stage, .. }) => {
+                // A JetStream ACK releases the queue, not the editor. Keep
+                // unresolved evidence across restart without replaying Parked.
+                !*ack_confirmed || (stage.is_some() && matches!(reason.as_str(),
+                    "clear_unresolved" | "write_pending_unresolved" | "maybe_submitted_unconfirmed"))
+            }
+            Some(State::Unknown { .. } | State::Attempting { .. }
+                | State::Recoverable { .. } | State::Batch { .. }) => true,
+            _ => false,
+        }
+    }
     /// Short critical section: candidate from current authority,
     /// atomic replace, then memory commit. Failure keeps old state.
     fn commit(&self, id: &str, state: Option<State>) -> bool {
@@ -758,14 +761,11 @@ impl Runtime {
             Some(State::Parked { .. }) => Some("unknown_isolated"),
             _ => None,
         };
-        // 0115 (8137092198) proof lifecycle: terminal states (removed,
-        // Delivered, Parked ack-confirmed) delete the proof file
-        // after the state persist lands; live states keep it.
-        let terminal = match state.as_ref() {
-            None | Some(State::Delivered) => true,
-            Some(State::Parked { ack_confirmed: true, .. }) => true,
-            _ => false,
-        };
+        // A failed prewrite can still have a pending credential. Leave
+        // nonterminal states untouched until the next bound recovery.
+        let terminal = matches!(state.as_ref(),
+            None | Some(State::Delivered | State::Parked { ack_confirmed: true, .. }))
+            && !Self::keep_proof(state.as_ref());
         let mut candidate = states.clone();
         match state {
             Some(s) => {
@@ -2406,16 +2406,16 @@ impl Runtime {
                         eprintln!("deliver {target} seq={seq} outcome Waiting reason=maybe_submitted_reconcile_only");
                         return DeliverResult::Waiting;
                     }
-                    // Zero-press evidence permits a guarded first submit only.
-                    // It never authorizes disposal of a draft we did not read back.
-                    if uncertain || (proof.stage == "write_pending" && recovery_exhausted(recover_attempts))
-                        || recovery_evidence_expired(recover_started, now, recover_attempts, continuous, ready) {
+                    let expired = recovery_evidence_expired(
+                        recover_started, now, recover_attempts, continuous, ready);
+                    let exhausted = recovery_exhausted(recover_attempts);
+                    // A pending intent or possible press never authorizes cleanup.
+                    if uncertain || (proof.stage == "write_pending" && (exhausted || expired)) {
                         let parked = State::Parked {
                             before: before.clone(),
                             first_unknown_ms: recover_started,
                             reason: match proof.stage.as_str() {
                                 "write_pending" => "write_pending_unresolved",
-                                "readback" => "recovery_evidence_expired",
                                 _ => "maybe_submitted_unconfirmed",
                             }.into(),
                             ack_confirmed: false,
@@ -2427,44 +2427,13 @@ impl Runtime {
                         };
                         return self.park_and_ack(&msg, target, &id, seq, parked).await;
                     }
-                    // Bounded: 3 recovery attempts consumed and the
-                    // reconcile above did not confirm delivery ->
-                    // Parked retaining proof, ack/release head.
-                    if recovery_exhausted(recover_attempts) {
-                        // 0115 safe disposal: clear the proof-bound
-                        // own draft (sender fresh exact-draft/
-                        // history/echo evidence; foreign draft
-                        // untouched; sender never presses) so the
-                        // NEXT message can send. 8137181285: clear
-                        // failure (busy/read failure/foreign) must
-                        // NOT Park+ack+release the head with the
-                        // draft still blocking and proof deleted.
-                        // Retain Recoverable intent+proof at the
-                        // bound, Waiting; next patrol reconciles
-                        // fresh_echo first, else retries safe
-                        // clear. Head releases only on Delivered
-                        // or verified cleared/already_clear.
-                        // Same fresh-scan anchor check before any
-                        // clear as before re-press: same-session
-                        // history change / anchorless / echo drift
-                        // = zero clear, bounded reconcile, then
-                        // Parked clear_unresolved at deadline/bound.
-                        if target == "gpt" && !continuous {
-                            if unknown_expired(recover_started, now_ms())
-                                || recover_attempts >= RECOVERY_LIMIT + 3 {
-                                let parked = State::Parked {
-                                    before: before.clone(),
-                                    first_unknown_ms: recover_started,
-                                    reason: "clear_unresolved".into(),
-                                    ack_confirmed: false,
-                                    session: Some(proof.session.clone()),
-                                    message_id: Some(proof.message_id.clone()),
-                                    fingerprint: Some(proof.fingerprint.clone()),
-                                    stage: Some(proof.stage.clone()),
-                                    attempts: recover_attempts,
-                                };
-                                return self.park_and_ack(&msg, target, &id, seq, parked).await;
-                            }
+                    // Never bypass proof-bound disposal on the deadline path.
+                    // The worker does a new force-restore scan and independently
+                    // verifies session, exact draft, history and echo before clear.
+                    // Preserve the existing wait for transient history drift.
+                    if exhausted || expired {
+                        let final_check = expired || recover_attempts >= RECOVERY_LIMIT + 3;
+                        if target == "gpt" && !continuous && !final_check {
                             if scan.is_some() {
                                 if !self.commit(&id, Some(State::Recoverable {
                                     before: before.clone(),
@@ -2481,16 +2450,22 @@ impl Runtime {
                             return DeliverResult::Waiting;
                         }
                         let outcome = if target == "gpt" {
-                            // Only a proven readback can reach cleanup.
-                            let (g, b, bf, i, p) = (gpt.clone(),
-                                body.clone(), before.clone(), id.clone(), proof.clone());
-                            tokio::task::spawn_blocking(move ||
-                                g.clear_own_draft(&b, &bf, &i, &p))
-                                .await.unwrap_or(ClearOutcome::Retry)
+                            // Never race an in-flight worker or erase after an
+                            // observed session/history conflict. A missing scan
+                            // can be retried by the guarded clear worker itself.
+                            if self.send_still_running(target) { return DeliverResult::Waiting; }
+                            if !continuous && scan.is_some() {
+                                ClearOutcome::Retry
+                            } else {
+                                let (g, b, bf, i, p) = (gpt.clone(),
+                                    body.clone(), before.clone(), id.clone(), proof.clone());
+                                tokio::task::spawn_blocking(move ||
+                                    g.clear_own_draft(&b, &bf, &i, &p))
+                                    .await.unwrap_or(ClearOutcome::Retry)
+                            }
                         } else { ClearOutcome::Cleared };
                         match outcome {
-                            ClearOutcome::Retry
-                                if recover_attempts >= RECOVERY_LIMIT + 3 => {
+                            ClearOutcome::Retry if final_check => {
                                 // Clear unresolved: isolate per
                                 // original deadline, retain proof,
                                 // never repeat clear forever. Next
@@ -2549,9 +2524,8 @@ impl Runtime {
                         let parked = State::Parked {
                             before: before.clone(),
                             first_unknown_ms: recover_started,
-                            reason:
-                                "recovery_attempts_exhausted_draft_cleared"
-                                    .into(),
+                            reason: (if expired { "recovery_expired_draft_cleared" }
+                                else { "recovery_attempts_exhausted_draft_cleared" }).into(),
                             ack_confirmed: false,
                             session: Some(proof.session.clone()),
                             message_id: Some(proof.message_id.clone()),
@@ -3466,14 +3440,26 @@ mod tests {
         std::fs::write(&proof, format!(
             r#"{{"session":"s","message_id":"gpt:7","fingerprint":"{fp}","wrote":true,"readback":true,"stage":"readback","pre_submit_users":[]}}"#)
         ).unwrap();
-        // Terminal commit deletes the proof file (lifecycle);
-        // live Recoverable commit keeps it.
+        // ACK alone must not erase unresolved proof, even on restart.
+        // Once disposal is verified the terminal commit removes it.
         assert!(rt.commit("gpt:7", Some(State::Recoverable {
             before: vec![], started_ms: 1, session: "s".into(),
             message_id: "gpt:7".into(), fingerprint: fp.clone(),
             stage: "readback".into(),
             reason: "x".into(), attempts: 3,
         })));
+        assert!(proof.exists());
+        let unresolved = State::Parked {
+            before: vec![], first_unknown_ms: 1, reason: "clear_unresolved".into(),
+            ack_confirmed: true, session: Some("s".into()),
+            message_id: Some("gpt:7".into()), fingerprint: Some(fp.clone()),
+            stage: Some("readback".into()), attempts: 6,
+        };
+        assert!(rt.commit("gpt:7", Some(unresolved.clone())));
+        assert!(proof.exists());
+        drop(rt);
+        let rt = Runtime::load(file.clone());
+        assert_eq!(rt.state_of("gpt:7"), Some(unresolved));
         assert!(proof.exists());
         assert!(rt.commit("gpt:7", Some(State::Parked {
             before: vec![], first_unknown_ms: 1,

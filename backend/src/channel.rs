@@ -1048,29 +1048,77 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn d08_isolated_duplicate_redelivery_batch() {
-        let url = std::env::var("BRIDGE_TEST_NATS").unwrap_or("nats://127.0.0.1:14222".into());
+        // Explicit isolated instance required: never default to
+        // the production NATS port, refuse when unspecified.
+        let url = std::env::var("BRIDGE_TEST_NATS")
+            .expect("BRIDGE_TEST_NATS must name an isolated NATS instance");
+        assert!(!url.contains(":14222"),
+            "refusing production NATS port in D08 isolated test: {url}");
         let token = std::env::var("BRIDGE_TEST_NATS_TOKEN").ok();
-        let ch = super::Channel::connect_stream(&url, "AGENT_D08_TEST", token.as_deref()).await.expect("connect isolated");
-        let r1 = ch.publish_with_id("gpt", "d08-a", "muse", "d08-id-1").await.unwrap();
-        let r2 = ch.publish_with_id("gpt", "d08-a", "muse", "d08-id-1").await.unwrap();
+        let run = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
+        let ch = super::Channel::connect_stream(&url, "AGENT_D08_TEST", token.as_deref())
+            .await.expect("connect isolated");
+        // Duplicate publish: same id stored once.
+        let dup_id = format!("d08-{run}-dup");
+        let r1 = ch.publish_with_id("gpt", "d08-a", "muse", &dup_id).await.unwrap();
+        let r2 = ch.publish_with_id("gpt", "d08-a", "muse", &dup_id).await.unwrap();
         assert!(!r1.duplicate); assert!(r2.duplicate);
-        for i in 0..3 { ch.publish_with_id("gpt", &format!("d08-b{i}"), "muse", &format!("d08-batch-{i}")).await.unwrap(); }
+        assert_eq!(r1.sequence, r2.sequence);
         let consumer = ch.consumer("gpt").await.expect("consumer");
-        let guard = ch.try_fetch_guard("gpt").unwrap();
-        let (_b, msg) = ch.fetch_next_held("gpt", &consumer, &guard).await.unwrap().expect("first");
-        let info = msg.info().unwrap(); assert!(info.delivered <= 1);
-        drop(msg); drop(guard);
-        // redelivery after ack_wait is covered by delivered>1 guard in deliver_one;
-        // here verify remaining batch messages are fetchable and ackable.
-        let mut acked = 0;
-        for _ in 0..3 {
+        // First fetch without ACK, then redelivery of the SAME
+        // sequence with delivered > 1 after ack_wait (2s).
+        let (body1, msg1) = {
             let g = ch.try_fetch_guard("gpt").unwrap();
-            if let Some((_b, m)) = ch.fetch_next_held("gpt", &consumer, &g).await.unwrap() {
-                m.ack().await.unwrap(); acked += 1;
-            }
-            drop(g);
+            let got = ch.fetch_next_held("gpt", &consumer, &g).await.unwrap().expect("first");
+            drop(g); got
+        };
+        let (seq1, delivered1) = { let i = msg1.info().unwrap();
+            (i.stream_sequence, i.delivered) };
+        assert_eq!(seq1, r1.sequence);
+        assert_eq!(delivered1, 1);
+        assert!(body1.contains("d08-a"), "body1={body1}");
+        drop(msg1); // no ACK: must redeliver, not advance
+        tokio::time::sleep(std::time::Duration::from_millis(2600)).await;
+        let (body2, msg2) = {
+            let g = ch.try_fetch_guard("gpt").unwrap();
+            let got = ch.fetch_next_held("gpt", &consumer, &g).await.unwrap().expect("redelivery");
+            drop(g); got
+        };
+        let (seq2, delivered2) = { let i = msg2.info().unwrap();
+            (i.stream_sequence, i.delivered) };
+        assert_eq!(seq2, seq1, "redelivery must be the same sequence");
+        assert!(delivered2 > 1, "delivered={delivered2}");
+        assert_eq!(body2, body1);
+        msg2.ack().await.unwrap();
+        // Three backlog messages: fetched in stream order,
+        // each ACKed, contents exact and complete.
+        let mut seqs = Vec::new();
+        for i in 0..3 {
+            let r = ch.publish_with_id("gpt", &format!("d08-b{i}"), "muse",
+                &format!("d08-{run}-batch-{i}")).await.unwrap();
+            assert!(!r.duplicate);
+            seqs.push(r.sequence);
         }
-        assert!(acked >= 1);
+        assert!(seqs.windows(2).all(|w| w[0] < w[1]));
+        let mut members: Vec<(u64, String)> = Vec::new();
+        for i in 0..3 {
+            let g = ch.try_fetch_guard("gpt").unwrap();
+            let (body, m) = ch.fetch_next_held("gpt", &consumer, &g).await.unwrap()
+                .unwrap_or_else(|| panic!("batch message {i} missing"));
+            drop(g);
+            let mseq = m.info().unwrap().stream_sequence;
+            assert_eq!(mseq, seqs[i], "batch order at {i}");
+            assert!(body.contains(&format!("d08-b{i}")), "body={body}");
+            members.push((mseq, format!("d08-b{i}")));
+            m.ack().await.unwrap();
+        }
+        assert_eq!(members.len(), 3, "all three backlog messages consumed+acked");
+        // Queue drained: nothing left to fetch.
+        let g = ch.try_fetch_guard("gpt").unwrap();
+        assert!(ch.fetch_next_held("gpt", &consumer, &g).await.unwrap().is_none(),
+            "queue must be drained after three ACKs");
+        drop(g);
     }
 
     #[test]

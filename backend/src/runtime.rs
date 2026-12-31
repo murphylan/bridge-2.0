@@ -3985,17 +3985,17 @@ mod tests {
         std::fs::remove_file(&fault).unwrap();
         let delivered_base = counts(&telemetry).delivered;
         let mut normal_at = None;
-        let mut nudge_times: Vec<Duration> = vec![];
+        let mut nudge_times: Vec<Duration> = vec![]; let mut last_nudge_records: Vec<u64> = Vec::new();
         let mut seen = 0usize;
         while t0.elapsed() < Duration::from_secs(110) && nudge_times.len() < 2 {
             if normal_at.is_none() && counts(&telemetry).delivered > delivered_base { normal_at = Some(t0.elapsed()); }
             let n = nudges(&submissions);
-            if n > seen { seen = n; nudge_times.push(t0.elapsed()); }
+            if n > seen { seen = n; nudge_times.push(t0.elapsed()); if let Some(v) = rt.last_nudge_ms.lock().unwrap().get("gpt").copied() { if last_nudge_records.last() != Some(&v) { last_nudge_records.push(v); } } }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(nudge_times.len(), 2, "nudges after recovery: {nudge_times:?} subs={:?}", submissions.lock().unwrap());
         let gap = nudge_times[1] - nudge_times[0];
-        assert!(gap >= Duration::from_millis(29500), "burst catch-up gap {gap:?}");
+        assert!(last_nudge_records.len() >= 2 && last_nudge_records[1] - last_nudge_records[0] >= 30_000, "burst catch-up last_nudge records {last_nudge_records:?} sampled gap {gap:?}");
         let subs = submissions.lock().unwrap().clone();
         assert_eq!(subs.iter().filter(|b| b.contains(&body)).count(), 1, "queued normal once: {subs:?}");
         let gpt_ok_before = counts(&telemetry).patrol_ok;

@@ -31,6 +31,20 @@
 .factory .more{margin-left:auto;color:var(--m)!important;font-size:.81em!important;font-weight:400;border-radius:5px;padding:.3em!important;white-space:nowrap}
 .factory .more:after{content:'›';font:1.55em/.65 Arial;color:#829bb9;margin-left:.4em}
 .factory .spread{display:flex;flex-direction:column;justify-content:space-between;flex:1;min-height:0;gap:.5em}
+.factory .communication-panel .spread{gap:.05em}
+.factory .communication-panel .big .num{font-size:1.15em}
+.factory .communication-panel .direction-count{font-size:.85em}
+.factory .communication-panel{padding-bottom:.4em}
+.factory .flow-grid b{font-size:1em;line-height:1.1}
+.factory .communication-panel .main-delivered small{font-size:.8em}
+.factory .flow-grid b{font-size:1em;line-height:1.1}
+.factory .communication-panel .main-delivered small{font-size:.8em}
+.factory .flow-grid b{font-size:1em;line-height:1.1}
+.factory .communication-panel .main-delivered small{font-size:.8em}
+.factory .flow-grid b{font-size:1em;line-height:1.1}
+.factory .communication-panel .main-delivered small{font-size:.8em}
+.factory .flow-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:.05em .5em}
+.factory .flow-grid button{display:flex;flex-direction:row;align-items:baseline;gap:.35em}
 .factory .num{display:inline-block;font-variant-numeric:tabular-nums;white-space:nowrap}
 .factory .num>span{display:inline-block}
 .factory .big .num{font-size:2em;font-weight:400;letter-spacing:-.035em;line-height:1.15}

@@ -623,6 +623,7 @@ fn init_inner(c:&Config,path:Option<&Path>)->R<()>{
         Ok(())
     })();
     if let Err(e)=result{
+        if let Ok(list)=svcs(c){if list.iter().any(|s|matches!(state(c,s),St::Running(_))){return Err(format!("init failed {e}; service still running, backup retained {}",backup.display()));}}
         match restore_init(c,&p,&backup){Ok(())=>{if let Err(se)=write_stage(&stage,"Cleaned",&backup){return Err(format!("stage update failed: {se}"));}match start_inner(c,path){Ok(())=>return Err(format!("init failed, restored: {e}")),Err(se)=>return Err(format!("init failed {e}; restore ok but start failed: {se}"))}},Err(re)=>return Err(format!("init failed {e}; restore failed: {re}"))}
     }
     write_stage(&stage,"Cleaned",&backup)?;

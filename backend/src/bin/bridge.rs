@@ -581,19 +581,6 @@ fn init_inner(c:&Config,path:Option<&Path>)->R<()>{
     let p=preflight(c,path)?;
     let stamp0=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d|d.as_secs()).unwrap_or(0);
     if c.data_dir.join(format!("backup-init-{stamp0}")).exists(){return Err("backup dir exists".into());}
-    {
-        let mut protected=std::collections::HashSet::new();
-        if p.state.exists(){
-            let text=fs::read_to_string(&p.state).map_err(|e|e.to_string())?;
-            for part in text.split(|ch:char|!ch.is_ascii_digit()){if let Ok(n)=part.parse::<u64>(){if n>0&&n<1000000{protected.insert(n);}}}
-        }
-        let rt=tokio::runtime::Runtime::new().map_err(|e|e.to_string())?;
-        let token=c.nats_token().map_err(|e|e.to_string())?;
-        rt.block_on(async{
-            let ch=Channel::connect(&c.nats_url,&token).await.map_err(|e|e.to_string())?;
-            ch.purge_acked_history(&protected).await.map_err(|e|e.to_string())
-        })?;
-    }
     stop_inner(c)?;
     let backup=c.data_dir.join(format!("backup-init-{stamp0}"));
     let stage=c.data_dir.join(".init-stage");

@@ -3970,7 +3970,7 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(25)).await; cancel.cancel(); let _ = tokio::time::timeout(Duration::from_secs(10),task).await;
         let c = telemetry.snapshot(None).4.get("gpt").cloned().unwrap_or_default();
         eprintln!("t0124 proof_path={} exists={} read_none={:?} read_fp={:?} state_file={}",proof_path.display(),proof_path.exists(),crate::gpt_adapter::read_proof_file(&proof_path,"gpt:1",None).map(|p|p.stage),crate::gpt_adapter::read_proof_file(&proof_path,"gpt:1",Some(&fp)).map(|p|p.stage),file.display()); eprintln!("t0124 delivered={} ack={} info={:?} state={:?}",c.delivered,c.ack,ch.consumer_info("gpt").await,rt.states.lock().unwrap().get("gpt:1"));
-        assert_eq!(ch.consumer_info("gpt").await, Some((0,0)));
+        assert_eq!(ch.consumer_info("gpt").await, Some((0,0))); let rt2=Runtime::load(file.clone()); eprintln!("t0124 restart state={:?} proof_exists={}",rt2.states.lock().unwrap().get("gpt:1"),proof_path.exists()); assert!(matches!(rt2.states.lock().unwrap().get("gpt:1"),Some(State::Recoverable{stage,..}) if stage=="maybe_submitted")); assert!(proof_path.exists());
     }
     #[tokio::test]
     #[ignore]

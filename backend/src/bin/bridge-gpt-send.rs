@@ -372,7 +372,7 @@ impl<B: AxBackend> Sender<B> {
             if p.session != s.session || p.message_id != message_id
                 || !matches!(p.stage.as_str(), "readback" | "write_pending")
                 || p.fingerprint != body_fingerprint(message) {
-                eprintln!("diag identity_mismatch msg={message_id}"); return Err(draft_blocked("proof_mismatch"));
+                eprintln!("sender proof_mismatch reason=identity_mismatch message_id={message_id}"); return Err(draft_blocked("proof_mismatch"));
             }
             if p.stage == "write_pending" {
                 // A stale request must not cross a newer press marker.
@@ -380,14 +380,14 @@ impl<B: AxBackend> Sender<B> {
                     read_proof_file(path, message_id, Some(&p.fingerprint)));
                 if !stored.is_some_and(|v| v.stage == p.stage && v.session == p.session
                     && v.pre_submit_users == p.pre_submit_users) {
-                    eprintln!("diag stored_proof_mismatch msg={message_id}"); return Err(draft_blocked("proof_mismatch"));
+                    eprintln!("sender proof_mismatch reason=stored_proof_mismatch message_id={message_id}"); return Err(draft_blocked("proof_mismatch"));
                 }
                 if user_texts(&s.rows) != p.pre_submit_users {
                     return Err(draft_blocked("echo_suspected"));
                 }
                 if strip(draft).is_empty() { return Err(draft_blocked("draft_empty")); }
             }
-            if !resume { eprintln!("diag draft_mismatch msg={message_id}"); return Err(draft_blocked("proof_mismatch")); }
+            if !resume { eprintln!("sender proof_mismatch reason=draft_mismatch message_id={message_id}"); return Err(draft_blocked("proof_mismatch")); }
         }
         // No recover_proof: ANY non-empty draft is protected,
         // including same-text (could be the user's own draft).

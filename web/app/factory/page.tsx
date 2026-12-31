@@ -298,15 +298,15 @@ function StatusBar(){
  const snap=useFactoryStore(s=>s.snapshot),stale=useFactoryStore(s=>s.stale);
  const [busy,setBusy]=useState(false),busyRef=useRef(false),[err,setErr]=useState(''),[local,setLocal]=useState<{v:string,at:number}|null>(null);
  const effective=(local&&snap&&snap.generatedAtMs<=local.at)?local.v:snap?.collaboration?.effective;
- const stopped=effective==='stopped',stopping=effective==='stopping',unknown=!snap?.collaboration||!effective;
+ const stopped=effective==='stopped',stopping=effective==='stopping',unknown=!snap?.collaboration||!['running','stopping','stopped'].includes(effective??'');const [recoverAt,setRecoverAt]=useState(0);const recovering=recoverAt>0&&(!snap||snap.generatedAtMs<=recoverAt);
  const toggle=async()=>{
-  if(busyRef.current||busy||!snap?.collaboration)return;busyRef.current=true;setBusy(true);setErr('');
+  if(busyRef.current||busy||unknown||stopping||stale||recovering)return;busyRef.current=true;setBusy(true);setErr('');
   try{
    const r=await fetch('/api/factory/collaboration',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:stopped?'start':'stop'}),cache:'no-store'});
    const data=await r.json().catch(()=>null);
    if(!r.ok||!data?.effective)throw new Error('切换失败 '+(data?.error??r.status));
    setLocal({v:data.effective,at:Date.now()});
-  }catch(e){setErr(e instanceof Error?e.message:'切换失败');setLocal(null);}
+  }catch(e){setErr(e instanceof Error?e.message:'切换失败');setLocal(null);setRecoverAt(Date.now());}
   finally{busyRef.current=false;setBusy(false);}
  };
  const inspect=useContext(OpenDetail),now=useNow();
@@ -322,9 +322,9 @@ function StatusBar(){
    <span className="status-name">{it.name}</span>
    <span className="status-label">{it.label}</span>
   </button>)}
-  <button type="button" className="collab-toggle" role="switch" aria-checked={unknown?'mixed':!stopped} disabled={busy||stopping||!snap?.collaboration||stale}
+  <button type="button" className="collab-toggle" role="switch" aria-checked={!unknown&&!stopped} disabled={busy||stopping||unknown||stale||recovering}
    title={err||(stopped?'启动 Agent 协作':'停止 Agent 协作')} onClick={toggle}>
-   <span>{snap?.collaboration?(stopped?'协作已停止':stopping?'停止中':'协作运行中'):'协作未知'}{err?' · '+err:''}</span>
+   <span>{busy?'切换中':recovering?'恢复状态中':unknown?'协作未知':stopped?'协作已停止':stopping?'停止中':'协作运行中'}{err?' · '+err:''}</span>
    <span className={'collab-switch '+(unknown?'is-unknown':stopped?'is-off':'is-on')} aria-hidden="true"><i>{unknown?'?':stopped?'✕':'✓'}</i><em/></span>
   </button>
  </nav>;

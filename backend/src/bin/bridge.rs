@@ -536,8 +536,15 @@ fn stop_inner(c:&Config)->R<()> {
 fn command_lock(c:&Config)->R<File>{
     fs::create_dir_all(&c.data_dir).map_err(|e|e.to_string())?;
     let f=OpenOptions::new().create(true).read(true).write(true).mode(0o600).open(c.data_dir.join("cli.lock")).map_err(|e|e.to_string())?;
-    f.try_lock().map_err(|_| "another CLI command running")?;
-    Ok(f)
+    // Interrupted is not contention: retry it, only WouldBlock
+    // (or any other error) means another CLI command holds the lock.
+    loop {
+        match f.try_lock() {
+            Ok(()) => return Ok(f),
+            Err(fs::TryLockError::Error(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err("another CLI command running".into()),
+        }
+    }
 }
 fn copy_dir(src:&Path,dst:&Path)->R<()>{
     fs::create_dir_all(dst).map_err(|e|e.to_string())?;

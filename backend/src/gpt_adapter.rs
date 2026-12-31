@@ -148,6 +148,13 @@ pub struct GptAdapter {
     pub ax_bin: PathBuf,
     pub sender_bin: PathBuf,
     pub bundle_id: String,
+    /// D08 test double at the sender boundary: when set,
+    /// send_recover_proof records the exact submitted body
+    /// and returns Delivered without touching a real session.
+    /// Compiled out of production builds.
+    #[cfg(test)]
+    pub test_submissions:
+        Option<std::sync::Arc<std::sync::Mutex<Vec<String>>>>,
 }
 /// Bounded subprocess (D05): on timeout the whole process group
 /// is killed and reaped, never just the waiting future.
@@ -675,6 +682,8 @@ impl GptAdapter {
             sender_bin: PathBuf::from(&dir).join("bridge-gpt-send"),
             bundle_id: std::env::var("BRIDGE_GPT_BUNDLE_ID")
                 .unwrap_or_else(|_| "com.openai.codex".into()),
+            #[cfg(test)]
+            test_submissions: None,
         }
     }
     /// Exception reread: with a recover proof, session+history
@@ -865,6 +874,11 @@ impl GptAdapter {
                               message_id: &str,
                               recover_proof: Option<&RecoverProof>,
                               proof_file: Option<&Path>) -> SendOutcome {
+        #[cfg(test)]
+        if let Some(record) = &self.test_submissions {
+            record.lock().unwrap().push(body.to_string());
+            return SendOutcome::Delivered("test_double".into());
+        }
         let req = serde_json::json!({"send": body, "message_id": message_id,
             "proof_file": proof_file.map(|p| p.to_string_lossy().into_owned()),
             "recover_proof": recover_proof.map(|p| serde_json::json!({
@@ -1132,7 +1146,7 @@ mod tests {
             std::fs::set_permissions(&path,
                 std::fs::Permissions::from_mode(0o755)).unwrap(); }
         let ad = GptAdapter { ax_bin: path.clone(),
-            sender_bin: path.clone(), bundle_id: "com.example.app".into() };
+            sender_bin: path.clone(), bundle_id: "com.example.app".into(), test_submissions: None };
         assert_eq!(ad.read_session_classified(),
             Err(ReadOutcome::Failure("parse_failed".into())));
         let _ = std::fs::remove_file(&path);
@@ -1428,7 +1442,8 @@ mod tests {
             } }
         let ad = GptAdapter { ax_bin: ax.clone(),
             sender_bin: sender.clone(),
-            bundle_id: "com.example.app".into() };
+            bundle_id: "com.example.app".into(),
+            test_submissions: None };
         assert_eq!(ad.send_recover_proof("msg", &before, "gpt:7",
             Some(&proof), None),
             SendOutcome::Delivered("reread".into()));

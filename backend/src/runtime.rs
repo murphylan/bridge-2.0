@@ -3717,6 +3717,7 @@ mod tests {
             ax_bin: script.to_path_buf(),
             sender_bin: script.to_path_buf(),
             bundle_id: "com.example.fake".into(),
+            test_submissions: None,
         }
     }
     fn start_count(starts: &Path) -> usize {
@@ -3852,6 +3853,128 @@ mod tests {
             };
             assert_eq!(decode(&encode(&state), 99_000).unwrap(), state);
         }
+    }
+    #[tokio::test]
+    #[ignore]
+    async fn d08_runtime_isolated_batch_merge() {
+        // D08 Runtime isolation: real deliver_one /
+        // deliver_batch_head against an isolated NATS stream
+        // and isolated state file; sender boundary is the
+        // cfg(test) double recording submitted bodies. No
+        // real session, no production queue, no forged Batch.
+        let url = std::env::var("BRIDGE_TEST_NATS")
+            .expect("BRIDGE_TEST_NATS must name an isolated NATS instance");
+        assert!(!url.contains(":14222"),
+            "refusing production NATS port: {url}");
+        let token = std::env::var("BRIDGE_TEST_NATS_TOKEN").ok();
+        // F01: real telemetry in this isolated test process
+        // so consumed counting is asserted directly.
+        let telemetry = crate::telemetry::Telemetry::new();
+        crate::telemetry::init(telemetry.clone());
+        assert!(Arc::ptr_eq(&telemetry,
+            &crate::telemetry::global().unwrap()));
+        let consumed = |t: &Arc<crate::telemetry::Telemetry>|
+            t.snapshot(None).4.get("gpt")
+                .map(|c| c.consumed).unwrap_or(0);
+        let run = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
+        let stream = format!("AGENT_D08_RT_{run}");
+        let ch = Channel::connect_stream(&url, &stream, token.as_deref())
+            .await.expect("connect isolated");
+        let mut seqs = Vec::new();
+        for i in 0..3 {
+            let r = ch.publish_with_id("gpt",
+                &format!("d08-rt-{run}-{i}"), "muse",
+                &format!("d08-rt-{run}-{i}")).await.unwrap();
+            assert!(!r.duplicate);
+            seqs.push(r.sequence);
+        }
+        let submissions = Arc::new(Mutex::new(Vec::<String>::new()));
+        let gpt = Arc::new(GptAdapter {
+            ax_bin: PathBuf::from("/nonexistent-ax"),
+            sender_bin: PathBuf::from("/nonexistent-sender"),
+            bundle_id: "com.example.d08".into(),
+            test_submissions: Some(submissions.clone()),
+        });
+        let muse = Arc::new(crate::muse_adapter::MuseAdapter {
+            cli: vec![], session_id: String::new() });
+        let file = tmp_state(&format!("d08-rt-{run}"));
+        let _ = std::fs::remove_file(&file);
+        let rt = Runtime::load(file.clone());
+        // Invalid snapshot: real note_blocked() via fresh gate,
+        // zero submissions.
+        let snap = Arc::new(Mutex::new(Snapshot {
+            valid: false, observed_at_ms: now_ms(),
+            last_changed_at_ms: now_ms(),
+            ..Snapshot::default() }));
+        let r = rt.deliver_one(&ch, "gpt", &gpt, &muse, &snap, 15_000).await;
+        assert!(matches!(r, DeliverResult::Waiting), "blocked: {r:?}");
+        assert!(submissions.lock().unwrap().is_empty(),
+            "no submission while snapshot invalid");
+        assert!(rt.blocked_head.lock().unwrap().contains_key("gpt"),
+            "note_blocked must record the head");
+        assert_eq!(consumed(&telemetry), 1,
+            "head consumed once on first fetch");
+        // Blocked over the 10s batch threshold, then recover.
+        tokio::time::sleep(Duration::from_millis(10_500)).await;
+        {
+            let mut s = snap.lock().unwrap();
+            s.valid = true;
+            s.observed_at_ms = now_ms();
+            s.last_changed_at_ms = now_ms();
+            s.turns = vec![Turn { role: "user".into(),
+                text: "before".into() }];
+        }
+        let r = rt.deliver_one(&ch, "gpt", &gpt, &muse, &snap, 15_000).await;
+        assert!(matches!(r, DeliverResult::Waiting), "batch submit: {r:?}");
+        {
+            let subs = submissions.lock().unwrap();
+            assert_eq!(subs.len(), 1, "exactly one merged submission");
+            let merged = &subs[0];
+            assert!(merged.contains("count=3"), "merged={merged}");
+            let pos: Vec<usize> = (0..3).map(|i|
+                merged.find(&format!("d08-rt-{run}-{i}"))
+                    .expect("member present")).collect();
+            assert!(pos[0] < pos[1] && pos[1] < pos[2],
+                "member order preserved: {pos:?}");
+            for seq in &seqs {
+                assert!(merged.contains(&format!("--- seq={seq} ---")));
+            }
+        }
+        assert_eq!(consumed(&telemetry), 1,
+            "head redelivery must not recount consumed");
+        // Batch state formed by production code, stage acking.
+        assert!(matches!(rt.state_of("batch:gpt"),
+            Some(State::Batch { stage, .. }) if stage == "acking"));
+        // Member-by-member ACK through deliver_batch_head.
+        // The head fetch is held unacked, so each member
+        // arrives on ack_wait (2s) redelivery; poll bounded.
+        let mut acked = 0;
+        for _ in 0..40 {
+            if acked >= 3 { break; }
+            match rt.deliver_one(&ch, "gpt", &gpt, &muse, &snap, 15_000).await {
+                DeliverResult::Done => acked += 1,
+                DeliverResult::Idle | DeliverResult::Waiting =>
+                    tokio::time::sleep(Duration::from_millis(300)).await,
+                other => panic!("member ack: {other:?}"),
+            }
+        }
+        assert_eq!(acked, 3, "all three members ACKed in order");
+        assert!(rt.state_of("batch:gpt").is_none(),
+            "batch cleared after final ACK");
+        assert_eq!(submissions.lock().unwrap().len(), 1,
+            "merged body never resubmitted");
+        assert_eq!(consumed(&telemetry), 3,
+            "each member consumed exactly once");
+        let (pending, ack_pending) = ch.consumer_info("gpt").await
+            .expect("consumer info");
+        assert_eq!((pending, ack_pending), (0, 0),
+            "pending/ackPending drained");
+        let r = rt.deliver_one(&ch, "gpt", &gpt, &muse, &snap, 15_000).await;
+        assert!(matches!(r, DeliverResult::Idle), "queue idle: {r:?}");
+        assert_eq!(consumed(&telemetry), 3,
+            "consumed stable after drain");
+        let _ = std::fs::remove_file(&file);
     }
     #[test]
     fn historical_same_body_protection() {

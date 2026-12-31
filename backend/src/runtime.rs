@@ -785,7 +785,9 @@ impl Runtime {
         drop(states);
         if terminal {
             let p = self.proof_file(id);
-            let _ = std::fs::remove_file(&p);
+            let existed = p.exists();
+            let removed = std::fs::remove_file(&p).is_ok();
+            eprintln!("proof_delete reason=terminal_commit existed={existed} removed={removed} message_id={id}");
             let _ = std::fs::remove_file(
                 PathBuf::from(format!("{}.tmp", p.display())));
         }
@@ -849,9 +851,12 @@ impl Runtime {
             }
             if let SendOutcome::Failed(reason)=&outcome { if reason.contains("prewrite_code=34") { if let Some(t)=crate::telemetry::global() { t.record("draft_blocked", "runtime", Some(&target_owned), Some(&id_owned), Some("draft_blocked")); } }
                 if let Some(t) = crate::telemetry::global() {
-                    let kind = if id_owned.starts_with("nudge:") { "nudge_failed" } else { "failed" };
-                    t.record(kind, "runtime", Some(&target_owned), Some(&id_owned), Some("adapter_failed"));
-                    t.recent_state(&id_owned, "failed", Some("adapter_failed"));
+                    // Wait/Unavailable/retryable Message are not
+                    // final failures; parked/unknown count once.
+                    let _ = classify_failed(reason);
+                    let kind = if id_owned.starts_with("nudge:") { "nudge_waiting" } else { "waiting" };
+                    t.record(kind, "runtime", Some(&target_owned), Some(&id_owned), Some(reason));
+                    t.recent_state(&id_owned, "waiting", Some(reason));
                 }
             }
             outcome

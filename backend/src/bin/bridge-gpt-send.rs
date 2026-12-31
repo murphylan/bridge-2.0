@@ -186,7 +186,8 @@ fn async_maybe(proof_file: Option<&Path>, session: &str,
     if let Some(path) = proof_file {
         if !write_proof_stage(path, session, message_id, message,
                               stage, evidence, false) {
-            let _ = std::fs::remove_file(path);
+            let removed = std::fs::remove_file(path).is_ok();
+            eprintln!("sender proof_delete reason=write_failed removed={removed} stage={stage} message_id={message_id}");
         }
     }
     eprintln!("sender async_maybe stage={stage} message_id={message_id}");
@@ -372,7 +373,7 @@ impl<B: AxBackend> Sender<B> {
             if p.session != s.session || p.message_id != message_id
                 || !matches!(p.stage.as_str(), "readback" | "write_pending")
                 || p.fingerprint != body_fingerprint(message) {
-                return Err(draft_blocked("proof_mismatch"));
+                eprintln!("sender proof_mismatch reason=identity_mismatch session_ok={} id_ok={} stage_ok={} fp_ok={} stage={} message_id={message_id}", p.session==s.session, p.message_id==message_id, matches!(p.stage.as_str(),"readback"|"write_pending"), p.fingerprint==body_fingerprint(message), p.stage); return Err(draft_blocked("proof_mismatch"));
             }
             if p.stage == "write_pending" {
                 // A stale request must not cross a newer press marker.
@@ -380,14 +381,14 @@ impl<B: AxBackend> Sender<B> {
                     read_proof_file(path, message_id, Some(&p.fingerprint)));
                 if !stored.is_some_and(|v| v.stage == p.stage && v.session == p.session
                     && v.pre_submit_users == p.pre_submit_users) {
-                    return Err(draft_blocked("proof_mismatch"));
+                    eprintln!("sender proof_mismatch reason=stored_proof_mismatch stored_ok=false stage={} message_id={message_id}", p.stage); return Err(draft_blocked("proof_mismatch"));
                 }
                 if user_texts(&s.rows) != p.pre_submit_users {
                     return Err(draft_blocked("echo_suspected"));
                 }
                 if strip(draft).is_empty() { return Err(draft_blocked("draft_empty")); }
             }
-            if !resume { return Err(draft_blocked("proof_mismatch")); }
+            if !resume { eprintln!("sender proof_mismatch reason=draft_mismatch draft_ok=false stage={} message_id={message_id}", p.stage); return Err(draft_blocked("proof_mismatch")); }
         }
         // No recover_proof: ANY non-empty draft is protected,
         // including same-text (could be the user's own draft).
@@ -416,9 +417,9 @@ impl<B: AxBackend> Sender<B> {
                         && prefix.iter().any(|r| r.role == "user")
                         && prior.ends_with(prefix)
                 });
-            if !growing { return Err(32); }
+            if !growing { eprintln!("sender refuse reason=history_discontinuous code=32 stage=initial_scan message_id={message_id}"); return Err(32); }
         }
-        if !self.backend.current_window(&initial.handle) { return Err(32); }
+        if !self.backend.current_window(&initial.handle) { eprintln!("sender refuse reason=window_not_current code=32 stage=initial_scan message_id={message_id}"); return Err(32); }
         if !self.pause.is_file() { return Err(17); }
         if self.backend.now() >= total {
             return Err(prepress_recoverable("prepress_timeout",

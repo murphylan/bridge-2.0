@@ -189,3 +189,6 @@
 .runtime-panel .spread{gap:.35vh}.runtime-panel .pair{margin:0}
 
 .panel.runtime-panel .spread{gap:.2vh!important}.panel.runtime-panel .pair{min-height:0}
+.factory .communication-panel .spread{gap:.15em}
+.factory .communication-panel .big .num{font-size:1.6em}
+.factory .communication-panel .stats{padding-bottom:.2em!important}

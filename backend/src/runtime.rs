@@ -1980,7 +1980,7 @@ impl Runtime {
         let id = format!("{}:{}", target, info.stream_sequence);
         let seq = info.stream_sequence;
         let state = self.state_of(&id);
-        if state.is_none() { crate::telemetry::record("consumed", "channel", Some(target), Some(&id), None); }
+        if state.is_none() && info.delivered <= 1 { crate::telemetry::record("consumed", "channel", Some(target), Some(&id), None); }
         // Protected decision captured under the fetch gate; a clear
         // resolving this marker cannot interleave before this point.
         drop(fetch_guard);

@@ -78,8 +78,8 @@ pub fn check_send(
     readback: &str,
     body: &str,
 ) -> Result<(), AdapterError> {
-    if state != AdapterState::Idle {
-        return Err(AdapterError::Busy);
+    if state == AdapterState::Unknown {
+        return Err(AdapterError::Unknown);
     }
     if !draft.trim().is_empty() {
         return Err(AdapterError::DraftNotEmpty);
@@ -138,7 +138,7 @@ pub fn confirm_delivery(before: &[Turn], after: &[Turn], body: &str) -> bool {
 // Real AX integration: reuses the proven native workers (bridge-ax for
 // session read, bridge-gpt-send for guarded send + echo) via stdin/stdout
 // JSON, same protocol as the 1.0 PM. Identity = bundle id + non-empty
-// session rows; send requires Idle, empty draft (enforced by sender),
+// session rows; ordinary sends require a free or proven own draft,
 // receipt sent+echo_confirmed, then fresh_echo re-read confirmation.
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -1136,10 +1136,13 @@ mod tests {
     }
     #[test]
     fn send_checks() {
-        assert_eq!(
-            check_send(AdapterState::Busy, "", "x", "x"),
-            Err(AdapterError::Busy)
-        );
+        assert!(check_send(AdapterState::Busy, "", "x", "x").is_ok());
+        assert_eq!(check_send(AdapterState::Busy, "edited", "x", "x"),
+                   Err(AdapterError::DraftNotEmpty));
+        assert_eq!(check_send(AdapterState::Busy, "", "y", "x"),
+                   Err(AdapterError::ReadbackMismatch));
+        assert_eq!(check_send(AdapterState::Unknown, "", "x", "x"),
+                   Err(AdapterError::Unknown));
         assert!(check_send(AdapterState::Idle, "", "x", "x").is_ok());
     }
     #[test]

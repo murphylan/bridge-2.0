@@ -132,10 +132,8 @@ fn prepress_recoverable(reason: &str, eligible: bool, wrote: bool, session: &str
         35
     } else if reason == "prepress_timeout" && wrote { submit_not_taken(0, false, session, message_id, message) } else { postwrite(reason) }
 }
-/// 0115: atomically persist ownership proof (tmp + rename). Called
-/// ONLY after own AXValue (or verified recover draft) and the
-/// prepress loop break: same session/window, exact draft readback,
-/// history unchanged, editors=sends=1, not busy. Never before write.
+/// Persist the first exact readback after AXValue, independently of
+/// button readiness. Only the later maybe_submitted marker allows press.
 fn write_proof_file(path: &Path, session: &str, message_id: &str,
                     message: &str, evidence: &[&str]) -> bool {
     write_proof_stage(path, session, message_id, message, "readback", evidence, true)
@@ -202,9 +200,9 @@ impl<B: AxBackend> Sender<B> {
     /// 0115 (8137092198) exhausted-retry disposal: clear ONLY a draft proven
     /// ours by persisted proof (session+id+fingerprint) with fresh
     /// scan evidence: exact draft, history ends with before, echo
-    /// unchanged, not busy, editors=1, current window. Already-empty
-    /// draft with matching proof/history is safe (next message can
-    /// send). Foreign/edited/busy draft: Err34/12, zero touch.
+    /// unchanged, editors=1, current window. Cleanup cannot submit, even
+    /// when a nudge was cancelled because generation started.
+    /// Foreign or edited drafts are never cleared.
     /// After AXValue("") a fresh rescan must prove draft empty,
     /// same session/window, history+echo unchanged; else Err16.
     /// Never focus/press: disposal can never submit anything.
@@ -249,7 +247,6 @@ impl<B: AxBackend> Sender<B> {
         }
         let s = &initial.data;
         if s.session != p.session || s.editors != 1 { return Err(draft_blocked("window_changed")); }
-        if s.busy { return Err(12); }
         let draft = s.draft.as_deref().ok_or(33)?;
         if !self.backend.current_window(&initial.handle) { return Err(draft_blocked("window_changed")); }
         // Already empty: nothing to submit or clear, whatever the
@@ -277,7 +274,7 @@ impl<B: AxBackend> Sender<B> {
         let n = &next.data;
         if !self.backend.restore_window_matches(guard, &next.handle)
             || !self.backend.same_window(&initial.handle, &next.handle)
-            || n.session != p.session || n.busy || n.editors != 1
+            || n.session != p.session || n.editors != 1
             || n.draft.as_deref().is_none_or(|d| !strip(d).is_empty())
             || user_texts(&n.rows) != user_texts(&s.rows)
             || echo_count(&n.rows, message) != echo_count(&s.rows, message) {
@@ -356,7 +353,13 @@ impl<B: AxBackend> Sender<B> {
         }
         let s = &initial.data;
         if s.session.is_empty() { log_refuse(8, message_id, "initial_scan"); return Err(32); }
-        if s.busy { log_refuse(self.backend.refuse_reason(s.editors, 1, true, 0, true), message_id, "initial_scan"); return Err(12); }
+        // Only nudges depend on agent idleness. Routing uses the envelope,
+        // never the text (an ordinary message may also say "继续").
+        let nudge = message_id.starts_with("nudge:");
+        if nudge && s.busy {
+            log_refuse(1, message_id, "initial_scan");
+            return Err(12);
+        }
         if s.editors != 1 { log_refuse(self.backend.refuse_reason(s.editors, 1, false, 0, true), message_id, "initial_scan"); return Err(30); }
         let draft = match s.draft.as_deref() {
             Some(d) => d,
@@ -402,10 +405,20 @@ impl<B: AxBackend> Sender<B> {
             && echo_count(&s.rows, message) > echo_count(before, message) {
             return Err(draft_blocked("echo_suspected"));
         }
-        if (recover.is_none() && !s.rows.ends_with(before))
-            || !self.backend.current_window(&initial.handle) {
-            return Err(32);
+        if recover.is_none() && !s.rows.ends_with(before) {
+            // The assistant can continue streaming between patrol and AX.
+            // Allow only extension of the final assistant text, with the
+            // entire preceding suffix (including a user anchor) unchanged.
+            let growing = before.split_last().zip(s.rows.split_last())
+                .is_some_and(|((old, prefix), (new, prior))| {
+                    !nudge && old.role == "assistant" && new.role == "assistant"
+                        && new.text.starts_with(&old.text)
+                        && prefix.iter().any(|r| r.role == "user")
+                        && prior.ends_with(prefix)
+                });
+            if !growing { return Err(32); }
         }
+        if !self.backend.current_window(&initial.handle) { return Err(32); }
         if !self.pause.is_file() { return Err(17); }
         if self.backend.now() >= total {
             return Err(prepress_recoverable("prepress_timeout",
@@ -467,8 +480,18 @@ impl<B: AxBackend> Sender<B> {
             if !same_window || !same_session {
                 continue; // temporary switch: never act outside original window/session
             }
-            if n.editors == 1 && n.draft.as_deref() == Some(message)
-                && self.backend.current_window(&next.handle) { eligible = true; }
+            if !eligible && own_write && n.editors == 1 && n.draft.as_deref() == Some(message)
+                && self.backend.current_window(&next.handle) {
+                // Persist before waiting for Send. Otherwise a missing button
+                // leaves write_pending on disk even after exact readback,
+                // bypassing Runtime's proof-bound disposal at the retry limit.
+                if let Some(path) = proof_file {
+                    if !write_proof_file(path, &s.session, message_id, message, &user_texts(&n.rows)) {
+                        return Err(postwrite("proof_persist_failed"));
+                    }
+                }
+                eligible = true;
+            }
             if user_texts(&n.rows) != user_texts(&s.rows) {
                 if pending { return Err(draft_blocked("window_changed")); }
                 // 0115 restore10: history_changed alone no longer
@@ -489,16 +512,8 @@ impl<B: AxBackend> Sender<B> {
                         return Err(async_maybe(proof_file, &s.session,
                             message_id, message, &user_texts(&s.rows), false));
                     }
-                    if eligible && n.editors == 1
-                        && n.draft.as_deref() == Some(message) {
-                        if let Some(path) = proof_file {
-                            if !write_proof_file(path, &s.session,
-                                                 message_id, message,
-                                                 &user_texts(&n.rows)) {
-                                let _ = std::fs::remove_file(path);
-                            }
-                        }
-                    }
+                    // No press on a new echo. The first exact readback (if any)
+                    // has already been persisted above.
                     return Err(postwrite("history_changed"));
                 }
                 if !history_changed {
@@ -518,7 +533,7 @@ impl<B: AxBackend> Sender<B> {
             if n.draft.as_deref().is_some_and(|d| !strip(d).is_empty() && d != message) {
                 // Echo already rose: possible-submit evidence
                 // -> async maybe reconcile. Otherwise foreign/
-                // edited pre-submit draft: Err16, no proof.
+                // edited pre-submit draft: Err16, no press.
                 if own_write && echo_count(&n.rows, message)
                     > echo_count(&s.rows, message) {
                     return Err(async_maybe(proof_file, &s.session,
@@ -526,24 +541,15 @@ impl<B: AxBackend> Sender<B> {
                 }
                 return Err(postwrite("readback_mismatch"));
             }
-            if !n.busy && n.editors == 1 && n.sends == 1
+            if !(nudge && n.busy) && n.editors == 1 && n.sends == 1
+                && n.send_label.as_deref() == Some("Send") && n.send_enabled == Some(true)
                 && n.draft.as_deref() == Some(message)
                 && self.backend.current_window(&next.handle) {
                 break next;
             }
         };
-        // A pending write already has durable zero-press evidence.
-        // Keep it through disabled buttons and stale final scans, then
-        // atomically replace it at the actual pre-press boundary.
-        if eligible && !pending {
-            if let Some(path) = proof_file {
-                if !write_proof_file(path, &s.session, message_id, message,
-                                     &user_texts(&next.data.rows)) {
-                    return Err(submit_not_taken(0, eligible, &s.session,
-                                                message_id, message));
-                }
-            }
-        }
+        // A recovered pending intent keeps its stricter history checks
+        // until the atomic pre-press marker.
         if !self.pause.is_file() { return Err(postwrite("pause_lost")); }
         if !self.backend.current_window(&next.handle) { return Err(prepress_recoverable("window_changed", eligible, true, &s.session, message_id, message)); }
         if self.backend.now() >= prepress_deadline { return Err(prepress_recoverable("prepress_timeout", eligible, true, &s.session, message_id, message)); }
@@ -563,7 +569,7 @@ impl<B: AxBackend> Sender<B> {
         // the pre-write/prepress reference. Rescan now and press
         // only the fresh scan's send element, after re-proving
         // same window/session, exact draft, unique editor/send,
-        // not busy, echo unchanged. History drift on this scan
+        // enabled Send (never Stop), idle for nudges, echo unchanged. History drift on this scan
         // is recorded, not a veto (same rule as prepress).
         // Any identity mismatch: zero press, Err35 (proof kept).
         let fresh = match self.backend.scan() {
@@ -575,8 +581,9 @@ impl<B: AxBackend> Sender<B> {
         };
         let f = &fresh.data;
         if !self.backend.same_window(&initial.handle, &fresh.handle)
-            || f.session != s.session || f.busy
-            || f.editors != 1 || f.sends != 1 || f.send_enabled == Some(false)
+            || f.session != s.session || (nudge && f.busy)
+            || f.editors != 1 || f.sends != 1 || f.send_enabled != Some(true)
+            || f.send_label.as_deref() != Some("Send")
             || (pending && user_texts(&f.rows) != user_texts(&s.rows))
             || f.draft.as_deref() != Some(message)
             || echo_count(&f.rows, message) != base_echo
@@ -585,7 +592,7 @@ impl<B: AxBackend> Sender<B> {
             let kind = match draft_state(f.draft.as_deref(), message) {
                 "exact" | "empty" => 0, "missing" => 2, _ => 1 };
             let mut reason = self.backend.refuse_reason(f.editors, f.sends,
-                f.busy, kind, f.send_enabled != Some(false));
+                nudge && f.busy, kind, f.send_enabled == Some(true));
             if reason == 0 && f.session != s.session { reason = 8; }
             if reason == 0 { reason = 7; }
             log_refuse(reason, message_id, "fresh_scan");
@@ -827,12 +834,92 @@ mod tests {
         fn wait(&mut self,d:Duration) { self.clock += d; if self.sig_on_wait { self.sig = 15; } }
     }
     #[test]
+    fn ordinary_streaming_send_and_nudge_race() {
+        let p = Pause::new();
+        let assistant = |text: &str| Row { role: "assistant".into(), text: text.into() };
+        let before = vec![row("hi"), assistant("part")];
+        let rows = vec![row("hi"), assistant("partial")];
+        let busy = |draft: &str| {
+            let mut scan = data(draft, rows.clone());
+            scan.data.busy = true;
+            scan
+        };
+        let mut after = rows.clone();
+        after.push(row("继续"));
+        let mut s = Sender { backend: Fake::new(vec![
+            Ok(busy("")), Ok(busy("继续")), Ok(busy("继续")), Ok(data("", after))
+        ]), pause: p.0.clone() };
+        assert_eq!(s.send_inner("继续", &before, "gpt:8", None), Ok("full_history"));
+        assert_eq!((s.backend.sets, s.backend.presses), (1, 1));
+
+        // The agent became busy after the nudge was written.
+        let mut s = Sender { backend: Fake::new(vec![
+            Ok(data("", rows.clone())), Ok(data("继续", rows.clone())), Ok(busy("继续"))
+        ]), pause: p.0.clone() };
+        assert_eq!(s.send_inner("继续", &rows, "nudge:gpt:8", None), Err(35));
+        assert_eq!(s.backend.presses, 0);
+        // A cancelled nudge must not strand its proven draft in the editor.
+        let proof = ProofIn { session: "s".into(), message_id: "nudge:gpt:8".into(),
+            fingerprint: body_fingerprint("继续"), stage: "readback".into(),
+            pre_submit_users: vec!["hi".into()] };
+        let mut cleanup = Sender { backend: Fake::new(vec![Ok(busy("继续")), Ok(busy(""))]),
+            pause: p.0.clone() };
+        assert_eq!(cleanup.clear_own_draft("继续", &rows, "nudge:gpt:8", Some(&proof)), Ok("cleared"));
+        assert_eq!((cleanup.backend.sets, cleanup.backend.presses), (1, 0));
+        let mut changed = busy("");
+        changed.data.rows[0] = row("another conversation");
+        let mut s = Sender { backend: Fake::new(vec![Ok(changed)]), pause: p.0.clone() };
+        assert_eq!(s.send_message("msg", &before), Err(32));
+        assert_eq!((s.backend.sets, s.backend.presses), (0, 0));
+    }
+
+    #[test]
+    fn busy_draft_waits_for_real_send_and_resumes_without_rewrite() {
+        let p = Pause::new();
+        let pp = p.0.with_extension("proof");
+        let before = vec![row("hi")];
+        let busy = |draft: &str| {
+            let mut scan = data(draft, before.clone());
+            scan.data.busy = true;
+            scan
+        };
+        let mut stop = busy("msg");
+        stop.data.sends = 0;
+        stop.data.send_label = Some("Stop".into());
+        let mut first = Sender { backend: Fake::new(vec![Ok(busy("")), Ok(stop)]), pause: p.0.clone() };
+        assert_eq!(first.send_inner_proof("msg", &before, "gpt:8", None, Some(&pp)), Err(35));
+        assert_eq!((first.backend.sets, first.backend.presses), (1, 0));
+        let proof: ProofIn = serde_json::from_str(&fs::read_to_string(&pp).unwrap()).unwrap();
+        assert_eq!(proof.stage, "readback");
+        let mut retry = Sender { backend: Fake::new(vec![
+            Ok(busy("msg")), Ok(busy("msg")), Ok(busy("msg")),
+            Ok(data("", vec![row("hi"), row("msg")]))
+        ]), pause: p.0.clone() };
+        assert_eq!(retry.send_inner_proof("msg", &before, "gpt:8", Some(&proof), Some(&pp)),
+                   Ok("full_history"));
+        assert_eq!((retry.backend.sets, retry.backend.presses), (0, 1));
+        assert_eq!(read_proof_file(&pp, "gpt:8", None).unwrap().stage, "maybe_submitted");
+        let _ = fs::remove_file(pp);
+        for (label, enabled) in [("Stop", Some(true)), ("Send", Some(false)), ("Send", None)] {
+            let mut last = busy("msg");
+            last.data.send_label = Some(label.into());
+            last.data.send_enabled = enabled;
+            let mut s = Sender { backend: Fake::new(vec![
+                Ok(busy("")), Ok(busy("msg")), Ok(last)
+            ]), pause: p.0.clone() };
+            assert_eq!(s.send_message("msg", &before), Err(35));
+            assert_eq!(s.backend.presses, 0);
+        }
+    }
+
+    #[test]
     fn g01_recovery_and_timeout() {
         let p = Pause::new();
         let before = vec![row("hi")];
         let after = vec![row("hi"), row("msg")];
         let mut switched = data("unrelated", vec![row("other")]); switched.handle=2;
         let mut busy = data("msg", before.clone()); busy.data.busy=true;
+        busy.data.sends=0; // Stop only, no Send yet.
         let mut missing = data("msg", before.clone()); missing.data.sends=0;
         let f = Fake::new(vec![Ok(data("",before.clone())), Err(12), Ok(switched), Ok(busy), Ok(missing),
             Ok(data("msg",before.clone())), Ok(data("msg",before.clone())),
@@ -949,10 +1036,10 @@ mod tests {
         let mut s=Sender{backend:Fake::new(vec![Ok(data("foreign",before.clone()))]),pause:p.0.clone()};
         assert_eq!(s.send_message("msg",&before),Err(34));
         assert_eq!((s.backend.sets,s.backend.presses),(0,0));
-        // Busy still Err12, zero touch.
+        // Nudge remains idle-only.
         let mut busy=data("",before.clone()); busy.data.busy=true;
         let mut s=Sender{backend:Fake::new(vec![Ok(busy)]),pause:p.0.clone()};
-        assert_eq!(s.send_message("msg",&before),Err(12));
+        assert_eq!(s.send_inner("继续",&before,"nudge:gpt:7",None),Err(12));
         assert_eq!((s.backend.sets,s.backend.presses),(0,0));
         // Recovery with proof: zero AXValue, single press.
         let proof=ProofIn{session:"s".into(),message_id:"gpt:7".into(),pre_submit_users:vec![],
@@ -1039,7 +1126,7 @@ mod tests {
         assert_eq!(stale.send_inner_proof("msg",&before,"gpt:9",Some(&extended),Some(&pp)),Err(34));
         assert_eq!((stale.backend.sets,stale.backend.presses),(0,0));
         let _=fs::remove_file(&pp);
-        // Edited mismatch, no echo rise: Err16, NO proof.
+        // Edited mismatch: retain only the pending intent.
         let pp=mk();
         let mut s=Sender{backend:Fake::new(vec![Ok(data("",before.clone())),Ok(data("edited",before.clone()))]),pause:p.0.clone()};
         assert_eq!(s.send_inner_proof("msg",&before,"gpt:9",None,Some(&pp)),Err(16));
@@ -1175,29 +1262,25 @@ mod tests {
         assert_eq!(s.backend.sets,0);
     }
     #[test]
-    fn g08_clear_busy_or_read_failure_zero_touch() {
+    fn g08_clear_busy_and_read_failure() {
         let p=Pause::new(); let before=vec![row("hi")];
         let proof=ProofIn{session:"s".into(),message_id:"gpt:7".into(),pre_submit_users:vec![],
             fingerprint:body_fingerprint("msg"),stage:"readback".into()};
-        // Busy: Err12, draft untouched, zero set/press;
-        // caller retains intent+proof and retries next patrol.
+        // Busy does not prevent verified disposal of our own unsent draft.
         let mut busy=data("msg",before.clone()); busy.data.busy=true;
-        let mut s=Sender{backend:Fake::new(vec![Ok(busy)]),
-            pause:p.0.clone()};
-        assert_eq!(s.clear_own_draft("msg",&before,"gpt:7",Some(&proof)),Err(12));
-        assert_eq!((s.backend.sets,s.backend.presses),(0,0));
+        let mut empty=data("",before.clone()); empty.data.busy=true;
+        let mut s=Sender{backend:Fake::new(vec![Ok(busy),Ok(empty)]),pause:p.0.clone()};
+        assert_eq!(s.clear_own_draft("msg",&before,"gpt:7",Some(&proof)),Ok("cleared"));
+        assert_eq!((s.backend.sets,s.backend.presses),(1,0));
         // Read failure: scan error propagates, zero touch.
         let mut s=Sender{backend:Fake::new(vec![Err(12)]),
             pause:p.0.clone()};
         assert_eq!(s.clear_own_draft("msg",&before,"gpt:7",Some(&proof)),Err(12));
         assert_eq!((s.backend.sets,s.backend.presses),(0,0));
-        // Busy on rescan after clear: Err16, still zero press;
-        // adapter maps to Retry, next patrol reconciles first.
-        let mut busy2=data("",before.clone()); busy2.data.busy=true;
-        let mut s=Sender{backend:Fake::new(vec![Ok(data("msg",before.clone())),
-            Ok(busy2)]),pause:p.0.clone()};
-        assert_eq!(s.clear_own_draft("msg",&before,"gpt:7",Some(&proof)),Err(16));
-        assert_eq!(s.backend.presses,0);
+        let mut edited=data("edited",before.clone()); edited.data.busy=true;
+        let mut s=Sender{backend:Fake::new(vec![Ok(edited)]),pause:p.0.clone()};
+        assert_eq!(s.clear_own_draft("msg",&before,"gpt:7",Some(&proof)),Err(34));
+        assert_eq!((s.backend.sets,s.backend.presses),(0,0));
     }
     #[test]
     fn g10_recovery_history_drift() {
@@ -1347,10 +1430,10 @@ mod tests {
         assert_eq!(s.send_message("msg",&before),Err(34));
         assert_eq!(s.backend.events,vec!["force_restore","scan","restore_state"]);
         assert_eq!((s.backend.sets,s.backend.presses),(0,0));
-        // Busy early return: restore runs.
+        // Busy nudge early return: restore runs.
         let mut busy = data("",before.clone()); busy.data.busy = true;
         let mut s = Sender{backend:Fake::new(vec![Ok(busy)]),pause:p.0.clone()};
-        assert_eq!(s.send_message("msg",&before),Err(12));
+        assert_eq!(s.send_inner("继续",&before,"nudge:gpt:7",None),Err(12));
         assert_eq!(s.backend.events.last(),Some(&"restore_state"));
         // Prepress timeout: restore runs, zero press.
         let mut s = Sender{backend:Fake::new(vec![Ok(data("",before.clone()))]),pause:p.0.clone()};

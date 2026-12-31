@@ -262,6 +262,18 @@ fn recovery_scan_ok(scan: Option<&(Option<String>, Vec<Turn>)>,
     crate::gpt_adapter::history_continuous(before, rows)
 }
 /// 0115: proof file derived from the state file + sanitized id.
+fn preserved_draft_probes(existing: &Option<State>) -> u32 {
+    match existing {
+        Some(State::Failed { reason, draft_probes, .. }) if reason == "foreign_draft_wait" => *draft_probes,
+        _ => 0,
+    }
+}
+fn prior_unclosed_proof(state_file: &Path, target: &str, seq: u64) -> Option<String> {
+    (1..=5u64).filter_map(|d| seq.checked_sub(d)).find_map(|s| {
+        let id = format!("{target}:{s}");
+        read_proof_file(&proof_file_path(state_file, &id), &id, None).map(|_| id)
+    })
+}
 fn proof_file_path(state_file: &Path, id: &str) -> PathBuf {
     let sanitized: String = id.chars().map(|c|
         if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c }
@@ -2248,7 +2260,7 @@ impl Runtime {
                                 reason: reason.clone(),
                                 draft_probes: probes + 1,
                             })) { return DeliverResult::Error("persist_probe".into()); }
-                            eprintln!("deliver {target} seq={seq} outcome Waiting reason=foreign_draft_probe probes={probes}");
+                            eprintln!("deliver {target} seq={seq} outcome Waiting reason=foreign_draft_probe probes={probes} prior_proof={:?}", prior_unclosed_proof(&self.state_file, target, seq));
                             return DeliverResult::Waiting;
                         }
                     }
@@ -2852,7 +2864,8 @@ impl Runtime {
                                     | "prewrite_code=34:unknown"
                                     | "prewrite_code=34") {
                                     Some(State::Failed { attempts,
-                                        reason: "foreign_draft_wait".into(), draft_probes: 0 })
+                                        reason: "foreign_draft_wait".into(),
+                                        draft_probes: preserved_draft_probes(&existing) })
                                 } else { existing };
                                 if !self.commit(&id, next) {
                                     return DeliverResult::Error("persist_revoke".into());
@@ -4313,6 +4326,12 @@ mod tests {
         crate::collaboration::set(&dir, false).unwrap();
         let _ = std::fs::remove_file(&file);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn draft_probes_preserved_across_patrols() {
+        let s = Some(State::Failed { attempts: 1, reason: "foreign_draft_wait".into(), draft_probes: 3 });
+        assert_eq!(preserved_draft_probes(&s), 3);
+        assert_eq!(preserved_draft_probes(&None), 0);
     }
     #[test]
     fn historical_same_body_protection() {

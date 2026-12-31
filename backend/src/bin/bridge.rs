@@ -417,7 +417,16 @@ fn stop_record(c:&Config,s:&Svc,r:&Record,mut child:Option<&mut Child>)->R<()>{
             match fs::remove_file(c.data_dir.join(s.file)) {Ok(())=>{},Err(e) if e.kind()==io::ErrorKind::NotFound=>{},Err(e)=>return Err(e.to_string())}
             return Ok(());
         }
-        if Instant::now()>=deadline { return Err("stop timeout; record retained".into()); }
+        if Instant::now()>=deadline {
+            let mut killed=false;
+            if owned(&r.root)? { let _=Command::new("kill").args(["-KILL",&r.root.pid.to_string()]).status(); killed=true; }
+            if let Some(l)=&r.listener { if l.pid!=r.root.pid && owned(l)? { let _=Command::new("kill").args(["-KILL",&l.pid.to_string()]).status(); killed=true; } }
+            if !killed { return Err("stop timeout; record retained".into()); }
+            thread::sleep(Duration::from_secs(2));
+            if identity(r.root.pid)?.is_some() { return Err("stop timeout after SIGKILL; record retained".into()); }
+            match fs::remove_file(c.data_dir.join(s.file)) {Ok(())=>{},Err(e) if e.kind()==io::ErrorKind::NotFound=>{},Err(e)=>return Err(e.to_string())}
+            return Ok(());
+        }
         thread::sleep(Duration::from_millis(100));
     }
 }

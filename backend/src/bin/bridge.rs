@@ -557,7 +557,7 @@ fn backup_init(c:&Config,p:&StartConfig,backup:&Path)->R<()>{
         if src.exists(){fs::copy(&src,backup.join(name)).map_err(|e|e.to_string())?;}
     }
     if p.state.exists(){fs::copy(&p.state,backup.join("state.json")).map_err(|e|e.to_string())?;}
-    if let Some(parent)=p.state.parent(){if let Ok(rd)=fs::read_dir(parent){for e in rd.flatten(){let n=e.file_name().to_string_lossy().to_string();if n.starts_with("proof-")||n.starts_with("proof."){fs::copy(e.path(),backup.join(&n)).map_err(|e|e.to_string())?;}}}}
+    if let Some(parent)=p.state.parent(){if let Ok(rd)=fs::read_dir(parent){for e in rd.flatten(){let n=e.file_name().to_string_lossy().to_string();let prefix=format!("{}.proof-",p.state.file_name().unwrap_or_default().to_string_lossy()); if n.starts_with(&prefix){fs::copy(e.path(),backup.join(&n)).map_err(|e|e.to_string())?;}}}}
     if p.store.exists(){
         copy_dir(&p.store,&backup.join("nats-store"))?;
     }
@@ -570,6 +570,7 @@ fn restore_init(c:&Config,p:&StartConfig,backup:&Path)->R<()>{
     }
     let js=backup.join("nats-store");
     if js.exists(){copy_dir(&js,&p.store)?;}
+    if let Some(parent)=p.state.parent(){let prefix=format!("{}.proof-",p.state.file_name().unwrap_or_default().to_string_lossy());if let Ok(rd)=fs::read_dir(backup){for e in rd.flatten(){let n=e.file_name().to_string_lossy().to_string();if n.starts_with(&prefix){fs::copy(e.path(),parent.join(&n)).map_err(|e|e.to_string())?;}}}}
     let st=backup.join("state.json");
     if st.exists(){fs::copy(&st,&p.state).map_err(|e|e.to_string())?;}
     Ok(())
@@ -596,7 +597,7 @@ fn init_inner(c:&Config,path:Option<&Path>)->R<()>{
         Ok(())
     })();
     if let Err(e)=result{
-        match restore_init(c,&p,&backup){Ok(())=>{let _=write_stage(&stage,"Cleaned",&backup);match start_inner(c,path){Ok(())=>return Err(format!("init failed, restored: {e}")),Err(se)=>return Err(format!("init failed {e}; restore ok but start failed: {se}"))}},Err(re)=>return Err(format!("init failed {e}; restore failed: {re}"))}
+        match restore_init(c,&p,&backup){Ok(())=>{match write_stage(&stage,"Cleaned",&backup){Err(e)=>return Err(format!("stage update failed: {e}")),Ok(())=>match start_inner(c,path){Ok(())=>return Err(format!("init failed, restored: {e}")),Err(se)=>return Err(format!("init failed {e}; restore ok but start failed: {se}"))}},Err(re)=>return Err(format!("init failed {e}; restore failed: {re}"))}}}
     }
     write_stage(&stage,"Cleaned",&backup)?;
     write_stage(&stage,"Starting",&backup)?;
@@ -694,7 +695,7 @@ mod tests{
         let _=fs::remove_dir_all(&dir); fs::create_dir_all(dir.join("store/sub")).unwrap();
         fs::write(dir.join("bridge.sqlite3"),"db").unwrap();
         fs::write(dir.join("store/sub/f"),"js").unwrap();
-        fs::write(dir.join("state.json"),"st").unwrap();
+        fs::write(dir.join("state.json"),"st").unwrap(); fs::write(dir.join("state.json.proof-gpt-123.json"),"proof").unwrap();
         let mut c=Config::defaults().unwrap(); c.data_dir=dir.clone();
         let p=StartConfig{config_path:dir.join("bridge.toml"),nats:dir.clone(),node:dir.clone(),web:dir.clone(),store:dir.join("store"),backend:dir.clone(),state:dir.join("state.json"),token:String::new(),nats_conf:dir.clone(),runtime:false,nudge:false};
         let backup=dir.join("backup");
@@ -704,7 +705,7 @@ mod tests{
         fs::write(dir.join("bridge.sqlite3"),"corrupt").unwrap();
         restore_init(&c,&p,&backup).unwrap();
         assert_eq!(fs::read_to_string(dir.join("bridge.sqlite3")).unwrap(),"db");
-        assert!(!dir.join("store/nats-store").exists());
+        assert!(!dir.join("store/nats-store").exists()); assert_eq!(fs::read_to_string(dir.join("state.json.proof-gpt-123.json")).unwrap(),"proof");
         let stage=dir.join(".init-stage"); write_stage(&stage,"Cleaning",&backup).unwrap();
         assert!(fs::read_to_string(&stage).unwrap().starts_with("Cleaning "));
         fs::remove_dir_all(&dir).unwrap();

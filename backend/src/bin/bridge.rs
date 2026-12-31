@@ -466,8 +466,19 @@ fn start_one(c:&Config,s:&Svc,p:&StartConfig)->R<()>{
     let root=loop{match identity(child.id()){Ok(Some(id)) if Some(&id.exe)==expected.as_ref()=>break Ok(id),_ if Instant::now()>=deadline||!matches!(child.try_wait(),Ok(None))=>break Err("spawned process identity mismatch".to_string()),_=>thread::sleep(Duration::from_millis(50))}};
     let root=match root{Ok(r)=>r,Err(e)=>{stop_unrecorded_child(&mut child)?;return Err(e);}};
     let mut rec=Record{role:s.name.into(),port:s.port,config_stamp:stamp,root,listener:None};
-    atomic_record(c,s,&rec)?;
-    await_ready(c,s,&mut rec,p,&mut child)?;
+    // Any failure after spawn must reclaim this child here:
+    // start_inner only tracks services start_one reports as
+    // started, so returning early would leak a live process.
+    // Prefer identity-verified stop_record when our record is
+    // on disk; otherwise stop the unrecorded child directly.
+    let result=atomic_record(c,s,&rec).and_then(|()|await_ready(c,s,&mut rec,p,&mut child));
+    if let Err(e)=result{
+        let cleanup=match state(c,s){
+            St::Running(ref r) if r.root.pid==rec.root.pid=>stop_record(c,s,r,Some(&mut child)),
+            _=>stop_unrecorded_child(&mut child),
+        };
+        return Err(match cleanup{Ok(())=>e,Err(ce)=>format!("{e}; child cleanup failed: {ce}")});
+    }
     println!("{} ready pid={}",s.name,rec.root.pid);
     Ok(())
 }

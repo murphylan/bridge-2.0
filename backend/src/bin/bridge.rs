@@ -1,4 +1,5 @@
 use bridge_backend::config::Config;
+use bridge_backend::factory::Factory;
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::fs::{self, File, OpenOptions};
@@ -587,12 +588,12 @@ fn init_inner(c:&Config,path:Option<&Path>)->R<()>{
     if let Err(e)=backup_init(c,&p,&backup){let _=start_inner(c,path);return Err(format!("backup failed, original retained: {e}"));}
     write_stage(&stage,"Cleaning",&backup)?;
     let result=(||->R<()>{
-        let db=c.data_dir.join("bridge.sqlite3");
-        if db.exists(){
-            let sql="BEGIN; DELETE FROM task_checks WHERE task_id IN (SELECT id FROM tasks WHERE status='Completed'); DELETE FROM tasks WHERE status='Completed'; DELETE FROM shell_executions WHERE status IN ('succeeded','failed','timed_out','spawn_failed') AND notify_status='unavailable'; COMMIT;";
-            let st=Command::new("sqlite3").arg(&db).arg(sql).status().map_err(|e|e.to_string())?;
-            if !st.success(){return Err("init cleanup failed".into());}
-        }
+        let rt=tokio::runtime::Runtime::new().map_err(|e|e.to_string())?;
+        rt.block_on(async{
+            let f=Factory::open(&c.data_dir).await.map_err(|e|e.to_string())?;
+            let r=f.reset_history().await.map_err(|e|e.to_string());
+            f.close().await; r
+        })?;
         for name in ["backend.log","web.log","nats.log"]{let f=c.data_dir.join(name);if f.exists(){fs::write(&f,"").map_err(|e|e.to_string())?;}}
         Ok(())
     })();

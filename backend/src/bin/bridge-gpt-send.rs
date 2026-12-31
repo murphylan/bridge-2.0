@@ -155,7 +155,7 @@ fn write_proof_stage(path: &Path, session: &str, message_id: &str,
     // unique-tail fallback downstream.
     let body = json!({"session":session,"message_id":message_id,
         "fingerprint":body_fingerprint(message),"stage":stage,
-        "pre_submit_users":evidence,
+        "pre_submit_users":evidence,"body":message,
         "wrote":true,"readback":readback,
         "async_write":!readback,
         "presses": if stage == "write_pending" { Some(0) } else { None },

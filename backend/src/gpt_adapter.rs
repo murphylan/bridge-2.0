@@ -309,6 +309,7 @@ pub struct RecoverProof {
     /// write_pending needs a fresh exact readback before a first press.
     /// Only readback permits disposal. maybe_submitted is reconcile-only.
     pub stage: String,
+    pub body: Option<String>,
     /// PR90 rework: REAL last pre-submit user sequence, persisted
     /// in the proof file by the sender (initial scan users, proven
     /// equal to the prepress scan users before any press). Empty =
@@ -369,7 +370,7 @@ pub fn read_proof_file(path: &Path, message_id: &str,
         fingerprint: fp.into(),
         reason: "proof_file".into(),
         stage: stage.into(),
-        pre_submit_users,
+        pre_submit_users, body: v["body"].as_str().map(str::to_owned),
     })
 }
 /// 0115A r3: the ONE submit_not_taken serialization, shared by
@@ -440,7 +441,7 @@ pub fn parse_35(out: &str, body: &str, message_id: &str) -> Option<SendOutcome> 
                     message_id: message_id.into(),
                     fingerprint: body_fingerprint(body),
                     reason: reason.into(),
-                    stage: "readback".into(), pre_submit_users: vec![],
+                    stage: "readback".into(), pre_submit_users: vec![], body: None,
                 }))
             } else { None }
         }
@@ -461,7 +462,7 @@ pub fn parse_35(out: &str, body: &str, message_id: &str) -> Option<SendOutcome> 
                             message_id: message_id.into(),
                             fingerprint: body_fingerprint(body),
                             reason: "submit_not_taken".into(),
-                            stage: "readback".into(), pre_submit_users: vec![],
+                            stage: "readback".into(), pre_submit_users: vec![], body: None,
                         })),
                     (1..=3, Some("maybe_submitted"), Some(true)) =>
                         Some(SendOutcome::Recoverable(RecoverProof {
@@ -469,7 +470,7 @@ pub fn parse_35(out: &str, body: &str, message_id: &str) -> Option<SendOutcome> 
                             message_id: message_id.into(),
                             fingerprint: body_fingerprint(body),
                             reason: "submit_not_taken".into(),
-                            stage: "maybe_submitted".into(), pre_submit_users: vec![],
+                            stage: "maybe_submitted".into(), pre_submit_users: vec![], body: None,
                         })),
                     (0, Some("unproven"), _) =>
                         Some(SendOutcome::Failed(

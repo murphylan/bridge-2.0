@@ -457,6 +457,19 @@ fn await_ready(c:&Config,s:&Svc,r:&mut Record,p:&StartConfig,child:&mut Child)->
         thread::sleep(Duration::from_millis(200));
     }
 }
+fn start_one(c:&Config,s:&Svc,p:&StartConfig)->R<()>{
+    if state(c,s)!=St::Stopped{return Err(format!("{} not stopped",s.name));}
+    let stamp=config_stamp()?;
+    let mut child=spawn_logged(&mut launch_cmd(c,s,p),&c.data_dir.join(format!("{}.log",s.name)))?;
+    let expected=expected_exe(c,s);
+    let deadline=Instant::now()+Duration::from_secs(2);
+    let root=loop{match identity(child.id()){Ok(Some(id)) if Some(&id.exe)==expected.as_ref()=>break Ok(id),_ if Instant::now()>=deadline||!matches!(child.try_wait(),Ok(None))=>break Err("spawned process identity mismatch".to_string()),_=>thread::sleep(Duration::from_millis(50))}};
+    let root=match root{Ok(r)=>r,Err(e)=>{stop_unrecorded_child(&mut child)?;return Err(e);}};
+    let mut rec=Record{role:s.name.into(),port:s.port,config_stamp:stamp,root,listener:None};
+    atomic_record(c,s,&rec)?;
+    await_ready(c,s,&mut rec,p,&mut child)?;
+    Ok(())
+}
 fn start_inner(c:&Config,path:Option<&Path>)->R<()> {
     let p=preflight(c,path)?;
     let list=svcs(c)?;
@@ -595,6 +608,17 @@ fn init_inner(c:&Config,path:Option<&Path>)->R<()>{
             let r=f.reset_history().await.map_err(|e|e.to_string());
             f.close().await; r
         })?;
+        let protected=bridge_backend::runtime::protected_seqs(&p.state)?;
+        let list=svcs(c)?; let nats=list.iter().find(|s|s.name=="nats").ok_or("nats svc missing")?.clone();
+        start_one(c,&nats,&p)?;
+        let purge=(||->R<()>{
+            let rt=tokio::runtime::Runtime::new().map_err(|e|e.to_string())?;
+            let token=c.nats_token().map_err(|e|e.to_string())?;
+            rt.block_on(async{let ch=Channel::connect(&c.nats_url,&token).await.map_err(|e|e.to_string())?;ch.purge_acked_history(&protected).await.map_err(|e|e.to_string())})?;
+            Ok(())
+        })();
+        let stop=match state(c,&nats){St::Running(r)=>stop_record(c,&nats,&r,None),_=>Ok(())};
+        purge?; stop?;
         for name in ["backend.log","web.log","nats.log"]{let f=c.data_dir.join(name);if f.exists(){fs::write(&f,"").map_err(|e|e.to_string())?;}}
         Ok(())
     })();

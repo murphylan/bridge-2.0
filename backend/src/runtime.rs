@@ -3938,6 +3938,40 @@ mod tests {
         assert_eq!((c.delivered, c.ack, c.parked), (1, 2, 1));
         assert_eq!(ch.consumer_info("gpt").await, Some((0, 0)));
     }
+
+    #[tokio::test]
+    #[ignore]
+    async fn t0124_own_draft_recovery_chain() {
+        use std::os::unix::fs::PermissionsExt;
+        let url = std::env::var("BRIDGE_TEST_NATS").expect("isolated");
+        assert!(!url.contains(":14222"));
+        let telemetry = crate::telemetry::Telemetry::new(); crate::telemetry::init(telemetry.clone());
+        let run = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
+        let dir = std::env::temp_dir().join(format!("bridge-t0124-{run}")); std::fs::create_dir_all(&dir).unwrap();
+        let body1 = format!("T0124RESIDUE-{run}"); let body2 = format!("T0124NEXT-{run}");
+        let fp = crate::gpt_adapter::body_fingerprint(&body1);
+        let ax = dir.join("fake-ax.sh"); std::fs::write(&ax, "#!/bin/sh\nprintf '%s\\n' '[{\"session\":\"s\",\"role\":\"user\",\"text\":\"before\"}]'\n").unwrap();
+        let sender = dir.join("fake-sender.sh");
+        std::fs::write(&sender, format!("#!/bin/sh\ncat > '{dir}/req.json'\necho x >> '{dir}/starts'\nif grep -q clear_own_draft '{dir}/req.json'; then printf '%s\\n' '{{\"sent\":true,\"echo_confirmed\":true,\"ledger_fresh_echo\":true,\"ledger_echo_proof\":\"cleared\"}}'; exit 0; fi\nif [ ! -f '{dir}/cleared' ]; then touch '{dir}/cleared'; printf '%s\\n' '{{\"kind\":\"draft_blocked\",\"reason\":\"foreign_draft\",\"draft_fingerprint\":\"{fp}\"}}'; exit 34; fi\nprintf '%s\\n' '{{\"sent\":true,\"echo_confirmed\":true,\"ledger_fresh_echo\":true,\"ledger_echo_proof\":\"unique_user_tail\"}}'\n", dir=dir.display())).unwrap();
+        let muse_cli = dir.join("fake-muse.sh"); std::fs::write(&muse_cli, "#!/bin/sh\ncase \"$1\" in\nhistory) echo '[{\"role\":\"user\",\"text\":\"hi\"}]' ;;\nwatch) echo '{\"event\":\"task.status\",\"status\":\"idle\"}' ;;\nstatus) echo '{\"sessions\":1}' ;;\nthreads) echo '[{\"session_id\":\"sess-1\"}]' ;;\n*) echo '{}' ;;\nesac\n").unwrap();
+        for f in [&ax,&sender,&muse_cli] { std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755)).unwrap(); }
+        let stream = format!("AGENT_T0124_{run}"); let ch = Arc::new(Channel::connect_stream(&url,&stream,None).await.unwrap());
+        ch.publish_with_id("gpt",&body1,"muse",&body1).await.unwrap(); ch.publish_with_id("gpt",&body2,"muse",&body2).await.unwrap(); let _ = ch.consumer("gpt").await;
+        let gpt = Arc::new(GptAdapter{ax_bin:ax.clone(),sender_bin:sender.clone(),bundle_id:"com.example.t0124".into(),test_submissions:None});
+        let muse = Arc::new(crate::muse_adapter::MuseAdapter{cli:vec![muse_cli.to_string_lossy().into_owned()],session_id:"sess-1".into()});
+        let file = tmp_state(&format!("t0124-{run}")); let _ = std::fs::remove_file(&file);
+        let proof_path = proof_file_path(&file,"gpt:1");
+        std::fs::write(&proof_path, serde_json::json!({"async_write":false,"fingerprint":fp,"message_id":"gpt:1","pre_submit_users":["before"],"presses":null,"readback":true,"session":"s","stage":"maybe_submitted","submission_not_invoked":false,"wrote":true,"body":body1}).to_string()).unwrap();
+        let rt = Arc::new(Runtime::load(file.clone()));
+        rt.commit("gpt:1", Some(State::Parked{before:vec![Turn{role:"user".into(),text:"before".into()}],first_unknown_ms:now_ms(),reason:"maybe_submitted_unconfirmed".into(),ack_confirmed:true,session:Some("s".into()),message_id:Some("gpt:1".into()),fingerprint:Some(fp.clone()),stage:Some("maybe_submitted".into()),attempts:1}));
+        let hb = Arc::new(crate::heartbeat::Heartbeat::start(Duration::from_secs(5)).unwrap());
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let task = { let (rt,hb,gpt,muse,ch,cancel,dir)=(rt.clone(),hb.clone(),gpt.clone(),muse.clone(),ch.clone(),cancel.clone(),dir.clone()); tokio::spawn(async move{rt.run_ticks(&hb,&gpt,&muse,&ch,0,5_000,cancel,dir).await;}) };
+        tokio::time::sleep(Duration::from_secs(25)).await; cancel.cancel(); let _ = tokio::time::timeout(Duration::from_secs(10),task).await;
+        let c = telemetry.snapshot(None).4.get("gpt").cloned().unwrap_or_default();
+        eprintln!("t0124 delivered={} ack={} info={:?} state={:?}",c.delivered,c.ack,ch.consumer_info("gpt").await,rt.states.lock().unwrap().get("gpt:1"));
+        assert_eq!(ch.consumer_info("gpt").await, Some((0,0)));
+    }
     #[tokio::test]
     #[ignore]
     async fn d3_isolated_auto_recovery_timing() {

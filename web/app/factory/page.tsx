@@ -210,7 +210,9 @@ function Scene({onMessage}:{onMessage:(id:string)=>void}){
     clearTimeout(flowTimers.current[t]);
     flowTimers.current[t]=setTimeout(()=>setFlowing(f=>({...f,[t]:false})),900);
     document.querySelectorAll('.route-map .'+t+' .station.passed').forEach((el,i)=>{
-     flowAnims.current.push(el.animate([{boxShadow:'none'},{boxShadow:'0 0 1em var(--lane)'},{boxShadow:'none'}],{delay:(i+1)*130,duration:450}));
+     const anim=el.animate([{boxShadow:'none'},{boxShadow:'0 0 1em var(--lane)'},{boxShadow:'none'}],{delay:i*130,duration:450});
+     anim.onfinish=()=>{flowAnims.current=flowAnims.current.filter(a=>a!==anim);};
+     flowAnims.current.push(anim);
     });
    }
   }

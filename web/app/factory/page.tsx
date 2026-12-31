@@ -296,18 +296,18 @@ function statusItems(snap:Snapshot|null,stale:boolean,now:number):StatusItem[]{
 }
 function StatusBar(){
  const snap=useFactoryStore(s=>s.snapshot),stale=useFactoryStore(s=>s.stale);
- const [busy,setBusy]=useState(false),[err,setErr]=useState(''),[local,setLocal]=useState<{v:string,at:number}|null>(null);
+ const [busy,setBusy]=useState(false),busyRef=useRef(false),[err,setErr]=useState(''),[local,setLocal]=useState<{v:string,at:number}|null>(null);
  const effective=(local&&snap&&snap.generatedAtMs<=local.at)?local.v:snap?.collaboration?.effective;
- const stopped=effective==='stopped',stopping=effective==='stopping';
+ const stopped=effective==='stopped',stopping=effective==='stopping',unknown=!snap?.collaboration||!effective;
  const toggle=async()=>{
-  if(busy||!snap?.collaboration)return;setBusy(true);setErr('');
+  if(busyRef.current||busy||!snap?.collaboration)return;busyRef.current=true;setBusy(true);setErr('');
   try{
    const r=await fetch('/api/factory/collaboration',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:stopped?'start':'stop'}),cache:'no-store'});
    const data=await r.json().catch(()=>null);
    if(!r.ok||!data?.effective)throw new Error('切换失败 '+(data?.error??r.status));
    setLocal({v:data.effective,at:Date.now()});
   }catch(e){setErr(e instanceof Error?e.message:'切换失败');setLocal(null);}
-  finally{setBusy(false);}
+  finally{busyRef.current=false;setBusy(false);}
  };
  const inspect=useContext(OpenDetail),now=useNow();
  const rawItems=statusItems(snap,stale,now);
@@ -322,10 +322,10 @@ function StatusBar(){
    <span className="status-name">{it.name}</span>
    <span className="status-label">{it.label}</span>
   </button>)}
-  <button type="button" className="collab-toggle" role="switch" aria-checked={!stopped} disabled={busy||stopping||!snap?.collaboration||stale}
+  <button type="button" className="collab-toggle" role="switch" aria-checked={unknown?'mixed':!stopped} disabled={busy||stopping||!snap?.collaboration||stale}
    title={err||(stopped?'启动 Agent 协作':'停止 Agent 协作')} onClick={toggle}>
    <span>{snap?.collaboration?(stopped?'协作已停止':stopping?'停止中':'协作运行中'):'协作未知'}{err?' · '+err:''}</span>
-   <span className={'collab-switch '+(stopped?'is-off':'is-on')} aria-hidden="true"><i>{stopped?'✕':'✓'}</i><em/></span>
+   <span className={'collab-switch '+(unknown?'is-unknown':stopped?'is-off':'is-on')} aria-hidden="true"><i>{unknown?'?':stopped?'✕':'✓'}</i><em/></span>
   </button>
  </nav>;
 }
@@ -670,8 +670,7 @@ function Detail({type,task,project,close,selection,offset,setOffset,onTask,onMes
  return <dialog ref={dialog} className="drawer" aria-labelledby="drawer-title" onCancel={e=>{e.preventDefault();close();}} onClick={e=>{if(e.target===e.currentTarget&&e.clientX<e.currentTarget.getBoundingClientRect().left)close();}}>
  <div className="drawer-head"><h2 id="drawer-title">{{task:'任务详情',tasks:'项目任务',alerts:'告警中心',communication:'通信记录',message:'通信详情',settings:'设置',metric:'指标详情'}[type]}</h2><Badge variant="soft" color={stale?'amber':snap?'green':'gray'}>{stale?'数据过期':snap?'实时':'未取得'}</Badge><button className="drawer-close" aria-label="关闭" onClick={close}>×</button></div>
  <div className="drawer-body"><p className="muted">快照生成 {snap?new Date(snap.generatedAtMs).toLocaleString():'—'} · 本批事件 {snap?.events.length??'—'}</p><Separator size="4" my="2"/>
- {type==='alerts'?(!alerts?<p>告警数据未取得</p>:alerts.length?alerts.map((a,i)=>{const parts=a.split(':');const reason=parts[parts.length-1];const source=parts.slice(0,-1).join(':')||'未知来源';return <article key={i}><div className="pair"><span className="a">告警</span><span>当前未解除</span></div><div className="pair"><em>来源</em><span>{source}</span></div><div className="pair"><em>诊断</em><span>{reason}</span></div><div className="pair"><em>发生时间</em><span>快照未提供</span></div><small>{a}</small></article>}):<p>当前无已记录告警</p>)
- :type==='communication'?<><p className="muted">本运行实例 · 当前快照可取得的最近 {rows.length} 条（非完整历史）</p>{!recent?<p>通信数据未取得</p>:rows.length?rows.map(r=><button className="drawer-item" key={r.id} onClick={()=>onMessage(r.id)}><div className="pair"><MessageDirection row={r}/><MessageStatus row={r}/></div><p>{r.preview.replace(/^\[taskId=[^\]]+\]\s*/,'')||'—'}</p><small>{timeText(r.atMs)} · {r.reasonCode??r.kind}</small></button>):<p>本运行实例暂无记录</p>}</>
+ {type==='alerts'?(!alerts?<p>告警数据未取得</p>:alerts.length?alerts.map((a,i)=><article key={i}><div className="pair"><em>等级</em><span>快照未提供</span></div><div className="pair"><em>来源</em><span>快照未提供</span></div><div className="pair"><em>发生时间</em><span>快照未提供</span></div><div className="pair"><em>当前状态</em><span>存在于当前快照告警列表</span></div><div className="pair"><em>诊断原文</em><span>{a}</span></div></article>):<p>当前无已记录告警</p>):type==='communication'?<><p className="muted">本运行实例 · 当前快照可取得的最近 {rows.length} 条（非完整历史）</p>{!recent?<p>通信数据未取得</p>:rows.length?rows.map(r=><button className="drawer-item" key={r.id} onClick={()=>onMessage(r.id)}><div className="pair"><MessageDirection row={r}/><MessageStatus row={r}/></div><p>{r.preview.replace(/^\[taskId=[^\]]+\]\s*/,'')||'—'}</p><small>{timeText(r.atMs)} · {r.reasonCode??r.kind}</small></button>):<p>本运行实例暂无记录</p>}</>
  :type==='message'?<>{message?<><article><div className="pair"><em>时间</em>{timeText(message.atMs)}</div><div className="pair"><em>方向</em><MessageDirection row={message}/></div><div className="pair"><em>送达状态</em><MessageStatus row={message}/></div><div className="pair"><em>关联任务</em>{(()=>{const t=message.taskId?snap?.tasks?.items.find(x=>x.id===message.taskId):undefined;return t?t.id+(t.prNumber?' · PR'+t.prNumber:''):'—';})()}</div><div className="pair"><em>原因</em>{message.reasonCode??'—'}</div><div className="pair"><em>尝试次数</em>{message.attempts??'—'}</div><div className="pair"><em>确认耗时</em>{(()=>{const a=message.history?.find(h=>h.state==='attempting'),d=message.history?.find(h=>h.state==='delivered');return a&&d&&message.history!.length<20&&d.atMs>=a.atMs?((d.atMs-a.atMs)/1000).toFixed(1)+'秒':'未知';})()}</div><h3>生命周期</h3>{message.history?.length?message.history.map((h,i)=><div className="pair" key={i}><em>{timeText(h.atMs)}</em><span>{h.state}{h.reasonCode?' · '+h.reasonCode:''}</span></div>):<p>无历史记录</p>}{message.history&&message.history.length>=20&&<small>仅显示最近20条，更早历史已截断</small>}<h3>消息摘要</h3><p>{message.preview.replace(/^\[taskId=[^\]]+\]\s*/,'')||'—'}</p><small>现有快照仅提供摘要，不代表完整正文或完整送达过程。</small></article></>:<p>该记录已不在当前快照范围内。</p>}<button className="drawer-item" onClick={openList}>查看通信记录 ›</button></>
  :type==='tasks'?<><h3>研发指标</h3><div className="metrics">{(['completed','inProgress','pendingTasks','completionRate','completedToday','cancelled','dorOk','dodOk','dorReady','dorNotReady','dorUnspecified'] as const).map(id=><Metric id={id} key={id}/>)}</div><h3>任务列表</h3>{snap?.tasks?.items.map(t=><button key={t.id} className="drawer-item" onClick={()=>onTask(t.id)}><small>{t.id} · {state(t.status)}{t.prNumber?' · PR '+t.prNumber:''}</small><p>{t.title}</p></button>)}{snap?.tasks&&snap.tasks.total>snap.tasks.limit&&<div className="pair"><Button size="1" disabled={offset===0} onClick={()=>setOffset(Math.max(0,offset-snap.tasks!.limit))}>上一页</Button><small>{snap.tasks.offset+1}–{snap.tasks.offset+snap.tasks.items.length} / {snap.tasks.total}</small><Button size="1" disabled={offset+snap.tasks.limit>=snap.tasks.total} onClick={()=>setOffset(offset+snap.tasks!.limit)}>下一页</Button></div>}</>
  :type==='metric'?<MetricDetail selection={selection}/>

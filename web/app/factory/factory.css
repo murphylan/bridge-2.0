@@ -265,3 +265,5 @@
 .factory .collab-switch i{position:absolute;top:50%;left:8px;transform:translateY(-50%);font-style:normal;font-size:12px;color:#06351f}
 .factory .collab-switch.is-off i{left:auto;right:8px;color:#eef5ff}
 @media(prefers-reduced-motion:reduce){.factory .collab-switch,.factory .collab-switch em{transition:none}}
+
+.factory .collab-switch.is-unknown{background:#3d4a5c}.factory .collab-switch.is-unknown em{left:50%;right:auto;transform:translateX(-50%)}.factory .collab-switch.is-unknown i{display:none}

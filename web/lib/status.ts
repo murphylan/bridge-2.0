@@ -1,3 +1,4 @@
+import {heartbeatCountdown} from './alarm.ts';
 // 0118 ten-item core-function status mapping (frozen design).
 // Pure frontend mapping over the real snapshot plus the backend
 // read-only nudge/recovery projection. No simulated data: missing
@@ -167,10 +168,9 @@ export function deriveStatuses(inp: StatusInput): StatusItem[] {
       out.push(grey('heartbeat', '心跳', '样本过期/不可得'));
     else if (!hb.running)
       out.push(item('heartbeat', '心跳', 'bad', '阻塞', '心跳未运行'));
-    else if (hb.lastTickAgoMs !== null &&
-        hb.lastTickAgoMs > hb.periodSecs * 2000)
+    else if (heartbeatCountdown(inp.heartbeat, inp.now).overdue)
       out.push(item('heartbeat', '心跳', 'warn', '延迟',
-        '最近 Tick ' + Math.round(hb.lastTickAgoMs / 1000) + ' 秒前 · 周期 ' +
+        '最近 Tick ' + Math.round((hb.lastTickAgoMs ?? 0) / 1000) + ' 秒前 · 周期 ' +
         hb.periodSecs + ' 秒'));
     else out.push(item('heartbeat', '心跳', 'ok', '正常',
       '序列 ' + hb.sequence + ' · 周期 ' + hb.periodSecs + ' 秒'));

@@ -179,14 +179,14 @@ impl Channel {
         let stream = self.js.get_stream(&self.stream_name).await?;
         let mut floor = u64::MAX;
         for target in ["gpt", "muse"] {
-            if let Ok(ci) = stream.consumer_info(&format!("{target}-durable")).await {
-                floor = floor.min(ci.ack_floor.stream_sequence);
-            }
+            let ci = stream.consumer_info(&format!("{target}-durable")).await?;
+            if ci.num_ack_pending > 0 { return Ok(0); }
+            floor = floor.min(ci.ack_floor.stream_sequence);
         }
         if floor == u64::MAX || floor == 0 { return Ok(0); }
         let mut deleted = 0u64;
         for seq in 1..=floor {
-            if stream.delete_message(seq).await.unwrap_or(false) { deleted += 1; }
+            if stream.delete_message(seq).await? { deleted += 1; }
         }
         Ok(deleted)
     }

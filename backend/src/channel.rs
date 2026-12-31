@@ -175,7 +175,7 @@ impl Channel {
     /// Gated fetch: the gate is held only while starting/awaiting the
     /// pull, never during send. While a clear holds both gates a new
     /// pull does not start (FETCH_BUSY); publishes and ACKs proceed.
-    pub async fn purge_acked_history(&self) -> Result<u64, Box<dyn std::error::Error>> {
+    pub async fn purge_acked_history(&self, protected: &std::collections::HashSet<u64>) -> Result<u64, Box<dyn std::error::Error>> {
         let stream = self.js.get_stream(&self.stream_name).await?;
         let mut floor = u64::MAX;
         for target in ["gpt", "muse"] {
@@ -186,6 +186,7 @@ impl Channel {
         if floor == u64::MAX || floor == 0 { return Ok(0); }
         let mut deleted = 0u64;
         for seq in 1..=floor {
+            if protected.contains(&seq) { continue; }
             if stream.delete_message(seq).await? { deleted += 1; }
         }
         Ok(deleted)

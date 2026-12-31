@@ -250,7 +250,7 @@ fn factory(st: &ApiState) -> Result<Factory, Response> {
     })
 }
 async fn auth(State(st): State<ApiState>, req: Request, next: Next) -> Response {
-    let Some(token) = &st.token else {
+    let Some(token) = st.token.as_ref().filter(|t| !t.is_empty()) else {
         return problem(
             StatusCode::SERVICE_UNAVAILABLE,
             "unavailable",
@@ -258,14 +258,6 @@ async fn auth(State(st): State<ApiState>, req: Request, next: Next) -> Response 
             None,
         );
     };
-    if token.is_empty() {
-        return problem(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "unavailable",
-            "task API token not configured".into(),
-            None,
-        );
-    }
     let ok = req
         .headers()
         .get(header::AUTHORIZATION)

@@ -34,7 +34,7 @@
 .factory .communication-panel .spread{gap:.15em}
 .factory .communication-panel .big .num{font-size:1.6em}
 .factory .flow-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:.2em .5em}
-.factory .flow-grid button{gap:.1em}
+.factory .flow-grid button{display:flex;flex-direction:row;align-items:baseline;gap:.35em}
 .factory .num{display:inline-block;font-variant-numeric:tabular-nums;white-space:nowrap}
 .factory .num>span{display:inline-block}
 .factory .big .num{font-size:2em;font-weight:400;letter-spacing:-.035em;line-height:1.15}

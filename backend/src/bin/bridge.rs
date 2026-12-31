@@ -567,6 +567,22 @@ fn recover_init_stage(c:&Config,path:Option<&Path>)->R<()>{
         _=>Err("unknown init stage".into()),
     }
 }
+const MANIFEST:&str="backup-manifest.txt";
+fn collect_files(base:&Path,dir:&Path,out:&mut Vec<(String,u64)>)->R<()>{
+    for e in fs::read_dir(dir).map_err(|e|e.to_string())?{
+        let e=e.map_err(|e|e.to_string())?;
+        let path=e.path();
+        if path.is_dir(){collect_files(base,&path,out)?;}
+        else{
+            let rel=path.strip_prefix(base).map_err(|e|e.to_string())?.to_string_lossy().replace('\\',"/");
+            if rel!=MANIFEST{out.push((rel,e.metadata().map_err(|e|e.to_string())?.len()));}
+        }
+    }
+    Ok(())
+}
+fn backup_files(backup:&Path)->R<Vec<(String,u64)>>{
+    let mut out=Vec::new(); collect_files(backup,backup,&mut out)?; out.sort(); Ok(out)
+}
 fn backup_init(c:&Config,p:&StartConfig,backup:&Path)->R<()>{
     fs::create_dir_all(backup).map_err(|e|e.to_string())?;
     for name in ["bridge.sqlite3","bridge.sqlite3-wal","bridge.sqlite3-shm","backend.log","web.log","nats.log","patrol-gpt-capture.json","patrol-muse-capture.json"]{
@@ -574,10 +590,23 @@ fn backup_init(c:&Config,p:&StartConfig,backup:&Path)->R<()>{
         if src.exists(){fs::copy(&src,backup.join(name)).map_err(|e|e.to_string())?;}
     }
     if p.state.exists(){fs::copy(&p.state,backup.join("state.json")).map_err(|e|e.to_string())?;}
-    if let Some(parent)=p.state.parent(){if let Ok(rd)=fs::read_dir(parent){for e in rd.flatten(){let n=e.file_name().to_string_lossy().to_string();let prefix=format!("{}.proof-",p.state.file_name().unwrap_or_default().to_string_lossy()); if n.starts_with(&prefix){fs::copy(e.path(),backup.join(&n)).map_err(|e|e.to_string())?;}}}}
+    let parent=p.state.parent().ok_or("state parent missing")?;
+    let prefix=format!("{}.proof-",p.state.file_name().unwrap_or_default().to_string_lossy());
+    for e in fs::read_dir(parent).map_err(|e|e.to_string())?{
+        let e=e.map_err(|e|e.to_string())?;
+        let n=e.file_name().to_string_lossy().to_string();
+        if n.starts_with(&prefix){fs::copy(e.path(),backup.join(&n)).map_err(|e|e.to_string())?;}
+    }
     if p.store.exists(){
         copy_dir(&p.store,&backup.join("nats-store"))?;
     }
+    // Manifest of every backed-up original file (relative path
+    // and size): database, JetStream, state, proof, patrol.
+    // Restore refuses if any listed file is missing or resized,
+    // so a lost credential can never silently delete the live one.
+    let mut text=String::new();
+    for (rel,size) in backup_files(backup)?{text.push_str(&format!("{rel}\t{size}\n"));}
+    fs::write(backup.join(MANIFEST),text).map_err(|e|e.to_string())?;
     Ok(())
 }
 fn dir_size(p:&Path)->R<(u64,u64)>{
@@ -623,8 +652,21 @@ fn validate_restore_backup(c:&Config,p:&StartConfig,backup:&Path)->R<()>{
             return Err("backup bridge.sqlite3 corrupt (bad header)".into());
         }
     }
+    // Manifest must list exactly the files present, each with
+    // its original size. Missing manifest (old backup), missing
+    // or resized listed file, or unlisted extra file: refuse.
+    let manifest=fs::read_to_string(backup.join(MANIFEST)).map_err(|_|"backup manifest missing".to_string())?;
+    let mut listed:Vec<(String,u64)>=Vec::new();
+    for line in manifest.lines(){
+        let (rel,size)=line.rsplit_once('\t').ok_or("backup manifest corrupt")?;
+        if rel.is_empty()||rel.starts_with('/')||rel.split('/').any(|x|x==".."){return Err("backup manifest corrupt path".into());}
+        listed.push((rel.to_string(),size.parse::<u64>().map_err(|_|"backup manifest corrupt size".to_string())?));
+    }
+    listed.sort();
+    if listed!=backup_files(backup)?{return Err("backup manifest mismatch: file missing, resized or extra".into());}
     let prefix=format!("{}.proof-",p.state.file_name().unwrap_or_default().to_string_lossy());
-    for e in fs::read_dir(backup).map_err(|e|e.to_string())?.flatten(){
+    for e in fs::read_dir(backup).map_err(|e|e.to_string())?{
+        let e=e.map_err(|e|e.to_string())?;
         let n=e.file_name().to_string_lossy().to_string();
         if n.starts_with(&prefix){
             let md=e.metadata().map_err(|e|e.to_string())?;
@@ -649,8 +691,8 @@ fn restore_init(c:&Config,p:&StartConfig,backup:&Path)->R<()>{
     copy_dir(&js,&p.store)?;
     if let Some(parent)=p.state.parent(){
         let prefix=format!("{}.proof-",p.state.file_name().unwrap_or_default().to_string_lossy());
-        if let Ok(rd)=fs::read_dir(parent){for e in rd.flatten(){let n=e.file_name().to_string_lossy().to_string();if n.starts_with(&prefix){fs::remove_file(e.path()).map_err(|e|e.to_string())?;}}}
-        if let Ok(rd)=fs::read_dir(backup){for e in rd.flatten(){let n=e.file_name().to_string_lossy().to_string();if n.starts_with(&prefix){fs::copy(e.path(),parent.join(&n)).map_err(|e|e.to_string())?;}}}
+        for e in fs::read_dir(parent).map_err(|e|e.to_string())?{let e=e.map_err(|e|e.to_string())?;let n=e.file_name().to_string_lossy().to_string();if n.starts_with(&prefix){fs::remove_file(e.path()).map_err(|e|e.to_string())?;}}
+        for e in fs::read_dir(backup).map_err(|e|e.to_string())?{let e=e.map_err(|e|e.to_string())?;let n=e.file_name().to_string_lossy().to_string();if n.starts_with(&prefix){fs::copy(e.path(),parent.join(&n)).map_err(|e|e.to_string())?;}}
     }
     let st=backup.join("state.json");
     if st.exists(){fs::copy(&st,&p.state).map_err(|e|e.to_string())?;}
@@ -665,8 +707,9 @@ fn init_inner(c:&Config,path:Option<&Path>)->R<()>{
     if !p.state.exists(){
         if let Some(parent)=p.state.parent(){
             let prefix=format!("{}.proof-",p.state.file_name().unwrap_or_default().to_string_lossy());
-            if let Ok(rd)=fs::read_dir(parent){
-                if rd.flatten().any(|e|e.file_name().to_string_lossy().starts_with(&prefix)){
+            for e in fs::read_dir(parent).map_err(|e|e.to_string())?{
+                let e=e.map_err(|e|e.to_string())?;
+                if e.file_name().to_string_lossy().starts_with(&prefix){
                     return Err("state file missing but proof files exist; refusing init".into());
                 }
             }

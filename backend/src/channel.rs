@@ -186,24 +186,33 @@ impl Channel {
         // valid empty history, not a cleanup failure.
         let info = stream.info().await?;
         if info.state.messages == 0 && info.state.last_sequence == 0 { return Ok(0); }
-        let mut floor = u64::MAX;
+        // Per-direction cleanup: each message is judged against
+        // its own subject consumer ACK floor, so one direction's
+        // lag never retains the other direction's closed history.
+        // Protected seqs and seqs above their floor are retained;
+        // unknown subjects are retained.
+        let mut floors = std::collections::HashMap::new();
         for target in ["gpt", "muse"] {
             let ci = stream.consumer_info(&format!("{target}-durable")).await?;
-            if ci.num_ack_pending > 0 { return Ok(0); }
-            floor = floor.min(ci.ack_floor.stream_sequence);
+            floors.insert(format!("agent.{target}"), ci.ack_floor.stream_sequence);
         }
-        if floor == u64::MAX || floor == 0 { return Ok(0); }
+        let max_floor = floors.values().copied().max().unwrap_or(0);
+        if max_floor == 0 { return Ok(0); }
         let mut deleted = 0u64;
-        for seq in 1..=floor {
+        for seq in 1..=max_floor {
             if protected.contains(&seq) { continue; }
             // Repeat init: already-deleted seqs are absent, and
             // delete_message on them errors (10057) instead of
             // returning false. Skip only provably absent seqs;
             // every other error still propagates.
-            match stream.get_raw_message(seq).await {
-                Ok(_) => {}
+            let msg = match stream.get_raw_message(seq).await {
+                Ok(m) => m,
                 Err(e) if matches!(e.kind(), RawMessageErrorKind::NoMessageFound) => continue,
                 Err(e) => return Err(Box::new(e)),
+            };
+            match floors.get(msg.subject.as_str()) {
+                Some(&floor) if seq <= floor => {}
+                _ => continue,
             }
             if stream.delete_message(seq).await? { deleted += 1; }
         }

@@ -31,6 +31,8 @@
 .factory .more{margin-left:auto;color:var(--m)!important;font-size:.81em!important;font-weight:400;border-radius:5px;padding:.3em!important;white-space:nowrap}
 .factory .more:after{content:'›';font:1.55em/.65 Arial;color:#829bb9;margin-left:.4em}
 .factory .spread{display:flex;flex-direction:column;justify-content:space-between;flex:1;min-height:0;gap:.5em}
+.factory .communication-panel .spread{gap:.15em}
+.factory .communication-panel .big .num{font-size:1.6em}
 .factory .num{display:inline-block;font-variant-numeric:tabular-nums;white-space:nowrap}
 .factory .num>span{display:inline-block}
 .factory .big .num{font-size:2em;font-weight:400;letter-spacing:-.035em;line-height:1.15}
@@ -189,6 +191,3 @@
 .runtime-panel .spread{gap:.35vh}.runtime-panel .pair{margin:0}
 
 .panel.runtime-panel .spread{gap:.2vh!important}.panel.runtime-panel .pair{min-height:0}
-.factory .communication-panel .spread{gap:.15em}
-.factory .communication-panel .big .num{font-size:1.6em}
-.factory .communication-panel .stats{padding-bottom:.2em!important}

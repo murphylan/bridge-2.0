@@ -621,6 +621,19 @@ fn restore_init(c:&Config,p:&StartConfig,backup:&Path)->R<()>{
 }
 fn init_inner(c:&Config,path:Option<&Path>)->R<()>{
     let p=preflight(c,path)?;
+    // State missing but proof present: refuse before stopping
+    // anything, so a later backend start cannot orphan-clean
+    // the proof files that prove unclosed work exists.
+    if !p.state.exists(){
+        if let Some(parent)=p.state.parent(){
+            let prefix=format!("{}.proof-",p.state.file_name().unwrap_or_default().to_string_lossy());
+            if let Ok(rd)=fs::read_dir(parent){
+                if rd.flatten().any(|e|e.file_name().to_string_lossy().starts_with(&prefix)){
+                    return Err("state file missing but proof files exist; refusing init".into());
+                }
+            }
+        }
+    }
     let stamp0=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d|d.as_secs()).unwrap_or(0);
     if c.data_dir.join(format!("backup-init-{stamp0}")).exists(){return Err("backup dir exists".into());}
     stop_inner(c)?;
@@ -654,7 +667,7 @@ fn init_inner(c:&Config,path:Option<&Path>)->R<()>{
     })();
     if let Err(e)=result{
         let list=svcs(c)?; if !list.iter().all(|s|matches!(state(c,s),St::Stopped)){return Err(format!("init failed {e}; services not confirmed stopped, backup retained {}",backup.display()));}
-        match restore_init(c,&p,&backup){Ok(())=>{if let Err(se)=write_stage(&stage,"Cleaned",&backup){return Err(format!("stage update failed: {se}"));}match start_inner(c,path){Ok(())=>return Err(format!("init failed, restored: {e}")),Err(se)=>return Err(format!("init failed {e}; restore ok but start failed: {se}"))}},Err(re)=>return Err(format!("init failed {e}; restore failed: {re}"))}
+        match restore_init(c,&p,&backup){Ok(())=>{if let Err(se)=write_stage(&stage,"Cleaned",&backup){return Err(format!("stage update failed: {se}"));}match start_inner(c,path){Ok(())=>{let _=fs::remove_file(&stage);return Err(format!("init failed, restored: {e}"));},Err(se)=>return Err(format!("init failed {e}; restore ok but start failed: {se}"))}},Err(re)=>return Err(format!("init failed {e}; restore failed: {re}"))}
     }
     write_stage(&stage,"Cleaned",&backup)?;
     write_stage(&stage,"Starting",&backup)?;

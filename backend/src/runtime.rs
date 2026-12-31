@@ -3867,6 +3867,15 @@ mod tests {
         assert!(!url.contains(":14222"),
             "refusing production NATS port: {url}");
         let token = std::env::var("BRIDGE_TEST_NATS_TOKEN").ok();
+        // F01: real telemetry in this isolated test process
+        // so consumed counting is asserted directly.
+        let telemetry = crate::telemetry::Telemetry::new();
+        crate::telemetry::init(telemetry.clone());
+        assert!(Arc::ptr_eq(&telemetry,
+            &crate::telemetry::global().unwrap()));
+        let consumed = |t: &Arc<crate::telemetry::Telemetry>|
+            t.snapshot(None).4.get("gpt")
+                .map(|c| c.consumed).unwrap_or(0);
         let run = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
         let stream = format!("AGENT_D08_RT_{run}");
@@ -3904,6 +3913,8 @@ mod tests {
             "no submission while snapshot invalid");
         assert!(rt.blocked_head.lock().unwrap().contains_key("gpt"),
             "note_blocked must record the head");
+        assert_eq!(consumed(&telemetry), 1,
+            "head consumed once on first fetch");
         // Blocked over the 10s batch threshold, then recover.
         tokio::time::sleep(Duration::from_millis(10_500)).await;
         {
@@ -3930,6 +3941,8 @@ mod tests {
                 assert!(merged.contains(&format!("--- seq={seq} ---")));
             }
         }
+        assert_eq!(consumed(&telemetry), 1,
+            "head redelivery must not recount consumed");
         // Batch state formed by production code, stage acking.
         assert!(matches!(rt.state_of("batch:gpt"),
             Some(State::Batch { stage, .. }) if stage == "acking"));
@@ -3951,12 +3964,16 @@ mod tests {
             "batch cleared after final ACK");
         assert_eq!(submissions.lock().unwrap().len(), 1,
             "merged body never resubmitted");
+        assert_eq!(consumed(&telemetry), 3,
+            "each member consumed exactly once");
         let (pending, ack_pending) = ch.consumer_info("gpt").await
             .expect("consumer info");
         assert_eq!((pending, ack_pending), (0, 0),
             "pending/ackPending drained");
         let r = rt.deliver_one(&ch, "gpt", &gpt, &muse, &snap, 15_000).await;
         assert!(matches!(r, DeliverResult::Idle), "queue idle: {r:?}");
+        assert_eq!(consumed(&telemetry), 3,
+            "consumed stable after drain");
         let _ = std::fs::remove_file(&file);
     }
     #[test]

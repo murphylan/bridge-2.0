@@ -131,7 +131,7 @@ function useRefresh(project:string,task:string,offset:number,select:(p:string)=>
     store().apply(j,baseline);baseline=false;fail=0;
     if(!project&&j.projects.length){let saved='';try{saved=localStorage.getItem('bridge.factory.project')??'';}catch{}select(j.projects.find(p=>p.id===saved)?.id??j.projects[0].id);}
    }catch{if(!stopped&&!document.hidden){store().markStale();fail++;}}
-   finally{clearTimeout(deadline);busy=false;schedule(Math.min(30000,5000*2**fail));}
+   finally{clearTimeout(deadline);busy=false;schedule(fail?Math.min(30000,5000*2**fail):1000);}
   }
   const visibility=()=>{clearTimeout(timer);baseline=true;store().clearPulses();if(document.hidden){store().markStale();controller?.abort();}else if(!busy)void load();};
   document.addEventListener('visibilitychange',visibility);void load();

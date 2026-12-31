@@ -544,9 +544,9 @@ fn recover_init_stage(c:&Config,path:Option<&Path>)->R<()>{
     let phase=parts.next().unwrap_or(""); let backup=PathBuf::from(parts.next().unwrap_or(""));
     match phase{
         "BackingUp"|"BackedUp"=>{let _=fs::remove_file(&stage);Ok(())}
-        "Cleaning"=>{let p=preflight(c,path)?;restore_init(c,&p,&backup)?;fs::remove_file(&stage).map_err(|e|e.to_string())}
+        "Cleaning"=>{stop_inner(c)?;let p=preflight(c,path)?;restore_init(c,&p,&backup)?;fs::remove_file(&stage).map_err(|e|e.to_string())}
         "Cleaned"=>{let _=fs::remove_file(&stage);Ok(())}
-        "Starting"=>Err(format!("init interrupted at Starting, check services before recovery, backup {}",backup.display()).into()),
+        "Starting"=>{let _=fs::remove_file(&stage);Ok(())}
         _=>Err("unknown init stage".into()),
     }
 }
@@ -557,7 +557,7 @@ fn backup_init(c:&Config,p:&StartConfig,backup:&Path)->R<()>{
         if src.exists(){fs::copy(&src,backup.join(name)).map_err(|e|e.to_string())?;}
     }
     if p.state.exists(){fs::copy(&p.state,backup.join("state.json")).map_err(|e|e.to_string())?;}
-    if let Some(parent)=p.state.parent(){if let Ok(rd)=fs::read_dir(parent){for e in rd.flatten(){let n=e.file_name().to_string_lossy().to_string();if n.contains("proof"){let _=fs::copy(e.path(),backup.join(&n));}}}}
+    if let Some(parent)=p.state.parent(){if let Ok(rd)=fs::read_dir(parent){for e in rd.flatten(){let n=e.file_name().to_string_lossy().to_string();if n.starts_with("proof-")||n.starts_with("proof."){fs::copy(e.path(),backup.join(&n)).map_err(|e|e.to_string())?;}}}}
     if p.store.exists(){
         copy_dir(&p.store,&backup.join("nats-store"))?;
     }
@@ -596,7 +596,7 @@ fn init_inner(c:&Config,path:Option<&Path>)->R<()>{
         Ok(())
     })();
     if let Err(e)=result{
-        match restore_init(c,&p,&backup){Ok(())=>{match start_inner(c,path){Ok(())=>return Err(format!("init failed, restored: {e}")),Err(se)=>return Err(format!("init failed {e}; restore ok but start failed: {se}"))}},Err(re)=>return Err(format!("init failed {e}; restore failed: {re}"))}
+        match restore_init(c,&p,&backup){Ok(())=>{let _=write_stage(&stage,"Cleaned",&backup);match start_inner(c,path){Ok(())=>return Err(format!("init failed, restored: {e}")),Err(se)=>return Err(format!("init failed {e}; restore ok but start failed: {se}"))}},Err(re)=>return Err(format!("init failed {e}; restore failed: {re}"))}
     }
     write_stage(&stage,"Cleaned",&backup)?;
     write_stage(&stage,"Starting",&backup)?;

@@ -827,7 +827,6 @@ impl Runtime {
             if let Some(t) = crate::telemetry::global() {
                 let nudge = id_owned.starts_with("nudge:");
                 t.record(if nudge { "nudge_attempt" } else { "attempt" }, "runtime", Some(&target_owned), Some(&id_owned), None);
-                if !nudge { t.record("consumed", "runtime", Some(&target_owned), Some(&id_owned), None); }
                 t.recent_upsert(&id_owned, &target_owned, if nudge { "nudge" } else { "normal" }, "attempting", &body, None);
             }
             let outcome = if is_gpt {
@@ -1034,6 +1033,7 @@ impl Runtime {
                         ok = next_tick(&mut rx) => if !ok { break; }
                     }
                     done += 1;
+                    let patrol_start = std::time::Instant::now();
                     if crate::collaboration::is_stopped() { continue; }
                     if agent == Agent::Muse {
                         // Old state unusable from before this cycle's
@@ -1102,7 +1102,6 @@ impl Runtime {
                     // completion; consumer_info below is telemetry
                     // only and must not delay publication (fresh
                     // window has zero margin vs patrol period).
-                    let patrol_start = std::time::Instant::now();
                     let capture = patrol.tick_source(agent, source_session, read, &ch, &snap).await;
                     if let Some(t) = crate::telemetry::global() { t.patrol_ms(agent.subject(), patrol_start.elapsed().as_millis() as u64); }
                     if agent == Agent::Gpt && read_ok {
@@ -1981,6 +1980,7 @@ impl Runtime {
         let id = format!("{}:{}", target, info.stream_sequence);
         let seq = info.stream_sequence;
         let state = self.state_of(&id);
+        if state.is_none() { crate::telemetry::record("consumed", "channel", Some(target), Some(&id), None); }
         // Protected decision captured under the fetch gate; a clear
         // resolving this marker cannot interleave before this point.
         drop(fetch_guard);

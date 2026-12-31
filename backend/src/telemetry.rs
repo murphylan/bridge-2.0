@@ -186,6 +186,7 @@ impl Telemetry {
                 && failed_key.as_ref().is_some_and(|k| g.failed_ids.insert(k.clone()));
             let uncount_failed = kind == "delivered"
                 && failed_key.as_ref().is_some_and(|k| g.failed_ids.remove(k));
+            if g.consumed_ids.len() > 10000 { g.consumed_ids.clear(); }
             let consumed_new = kind == "consumed" && failed_key.as_ref().is_some_and(|k| g.consumed_ids.insert(k.clone()));
             if let Some(t) = target {
                 let c = g.counts.entry(t.to_string()).or_default();
@@ -461,6 +462,16 @@ pub fn record(
 mod tests {
     use super::*;
 
+    #[test]
+    fn flow_counts_dedup_consumed() {
+        let t = Telemetry::new();
+        t.record("discovered","gpt",Some("muse"),Some("gpt:1"),None);
+        t.record("deduped","gpt",Some("muse"),Some("gpt:1"),None);
+        t.record("consumed","channel",Some("muse"),Some("gpt:1"),None);
+        t.record("consumed","channel",Some("muse"),Some("gpt:1"),None);
+        let c = t.snapshot(None).4;
+        assert_eq!(c["muse"].discovered,1); assert_eq!(c["muse"].deduped,1); assert_eq!(c["muse"].consumed,1);
+    }
     #[test]
     fn bounded_observation_does_not_replay_or_lose_counts() {
         let t = Telemetry::new();

@@ -53,6 +53,10 @@ pub fn parse_task_id(body: &str) -> Option<String> {
 #[serde(rename_all = "camelCase")]
 pub struct Counts {
     pub published: u64,
+    pub discovered: u64,
+    pub deduped: u64,
+    pub consumed: u64,
+    pub patrol_last_ms: Option<u64>,
     pub attempts: u64,
     pub delivered: u64,
     pub failed: u64,
@@ -184,6 +188,9 @@ impl Telemetry {
                 let c = g.counts.entry(t.to_string()).or_default();
                 match kind {
                     "published" => c.published += 1,
+                    "discovered" => c.discovered += 1,
+                    "deduped" => c.deduped += 1,
+                    "consumed" => c.consumed += 1,
                     "attempt" => c.attempts += 1,
                     "delivered" => { c.delivered += 1;
                         if uncount_failed { c.failed = c.failed.saturating_sub(1); } }
@@ -310,6 +317,11 @@ impl Telemetry {
                 g.last_recovered = Some((key.clone(), now_ms()));
             }
             else { g.alerts.insert(key, "consumer_info_unavailable".into()); }
+        }
+    }
+    pub fn patrol_ms(&self, target: &str, ms: u64) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.counts.entry(target.into()).or_default().patrol_last_ms = Some(ms);
         }
     }
     pub fn agent_snapshot(&self, target: &str, valid: bool, observed: u64, changed: u64) {
@@ -446,6 +458,15 @@ pub fn record(
 mod tests {
     use super::*;
 
+    #[test]
+    fn flow_counts_dedup_consumed() {
+        let t = Telemetry::new();
+        t.record("discovered","gpt",Some("muse"),Some("gpt:1"),None);
+        t.record("deduped","gpt",Some("muse"),Some("gpt:1"),None);
+        t.record("consumed","channel",Some("muse"),Some("gpt:1"),None);
+        let c = t.snapshot(None).4;
+        assert_eq!(c["muse"].discovered,1); assert_eq!(c["muse"].deduped,1); assert_eq!(c["muse"].consumed,1);
+    }
     #[test]
     fn bounded_observation_does_not_replay_or_lose_counts() {
         let t = Telemetry::new();

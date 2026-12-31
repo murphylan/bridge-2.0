@@ -1033,6 +1033,7 @@ impl Runtime {
                         ok = next_tick(&mut rx) => if !ok { break; }
                     }
                     done += 1;
+                    let patrol_start = std::time::Instant::now();
                     if crate::collaboration::is_stopped() { continue; }
                     if agent == Agent::Muse {
                         // Old state unusable from before this cycle's
@@ -1102,6 +1103,7 @@ impl Runtime {
                     // only and must not delay publication (fresh
                     // window has zero margin vs patrol period).
                     let capture = patrol.tick_source(agent, source_session, read, &ch, &snap).await;
+                    if let Some(t) = crate::telemetry::global() { t.patrol_ms(agent.subject(), patrol_start.elapsed().as_millis() as u64); }
                     if agent == Agent::Gpt && read_ok {
                         // Wake gpt deliver now: gate sees age~0
                         // instead of next-heartbeat phase delay.
@@ -1978,6 +1980,7 @@ impl Runtime {
         let id = format!("{}:{}", target, info.stream_sequence);
         let seq = info.stream_sequence;
         let state = self.state_of(&id);
+        if state.is_none() && info.delivered <= 1 { crate::telemetry::record("consumed", "channel", Some(target), Some(&id), None); }
         // Protected decision captured under the fetch gate; a clear
         // resolving this marker cannot interleave before this point.
         drop(fetch_guard);

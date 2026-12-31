@@ -524,6 +524,31 @@ fn command_lock(c:&Config)->R<File>{
     f.try_lock().map_err(|_| "another CLI command running")?;
     Ok(f)
 }
+fn copy_dir(src:&Path,dst:&Path)->R<()>{
+    fs::create_dir_all(dst).map_err(|e|e.to_string())?;
+    for e in fs::read_dir(src).map_err(|e|e.to_string())?{
+        let e=e.map_err(|e|e.to_string())?; let to=dst.join(e.file_name());
+        if e.path().is_dir(){copy_dir(&e.path(),&to)?;}else{fs::copy(e.path(),&to).map_err(|e|e.to_string())?;}
+    } Ok(())
+}
+fn write_stage(stage:&Path,phase:&str,backup:&Path)->R<()>{
+    let tmp=stage.with_extension("tmp");
+    fs::write(&tmp,format!("{phase} {}",backup.display())).map_err(|e|e.to_string())?;
+    fs::rename(&tmp,stage).map_err(|e|e.to_string())
+}
+fn recover_init_stage(c:&Config,path:Option<&Path>)->R<()>{
+    let stage=c.data_dir.join(".init-stage");
+    if !stage.exists(){return Ok(());}
+    let text=fs::read_to_string(&stage).map_err(|e|e.to_string())?;
+    let mut parts=text.splitn(2,' ');
+    let phase=parts.next().unwrap_or(""); let backup=PathBuf::from(parts.next().unwrap_or(""));
+    match phase{
+        "BackingUp"|"BackedUp"=>{let _=fs::remove_file(&stage);Ok(())}
+        "Cleaning"=>{let p=preflight(c,path)?;restore_init(c,&p,&backup)?;fs::remove_file(&stage).map_err(|e|e.to_string())}
+        "Cleaned"|"Starting"=>Err(format!("init interrupted at {phase}, backup {}",backup.display()).into()),
+        _=>Err("unknown init stage".into()),
+    }
+}
 fn backup_init(c:&Config,p:&StartConfig,backup:&Path)->R<()>{
     fs::create_dir_all(backup).map_err(|e|e.to_string())?;
     for name in ["bridge.sqlite3","bridge.sqlite3-wal","bridge.sqlite3-shm","backend.log","web.log","nats.log","patrol-gpt-capture.json","patrol-muse-capture.json"]{
@@ -532,9 +557,7 @@ fn backup_init(c:&Config,p:&StartConfig,backup:&Path)->R<()>{
     }
     if p.state.exists(){fs::copy(&p.state,backup.join("state.json")).map_err(|e|e.to_string())?;}
     if p.store.exists(){
-        let dst=backup.join("nats-store"); fs::create_dir_all(&dst).map_err(|e|e.to_string())?;
-        let st=Command::new("cp").args(["-R"]).arg(&p.store).arg(&dst).status().map_err(|e|e.to_string())?;
-        if !st.success(){return Err("jetstream backup failed".into());}
+        copy_dir(&p.store,&backup.join("nats-store"))?;
     }
     Ok(())
 }
@@ -544,9 +567,9 @@ fn restore_init(c:&Config,p:&StartConfig,backup:&Path)->R<()>{
         if src.exists(){fs::copy(&src,c.data_dir.join(name)).map_err(|e|e.to_string())?;}
     }
     let js=backup.join("nats-store");
-    if js.exists(){let _=Command::new("cp").args(["-R"]).arg(&js).arg(&p.store).status();}
+    if js.exists(){copy_dir(&js,&p.store)?;}
     let st=backup.join("state.json");
-    if st.exists(){let _=fs::copy(&st,&p.state);}
+    if st.exists(){fs::copy(&st,&p.state).map_err(|e|e.to_string())?;}
     Ok(())
 }
 fn init_inner(c:&Config,path:Option<&Path>)->R<()>{
@@ -554,13 +577,12 @@ fn init_inner(c:&Config,path:Option<&Path>)->R<()>{
     let stamp0=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d|d.as_secs()).unwrap_or(0);
     if c.data_dir.join(format!("backup-init-{stamp0}")).exists(){return Err("backup dir exists".into());}
     stop_inner(c)?;
-    let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d|d.as_secs()).unwrap_or(0);
-    let backup=c.data_dir.join(format!("backup-init-{stamp}"));
+    let backup=c.data_dir.join(format!("backup-init-{stamp0}"));
     let stage=c.data_dir.join(".init-stage");
     if backup.exists(){return Err("backup dir exists".into());}
-    fs::write(&stage,format!("BackingUp {}",backup.display())).map_err(|e|e.to_string())?;
+    write_stage(&stage,"BackingUp",&backup)?;
     if let Err(e)=backup_init(c,&p,&backup){let _=start_inner(c,path);return Err(format!("backup failed, original retained: {e}"));}
-    fs::write(&stage,format!("Cleaning {}",backup.display())).map_err(|e|e.to_string())?;
+    write_stage(&stage,"Cleaning",&backup)?;
     let result=(||->R<()>{
         let db=c.data_dir.join("bridge.sqlite3");
         if db.exists(){
@@ -588,6 +610,7 @@ fn run()->R<ExitCode>{
     if cmd=="status"{return Ok(status(&c));}
     if !matches!(cmd,"start"|"stop"|"restart"|"init"){return Err("invalid command".into());}
     let _lock=command_lock(&c)?;
+    if matches!(cmd,"start"|"restart"|"init"){recover_init_stage(&c,path.as_deref())?;}
     match cmd{
         "start"=>start_inner(&c,path.as_deref())?,
         "stop"=>stop_inner(&c)?,
@@ -662,10 +685,24 @@ mod tests{
         fs::remove_dir_all(&dir).unwrap();
     }
     #[test]
-    fn init_inner_backup_dir_created(){
+    fn init_backup_restore_roundtrip(){
         let dir=std::env::temp_dir().join(format!("bridge-init-test-{}",std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        assert!(dir.exists());
+        let _=fs::remove_dir_all(&dir); fs::create_dir_all(dir.join("store/sub")).unwrap();
+        fs::write(dir.join("bridge.sqlite3"),"db").unwrap();
+        fs::write(dir.join("store/sub/f"),"js").unwrap();
+        fs::write(dir.join("state.json"),"st").unwrap();
+        let mut c=Config::defaults().unwrap(); c.data_dir=dir.clone();
+        let p=StartConfig{config_path:dir.join("bridge.toml"),nats:dir.clone(),node:dir.clone(),web:dir.clone(),store:dir.join("store"),backend:dir.clone(),state:dir.join("state.json"),token:String::new(),nats_conf:dir.clone(),runtime:false,nudge:false};
+        let backup=dir.join("backup");
+        backup_init(&c,&p,&backup).unwrap();
+        assert_eq!(fs::read_to_string(backup.join("bridge.sqlite3")).unwrap(),"db");
+        assert_eq!(fs::read_to_string(backup.join("nats-store/sub/f")).unwrap(),"js");
+        fs::write(dir.join("bridge.sqlite3"),"corrupt").unwrap();
+        restore_init(&c,&p,&backup).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("bridge.sqlite3")).unwrap(),"db");
+        assert!(!dir.join("store/nats-store").exists());
+        let stage=dir.join(".init-stage"); write_stage(&stage,"Cleaning",&backup).unwrap();
+        assert!(fs::read_to_string(&stage).unwrap().starts_with("Cleaning "));
         fs::remove_dir_all(&dir).unwrap();
     }
     #[test]

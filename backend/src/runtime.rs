@@ -3946,9 +3946,9 @@ mod tests {
         let muse_starts = dir.join("muse-starts");
         let overlap = dir.join("overlap");
         let ax = dir.join("fake-ax.sh");
-        std::fs::write(&ax, format!("#!/bin/sh\necho x >> '{starts}'\nif ! mkdir '{dir}/ax-lock' 2>/dev/null; then echo overlap >> '{overlap}'; fi\nsleep 0.2\nrmdir '{dir}/ax-lock' 2>/dev/null\nif [ -f '{fault}' ]; then exit 1; fi\nif [ -f '{reply}' ]; then echo '[{{\"session\":\"s\",\"role\":\"user\",\"text\":\"before\"}},{{\"session\":\"s\",\"role\":\"assistant\",\"text\":\"BRIDGE-BEGIN-MUSE\\nlegal-reply\\nBRIDGE-END-MUSE\"}}]'; else echo '[{{\"session\":\"s\",\"role\":\"user\",\"text\":\"before\"}}]'; fi\n", starts = ax_starts.display(), dir = dir.display(), overlap = overlap.display(), fault = fault.display(), reply = reply.display())).unwrap();
+        std::fs::write(&ax, format!("#!/bin/sh\nsleep 0.2\nif [ -f '{fault}' ]; then exit 1; fi\nif [ -f '{reply}' ]; then echo '[{{\"session\":\"s\",\"role\":\"user\",\"text\":\"before\"}},{{\"session\":\"s\",\"role\":\"assistant\",\"text\":\"plain\"}},{{\"session\":\"s\",\"role\":\"assistant\",\"text\":\"BRIDGE-BEGIN-MUSE\\nlegal-reply\\nBRIDGE-END-MUSE\"}}]'; else echo '[{{\"session\":\"s\",\"role\":\"user\",\"text\":\"before\"}},{{\"session\":\"s\",\"role\":\"assistant\",\"text\":\"plain\"}}]'; fi\n", fault = fault.display(), reply = reply.display())).unwrap();
         let muse_cli = dir.join("fake-muse.sh");
-        std::fs::write(&muse_cli, format!("#!/bin/sh\ncase \"$1\" in\nhistory) echo x >> '{starts}'; printf '[{{\"role\":\"user\",\"text\":\"hi\"}}}}}}'; if [ -f '{dir}/muse-sent' ]; then while IFS= read -r l; do printf ',{{\"role\":\"user\",\"text\":\"%s\"}}}}}}' \"$l\"; done < '{dir}/muse-sent'; fi; echo ']' ;;\nsend) for a in \"$@\"; do last=\"$a\"; done; echo \"$last\" >> '{dir}/muse-sent'; echo ok ;;\nwatch) echo '{{\"event\":\"task.status\",\"status\":\"idle\"}}'; echo '{{\"event\":\"agent.status\",\"status\":\"online\"}}' ;;\nstatus) echo '{{\"sessions\":1}}' ;;\nthreads) echo '[{{\"id\":\"sess-1\"}}]' ;;\n*) echo '{{}}' ;;\nesac\n", starts = muse_starts.display(), dir = dir.display())).unwrap();
+        std::fs::write(&muse_cli, format!("#!/bin/sh\ncase \"$1\" in\nhistory) echo x >> '{starts}'; printf '[{{\"role\":\"user\",\"text\":\"hi\"}}'; if [ -f '{dir}/muse-sent' ]; then while IFS= read -r l; do printf ',{{\"role\":\"user\",\"text\":\"%s\"}}' \"$l\"; done < '{dir}/muse-sent'; fi; echo ']' ;;\nsend) for a in \"$@\"; do last=\"$a\"; done; echo \"$last\" >> '{dir}/muse-sent'; echo ok ;;\nwatch) echo '{{\"event\":\"task.status\",\"status\":\"idle\"}}'; echo '{{\"event\":\"agent.status\",\"status\":\"online\"}}' ;;\nstatus) echo '{{\"sessions\":1}}' ;;\nthreads) echo '[{{\"session_id\":\"sess-1\"}}]' ;;\n*) echo '{{}}' ;;\nesac\n", starts = muse_starts.display(), dir = dir.display())).unwrap();
         for f in [&ax, &muse_cli] { std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755)).unwrap(); }
         std::fs::write(&fault, "1").unwrap();
         let stream = format!("AGENT_N01_RT_{run}");
@@ -3975,25 +3975,37 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(92)).await;
         let blocked_secs = blocked_start.elapsed().as_secs_f64();
         assert!(submissions.lock().unwrap().is_empty(), "no gpt submission while blocked: {:?}", submissions.lock().unwrap());
-        assert!(start_count(&muse_starts) >= 10, "muse patrol normal: {}", start_count(&muse_starts));
+        let muse_counts = counts(&telemetry);
+        let _ = muse_counts;
+        let mc = telemetry.snapshot(None).4.get("muse").cloned().unwrap_or_default();
+        assert!(mc.patrol_ok >= 1000, "muse patrol_ok growth: {}", mc.patrol_ok);
+        assert!(mc.delivered >= 1 && mc.ack >= 1, "muse delivered/ack: {}/{}", mc.delivered, mc.ack);
+        assert_eq!(ch.consumer_info("muse").await, Some((0, 0)), "muse queue drained");
         let t0 = std::time::Instant::now();
         std::fs::remove_file(&fault).unwrap();
+        let mut normal_at = None;
         let mut nudge_times: Vec<Duration> = vec![];
         let mut seen = 0usize;
         while t0.elapsed() < Duration::from_secs(110) && nudge_times.len() < 2 {
+            if normal_at.is_none() && submissions.lock().unwrap().iter().any(|b| b.contains(&body)) { normal_at = Some(t0.elapsed()); }
             let n = nudges(&submissions);
             if n > seen { seen = n; nudge_times.push(t0.elapsed()); }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(nudge_times.len(), 2, "nudges after recovery: {nudge_times:?} subs={:?}", submissions.lock().unwrap());
         let gap = nudge_times[1] - nudge_times[0];
         assert!(gap >= Duration::from_secs(30), "burst catch-up gap {gap:?}");
         let subs = submissions.lock().unwrap().clone();
         assert_eq!(subs.iter().filter(|b| b.contains(&body)).count(), 1, "queued normal once: {subs:?}");
+        let gpt_ok_before = counts(&telemetry).patrol_ok;
         std::fs::write(&reply, "1").unwrap();
         tokio::time::sleep(Duration::from_secs(40)).await;
+        assert!(rt.awaiting_reply.lock().unwrap().as_deref() != Some("gpt"), "awaiting cleared: {:?} gpt_ok={} gpt_fail={} muse_delivered={}", rt.awaiting_reply.lock().unwrap(), counts(&telemetry).patrol_ok, counts(&telemetry).patrol_fail, telemetry.snapshot(None).4.get("muse").map(|c| c.delivered).unwrap_or(0));
+        assert!(counts(&telemetry).patrol_ok > gpt_ok_before, "patrol continues after reply");
         assert_eq!(nudges(&submissions), 2, "legal reply stops nudging: {:?}", submissions.lock().unwrap());
-        eprintln!("n01 blocked_secs={blocked_secs:.1} nudge1_ms={} nudge2_ms={} gap_ms={} muse_once=1", nudge_times[0].as_millis(), nudge_times[1].as_millis(), gap.as_millis());
+        let normal_at = normal_at.expect("normal delivered time");
+        assert!(nudge_times[0] >= normal_at + Duration::from_secs(25), "first nudge from new eligibility, not history burst: normal={normal_at:?} nudge1={:?}", nudge_times[0]);
+        eprintln!("n01 blocked_secs={blocked_secs:.1} nudge1_ms={} nudge2_ms={} gap_ms={} normal_ms={} muse_patrol_ok={} muse_delivered={} muse_ack={}", nudge_times[0].as_millis(), nudge_times[1].as_millis(), gap.as_millis(), normal_at.as_millis(), mc.patrol_ok, mc.delivered, mc.ack);
         cancel.cancel();
         let _ = tokio::time::timeout(Duration::from_secs(10), task).await;
         let _ = std::fs::remove_file(&file);

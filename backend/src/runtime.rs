@@ -217,7 +217,7 @@ fn classify_failed(reason: &str) -> FailedKind {
             // Wait at head, read-only prewrite probe each patrol,
             // never consume/isolate subsequent queue. Other 34
             // reasons are bounded Message failures.
-            "34" | "34:foreign_draft" | "34:unknown" =>
+            s if s == "34" || s.starts_with("34:foreign_draft") || s == "34:unknown" =>
                 FailedKind::Wait,
             _ if code.starts_with("34:") => FailedKind::Message,
             "17" | "30" | "33" => FailedKind::Unavailable,
@@ -2877,6 +2877,18 @@ impl Runtime {
                                 // Foreign/unknown draft: enter
                                 // read-only probe rounds instead of
                                 // re-entering Sender every patrol.
+                                if target == "gpt" {
+                                    if let Some(fp) = reason.strip_prefix("prewrite_code=34:foreign_draft:") {
+                                        if let Some(pr) = match_own_draft(&self.state_file, target, seq, fp).filter(|p| p.stage == "readback") {
+                                            if let Some(b) = pr.body.clone() {
+                                                let bf: Vec<Turn> = pr.pre_submit_users.iter().map(|u| Turn { role: "user".into(), text: u.clone() }).collect();
+                                                let (g, i, pr2) = (gpt.clone(), pr.message_id.clone(), pr.clone());
+                                                let outcome = tokio::task::spawn_blocking(move || g.clear_own_draft(&b, &bf, &i, &pr2)).await.unwrap_or(ClearOutcome::Retry);
+                                                eprintln!("deliver {target} seq={seq} own_draft_recovery outcome={outcome:?} prior={}", pr.message_id);
+                                            }
+                                        }
+                                    }
+                                }
                                 let next = if matches!(reason.as_str(),
                                     "prewrite_code=34:foreign_draft"
                                     | "prewrite_code=34:unknown"

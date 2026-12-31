@@ -163,7 +163,7 @@ fn write_proof_stage(path: &Path, session: &str, message_id: &str,
     let ok = (|| -> io::Result<()> {
         let mut f = fs::File::create(&tmp)?;
         f.write_all(body.as_bytes())?;
-        f.sync_all()?;
+        f.sync_all()?; { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600)); }
         drop(f);
         fs::rename(&tmp, path)?;
         Ok(())

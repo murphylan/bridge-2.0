@@ -524,5 +524,13 @@ mod tests {
         let (_, r4) = t4.status_projection();
         assert_eq!(r4.last_cleared_kind.as_deref(), Some("recovered"));
         assert_eq!(r4.last_recovered_key.as_deref(), Some("unknown:gpt"));
+        let t5 = Telemetry::new();
+        t5.record("waiting", "runtime", Some("gpt"), Some("gpt:1"), Some("prewrite_code=32"));
+        t5.record("unknown", "runtime", Some("gpt"), Some("gpt:1"), None);
+        t5.record("parked", "runtime", Some("gpt"), Some("gpt:1"), None);
+        assert_eq!(t5.inner.lock().unwrap().counts["gpt"].failed, 1);
+        t5.record("unknown", "runtime", Some("gpt"), Some("gpt:2"), None);
+        t5.record("delivered", "runtime", Some("gpt"), Some("gpt:2"), None);
+        assert_eq!(t5.inner.lock().unwrap().counts["gpt"].failed, 1);
     }
 }

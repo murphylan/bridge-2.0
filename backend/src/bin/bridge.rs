@@ -398,7 +398,9 @@ fn stop_record(c:&Config,s:&Svc,r:&Record,mut child:Option<&mut Child>)->R<()>{
     if owned(&r.root)? { signal(&r.root)?; }
     if let Some(l)=&r.listener { if l.pid!=r.root.pid && owned(l)? { signal(l)?; } }
     let deadline=Instant::now()+Duration::from_secs(65);
-    let mut child_signalled=false;
+    let mut child_signalled=true;
+    let mut killed=false;
+    let mut kill_deadline=None;
     loop {
         if let Some(p)=child.as_deref_mut(){let _=p.try_wait();}
         let root=identity(r.root.pid)?;
@@ -417,16 +419,15 @@ fn stop_record(c:&Config,s:&Svc,r:&Record,mut child:Option<&mut Child>)->R<()>{
             match fs::remove_file(c.data_dir.join(s.file)) {Ok(())=>{},Err(e) if e.kind()==io::ErrorKind::NotFound=>{},Err(e)=>return Err(e.to_string())}
             return Ok(());
         }
-        if Instant::now()>=deadline {
-            let mut killed=false;
-            if owned(&r.root)? { let _=Command::new("kill").args(["-KILL",&r.root.pid.to_string()]).status(); killed=true; }
-            if let Some(l)=&r.listener { if l.pid!=r.root.pid && owned(l)? { let _=Command::new("kill").args(["-KILL",&l.pid.to_string()]).status(); killed=true; } }
-            if !killed { return Err("stop timeout; record retained".into()); }
-            thread::sleep(Duration::from_secs(2));
-            if identity(r.root.pid)?.is_some() { return Err("stop timeout after SIGKILL; record retained".into()); }
-            match fs::remove_file(c.data_dir.join(s.file)) {Ok(())=>{},Err(e) if e.kind()==io::ErrorKind::NotFound=>{},Err(e)=>return Err(e.to_string())}
-            return Ok(());
+        if Instant::now()>=deadline && !killed {
+            killed=true;
+            let mut any=false;
+            if owned(&r.root)? { any|=Command::new("kill").args(["-KILL",&r.root.pid.to_string()]).status().map(|s|s.success()).unwrap_or(false); }
+            if let Some(l)=&r.listener { if l.pid!=r.root.pid && owned(l)? { any|=Command::new("kill").args(["-KILL",&l.pid.to_string()]).status().map(|s|s.success()).unwrap_or(false); } }
+            if !any { return Err("stop timeout; record retained".into()); }
+            kill_deadline=Some(Instant::now()+Duration::from_secs(5));
         }
+        if kill_deadline.is_some_and(|d|Instant::now()>=d) { return Err("stop timeout after SIGKILL; record retained".into()); }
         thread::sleep(Duration::from_millis(100));
     }
 }
@@ -608,9 +609,3 @@ mod tests{
         assert_eq!(snapshot_pid(br#"{"pid":4294967296}"#),None);
     }
 }
-    #[test]
-    fn snapshot_requires_actual_pid(){
-        assert_eq!(snapshot_pid(br#"{"pid":42}"#),Some(42));
-        assert_eq!(snapshot_pid(br#"{"pid":"42"}"#),None);
-        assert_eq!(snapshot_pid(br#"{"pid":4294967296}"#),None);
-    }

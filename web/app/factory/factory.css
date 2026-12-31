@@ -238,10 +238,15 @@
    arrows only while a real event is flowing (.flowing set
    from page.tsx motion + new message). Forward lane
    GPT->Muse left-to-right; reverse lane Muse->GPT
-   right-to-left via reversed animation. Only .passed
+   right-to-left via the existing rotate(180deg). Only .passed
    arrows (before the actual current station) flow. */
 @keyframes currentflow{from{background-position:200% 0}to{background-position:-100% 0}}
-.factory .lane.flowing .station.passed:not(:last-child)::after{background:linear-gradient(90deg,var(--lane) 0%,#ffffff 50%,var(--lane) 100%);background-size:200% 100%;animation:currentflow .52s linear}
-.factory .lane.reverse.flowing .station.passed:not(:last-child)::after{animation-direction:reverse}
+.factory .lane.flowing .station.passed:not(:last-child)::after{background:linear-gradient(90deg,var(--lane) 0%,#ffffff 50%,var(--lane) 100%);background-size:200% 100%;animation:currentflow .13s linear}
+/* F02 segment-by-segment: four connectors delayed 0/130/
+   260/390ms in DOM order; reverse lane reuses its existing
+   rotate(180deg) arrow, no extra animation reversal. */
+.factory .lane.flowing .station.passed:nth-child(2):not(:last-child)::after{animation-delay:.13s}
+.factory .lane.flowing .station.passed:nth-child(3):not(:last-child)::after{animation-delay:.26s}
+.factory .lane.flowing .station.passed:nth-child(4):not(:last-child)::after{animation-delay:.39s}
 @media(prefers-reduced-motion:reduce){.factory .lane.flowing .station.passed:not(:last-child)::after{animation:none}}
 .factory .r{color:#f87171}

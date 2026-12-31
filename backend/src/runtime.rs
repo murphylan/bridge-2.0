@@ -3855,6 +3855,77 @@ mod tests {
     }
     #[tokio::test]
     #[ignore]
+    async fn d3_isolated_auto_recovery_timing() {
+        use std::os::unix::fs::PermissionsExt;
+        let url = std::env::var("BRIDGE_TEST_NATS")
+            .expect("BRIDGE_TEST_NATS must name an isolated NATS instance");
+        assert!(!url.contains(":14222"), "refusing production NATS port: {url}");
+        let token = std::env::var("BRIDGE_TEST_NATS_TOKEN").ok();
+        let telemetry = crate::telemetry::Telemetry::new();
+        crate::telemetry::init(telemetry.clone());
+        assert!(Arc::ptr_eq(&telemetry, &crate::telemetry::global().unwrap()));
+        let counts = |t: &Arc<crate::telemetry::Telemetry>| t.snapshot(None).4.get("gpt").cloned().unwrap_or_default();
+        let run = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
+        let dir = std::env::temp_dir().join(format!("bridge-d3-{run}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fault = dir.join("fault");
+        let ax_starts = dir.join("ax-starts");
+        let muse_starts = dir.join("muse-starts");
+        let overlap = dir.join("overlap");
+        let ax = dir.join("fake-ax.sh");
+        std::fs::write(&ax, format!("#!/bin/sh\necho x >> '{starts}'\nif ! mkdir '{dir}/ax-lock' 2>/dev/null; then echo overlap >> '{overlap}'; fi\nsleep 0.2\nrmdir '{dir}/ax-lock' 2>/dev/null\nif [ -f '{fault}' ]; then exit 1; fi\necho '[{{\"session\":\"s\",\"role\":\"user\",\"text\":\"before\"}}]'\n", starts = ax_starts.display(), dir = dir.display(), overlap = overlap.display(), fault = fault.display())).unwrap();
+        let muse_cli = dir.join("fake-muse.sh");
+        std::fs::write(&muse_cli, format!("#!/bin/sh\ncase \"$1\" in\nhistory) echo x >> '{starts}'; echo '[{{\"role\":\"user\",\"text\":\"hi\"}}]' ;;\nwatch) echo '{{\"event\":\"task.status\",\"status\":\"idle\"}}' ;;\nstatus) echo '{{\"sessions\":1}}' ;;\nthreads) echo '[{{\"id\":\"sess-1\"}}]' ;;\n*) echo '{{}}' ;;\nesac\n", starts = muse_starts.display())).unwrap();
+        for f in [&ax, &muse_cli] { std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755)).unwrap(); }
+        std::fs::write(&fault, "1").unwrap();
+        let stream = format!("AGENT_D3_RT_{run}");
+        let ch = Arc::new(Channel::connect_stream(&url, &stream, token.as_deref()).await.expect("connect isolated"));
+        let body = format!("d3-rt-{run}");
+        ch.publish_with_id("gpt", &body, "muse", &body).await.unwrap();
+        let _ = ch.consumer("gpt").await;
+        let submissions = Arc::new(Mutex::new(Vec::<String>::new()));
+        let gpt = Arc::new(GptAdapter { ax_bin: ax.clone(), sender_bin: ax.clone(), bundle_id: "com.example.d3".into(), test_submissions: Some(submissions.clone()) });
+        let muse = Arc::new(crate::muse_adapter::MuseAdapter { cli: vec![muse_cli.to_string_lossy().into_owned()], session_id: "sess-1".into() });
+        let file = tmp_state(&format!("d3-rt-{run}"));
+        let _ = std::fs::remove_file(&file);
+        let rt = Arc::new(Runtime::load(file.clone()));
+        let hb = Arc::new(crate::heartbeat::Heartbeat::start(Duration::from_secs(5)).expect("heartbeat"));
+        let seq0 = hb.status().sequence;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let task = { let (rt, hb, gpt, muse, ch, cancel, dir) = (rt.clone(), hb.clone(), gpt.clone(), muse.clone(), ch.clone(), cancel.clone(), dir.clone()); tokio::spawn(async move { rt.run_ticks(&hb, &gpt, &muse, &ch, 0, 5_000, cancel, dir).await; }) };
+        let fault_start = std::time::Instant::now();
+        while counts(&telemetry).patrol_fail < 6 { tokio::time::sleep(Duration::from_millis(200)).await; assert!(fault_start.elapsed() < Duration::from_secs(60), "patrol cycles did not advance under fault"); }
+        let fault_secs = fault_start.elapsed().as_secs_f64();
+        assert!(hb.status().sequence >= seq0 + 5, "heartbeat must advance during fault");
+        assert!(start_count(&muse_starts) >= 5, "muse direction patrol must stay normal: {}", start_count(&muse_starts));
+        assert!(submissions.lock().unwrap().is_empty(), "no submission while read fault persists");
+        assert!(!overlap.exists(), "reader worker overlapped");
+        let (pending, ack_pending) = ch.consumer_info("gpt").await.unwrap();
+        assert_eq!(pending + ack_pending, 1, "message retained during fault pending={pending} ackPending={ack_pending}");
+        let base = counts(&telemetry);
+        let t0 = std::time::Instant::now();
+        std::fs::remove_file(&fault).unwrap();
+        let mut t_read = None; let mut t_delivered = None; let mut t_ack = None;
+        while t0.elapsed() < Duration::from_secs(20) {
+            let c = counts(&telemetry);
+            if t_read.is_none() && c.patrol_ok > base.patrol_ok { t_read = Some(t0.elapsed()); }
+            if t_delivered.is_none() && c.delivered > base.delivered { t_delivered = Some(t0.elapsed()); }
+            if c.ack > base.ack { if let Some((0, 0)) = ch.consumer_info("gpt").await { t_ack = Some(t0.elapsed()); break; } }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let (t_read, t_delivered, t_ack) = (t_read.expect("no patrol_ok after fault cleared"), t_delivered.expect("no delivered after fault cleared"), t_ack.expect("no ACK after fault cleared"));
+        eprintln!("d3 fault_secs={fault_secs:.1} patrol_fail={} t_read_ms={} t_delivered_ms={} t_ack_ms={}", base.patrol_fail, t_read.as_millis(), t_delivered.as_millis(), t_ack.as_millis());
+        assert!(t_delivered <= Duration::from_secs(10), "recovery beyond two patrol cycles: {t_delivered:?}");
+        assert_eq!(submissions.lock().unwrap().len(), 1, "exactly one submission, no duplicate");
+        assert!(submissions.lock().unwrap()[0].contains(&body));
+        assert!(!overlap.exists(), "reader worker overlapped");
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(10), task).await;
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[tokio::test]
+    #[ignore]
     async fn d08_runtime_isolated_batch_merge() {
         // D08 Runtime isolation: real deliver_one /
         // deliver_batch_head against an isolated NATS stream

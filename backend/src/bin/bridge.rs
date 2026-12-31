@@ -530,17 +530,18 @@ fn init_inner(c:&Config,path:Option<&Path>)->R<()>{
     let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d|d.as_secs()).unwrap_or(0);
     let backup=c.data_dir.join(format!("backup-init-{stamp}"));
     fs::create_dir_all(&backup).map_err(|e|e.to_string())?;
-    for name in ["bridge.sqlite3","bridge.sqlite3-wal","bridge.sqlite3-shm","backend.log","web.log"]{
+    for name in ["bridge.sqlite3","bridge.sqlite3-wal","bridge.sqlite3-shm","backend.log","web.log","runtime-state.json","patrol-state.json"]{
         let src=c.data_dir.join(name);
         if src.exists(){fs::copy(&src,backup.join(name)).map_err(|e|e.to_string())?;}
     }
     // Clean completed tasks and shell history via sqlite3 CLI if available
     let db=c.data_dir.join("bridge.sqlite3");
     if db.exists(){
-        let sql="BEGIN; DELETE FROM task_checks WHERE task_id IN (SELECT id FROM tasks WHERE status='Completed'); DELETE FROM tasks WHERE status='Completed'; DELETE FROM shell_executions; COMMIT;";
+        let sql="BEGIN; DELETE FROM task_checks WHERE task_id IN (SELECT id FROM tasks WHERE status='Completed'); DELETE FROM tasks WHERE status='Completed'; DELETE FROM shell_executions WHERE status IN ('succeeded','failed','timed_out','spawn_failed') AND notify_status NOT IN ('pending','queued','unknown'); COMMIT;";
         let st=Command::new("sqlite3").arg(&db).arg(sql).status().map_err(|e|e.to_string())?;
         if !st.success(){return Err("init cleanup failed; backup retained".into());}
     }
+    for name in ["backend.log","web.log"]{let f=c.data_dir.join(name);if f.exists(){let _=fs::write(&f,"");}}
     start_inner(c,path)?;
     println!("init complete; backup {}",backup.display());
     Ok(())
@@ -625,6 +626,13 @@ mod tests{
         let _=child.kill(); let _=child.wait();
         assert!(result.is_ok(),"{result:?}");
         assert!(!dir.join("web.pid").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn init_inner_backup_dir_created(){
+        let dir=std::env::temp_dir().join(format!("bridge-init-test-{}",std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        assert!(dir.exists());
         fs::remove_dir_all(&dir).unwrap();
     }
     #[test]

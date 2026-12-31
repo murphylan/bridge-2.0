@@ -31,6 +31,15 @@ pub struct Recent {
     pub reason_code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
+    pub attempts: u64,
+    pub history: Vec<RecentStep>,
+}
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecentStep {
+    pub state: String,
+    pub at_ms: i64,
+    pub reason_code: Option<String>,
 }
 pub fn parse_task_id(body: &str) -> Option<String> {
     let first = body.lines().next()?.trim();
@@ -317,7 +326,10 @@ impl Telemetry {
         if let Ok(mut g) = self.inner.lock() {
             if let Some(r) = g.recent.iter_mut().find(|r| r.id == id) {
                 r.state = state.into();
+                r.at_ms = now_ms();
                 r.reason_code = reason.map(str::to_string);
+                r.history.push(RecentStep { state: state.into(), at_ms: r.at_ms, reason_code: r.reason_code.clone() });
+                while r.history.len() > 20 { r.history.remove(0); }
             }
         }
     }
@@ -331,9 +343,12 @@ impl Telemetry {
         reason: Option<&str>,
     ) {
         if let Ok(mut g) = self.inner.lock() {
-            if let Some(idx) = g.recent.iter().position(|r| r.id == id) {
-                g.recent.remove(idx);
-            }
+            let (mut history, attempts) = match g.recent.iter().position(|r| r.id == id) {
+                Some(idx) => { let old = g.recent.remove(idx).unwrap(); (old.history, old.attempts + 1) }
+                None => (Vec::new(), 1),
+            };
+            history.push(RecentStep { state: state.into(), at_ms: now_ms(), reason_code: reason.map(|s| s.into()) });
+            while history.len() > 20 { history.remove(0); }
             g.recent.push_front(Recent {
                 id: id.into(),
                 target: target.into(),
@@ -343,6 +358,8 @@ impl Telemetry {
                 at_ms: now_ms(),
                 reason_code: reason.map(|s| s.into()),
                 task_id: parse_task_id(preview),
+                attempts,
+                history,
             });
             while g.recent.len() > 10 {
                 g.recent.pop_back();

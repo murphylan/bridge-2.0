@@ -2879,12 +2879,15 @@ impl Runtime {
                                 // re-entering Sender every patrol.
                                 if target == "gpt" {
                                     if let Some(fp) = reason.strip_prefix("prewrite_code=34:foreign_draft:") {
-                                        if let Some(pr) = match_own_draft(&self.state_file, target, seq, fp) {
+                                        if let Some(pr) = match_own_draft(&self.state_file, target, seq, fp).filter(|p| matches!(self.states.lock().unwrap().get(&p.message_id), Some(State::Parked{..}|State::Unknown{..}|State::Recoverable{..}))) {
                                             if let Some(b) = pr.body.clone() {
                                                 let bf: Vec<Turn> = pr.pre_submit_users.iter().map(|u| Turn { role: "user".into(), text: u.clone() }).collect();
                                                 let (g, i, pr2) = (gpt.clone(), pr.message_id.clone(), pr.clone());
                                                 let outcome = tokio::task::spawn_blocking(move || { let scan = g.read_snapshot().unwrap_or_default(); if reconcile_confirm_proof(&pr2, &scan, &bf, &b) { return ClearOutcome::Delivered; } if pr2.stage == "readback" { g.clear_own_draft(&b, &bf, &i, &pr2) } else { ClearOutcome::Retry } }).await.unwrap_or(ClearOutcome::Retry);
                                                 eprintln!("deliver {target} seq={seq} own_draft_recovery outcome={outcome:?} prior={}", pr.message_id);
+                                                if outcome == ClearOutcome::Cleared {
+                                                    let _ = self.commit(&pr.message_id, Some(State::Recoverable { before: pr.pre_submit_users.iter().map(|u| Turn { role: "user".into(), text: u.clone() }).collect(), started_ms: now_ms(), session: pr.session.clone(), message_id: pr.message_id.clone(), fingerprint: pr.fingerprint.clone(), stage: "readback".into(), reason: "own_draft_cleared_resend_pending".into(), attempts: 0 }));
+                                                }
                                             }
                                         }
                                     }

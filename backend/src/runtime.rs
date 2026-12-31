@@ -2432,7 +2432,7 @@ impl Runtime {
                     // Never patrol turns + separate identity read: a
                     // session switch between reads could false-ACK.
                     let scan = if target == "gpt"
-                        && matches!(proof.stage.as_str(), "readback" | "write_pending") {
+                        && matches!(proof.stage.as_str(), "readback" | "write_pending" | "maybe_submitted") {
                         let g = gpt.clone();
                         tokio::task::spawn_blocking(move || g.read_snapshot())
                             .await.ok().and_then(|r| r.ok())
@@ -2469,7 +2469,7 @@ impl Runtime {
                     let now = now_ms();
                     let continuous = recovery_scan_ok(scan.as_ref(), &proof.session, before, &body);
                     let ready = recovery_ready(&proof.stage, &snap, now, heartbeat_ms);
-                    let uncertain = !matches!(proof.stage.as_str(), "readback" | "write_pending");
+                    let uncertain = !matches!(proof.stage.as_str(), "readback" | "write_pending" | "maybe_submitted");
                     if uncertain && !unknown_expired(recover_started, now) {
                         eprintln!("deliver {target} seq={seq} outcome Waiting reason=maybe_submitted_reconcile_only");
                         return DeliverResult::Waiting;

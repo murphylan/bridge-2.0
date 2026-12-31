@@ -1015,7 +1015,6 @@ impl Runtime {
         token: tokio_util::sync::CancellationToken,
         data_dir: PathBuf,
     ) {
-        crate::collaboration::load(&data_dir);
         let snapshots: [Arc<Mutex<Snapshot>>; 2] = [
             Arc::new(Mutex::new(Snapshot::default())),
             Arc::new(Mutex::new(Snapshot::default())),
@@ -3983,6 +3982,11 @@ mod tests {
             .expect("BRIDGE_TEST_NATS must name an isolated NATS instance");
         assert!(!url.contains(":14222"), "refusing production NATS port: {url}");
         let token = std::env::var("BRIDGE_TEST_NATS_TOKEN").ok();
+        let telemetry = crate::telemetry::Telemetry::new();
+        crate::telemetry::init(telemetry.clone());
+        let consumed = |t: &Arc<crate::telemetry::Telemetry>|
+            t.snapshot(None).4.get("gpt")
+                .map(|c| c.consumed).unwrap_or(0);
         let run = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
         let dir = std::env::temp_dir().join(format!("v0121-{run}"));
@@ -4014,8 +4018,21 @@ mod tests {
             last_changed_at_ms: now_ms(),
             turns: vec![Turn { role: "user".into(), text: "before".into() }],
             ..Snapshot::default() }));
+        // Create durable consumer before stopping so
+        // pending is observable (no fetch).
+        let _ = ch.consumer("gpt").await.expect("consumer");
+        let (p0, a0) = ch.consumer_info("gpt").await.expect("info");
+        assert_eq!((p0, a0), (2, 0), "pre-stop pending");
+        let inflight = crate::collaboration::enter()
+            .expect("enter while running");
         crate::collaboration::set(&dir, true).unwrap();
-        assert_eq!(crate::collaboration::effective(), "stopped");
+        assert_eq!(crate::collaboration::effective(), "stopping",
+            "in-flight guard held: stopping");
+        assert!(crate::collaboration::enter().is_none(),
+            "new enter refused while stopping");
+        drop(inflight);
+        assert_eq!(crate::collaboration::effective(), "stopped",
+            "guard released: stopped");
         assert!(crate::collaboration::enter().is_none(),
             "reader/watch guard closed while stopped");
         let mut hb = crate::heartbeat::Heartbeat::start(
@@ -4029,9 +4046,11 @@ mod tests {
                 rt.maybe_nudge("gpt", &ch, &gpt, &muse, &snap, 5_000).await;
                 rt.maybe_nudge("muse", &ch, &gpt, &muse, &snap, 5_000).await;
             }
-            let r = rt.deliver_one(&ch, "gpt", &gpt, &muse, &snap, 5_000).await;
-            assert!(matches!(r, DeliverResult::Waiting | DeliverResult::Idle),
-                "stopped deliver: {r:?}");
+            // Production loop guard: no enter, no fetch.
+            if let Some(_g) = crate::collaboration::enter() {
+                let _ = rt.deliver_one(&ch, "gpt", &gpt, &muse, &snap, 5_000).await;
+                panic!("enter must be refused while stopped");
+            }
             assert!(submissions.lock().unwrap().is_empty(),
                 "zero forwarding/nudge while stopped");
             loop { match ticks.try_recv() { Ok(_) => tick_count += 1, Err(tokio::sync::broadcast::error::TryRecvError::Lagged(n)) => tick_count += n, Err(_) => break } }
@@ -4039,14 +4058,19 @@ mod tests {
         }
         loop { match ticks.try_recv() { Ok(_) => tick_count += 1, Err(tokio::sync::broadcast::error::TryRecvError::Lagged(n)) => tick_count += n, Err(_) => break } }
         assert!(tick_count >= 30, "heartbeat ticks={tick_count}");
-        let (pending, _) = ch.consumer_info("gpt").await.unwrap();
-        assert!(pending >= 1, "backlog retained while stopped: {pending}");
+        let (pending, ack_pending) = ch.consumer_info("gpt").await.unwrap();
+        assert_eq!((pending, ack_pending), (2, 0),
+            "zero consumption while stopped");
+        assert_eq!(consumed(&telemetry), 0,
+            "consumed unchanged while stopped");
         eprintln!("v0121 V01 stopped_secs={} ticks={tick_count} pending={pending}",
             t0.elapsed().as_secs());
         assert!(crate::collaboration::load(&dir));
         assert!(crate::collaboration::is_stopped());
         crate::collaboration::set(&dir, false).unwrap();
         assert_eq!(crate::collaboration::effective(), "running");
+        assert!(crate::collaboration::enter().is_some(),
+            "enter allowed after recovery");
         assert_eq!(std::fs::read_to_string(&pref).unwrap(),
             "nudge_enabled=true\n", "nudge preference unchanged");
         let mut done = 0;
@@ -4060,20 +4084,26 @@ mod tests {
                 other => panic!("resume deliver: {other:?}"),
             }
         }
-        assert!(done >= 1, "backlog delivered done={done}");
+        assert_eq!(done, 2, "both backlog members delivered");
         {
             let subs = submissions.lock().unwrap();
-            assert_eq!(subs.len(), 1, "one merged submission: {subs:?}"); assert!(subs[0].contains("count=2"));
-            assert!(subs[0].contains(&format!("v0121-{run}-0")));
-            assert!(subs[0].contains(&format!("v0121-{run}-1")));
+            let joined = subs.join("\n");
+            for i in 0..2 {
+                assert_eq!(joined.matches(&format!("v0121-{run}-{i}")).count(), 1,
+                    "member {i} delivered exactly once: {subs:?}");
+            }
+            assert!(joined.find(&format!("v0121-{run}-0")).unwrap()
+                < joined.find(&format!("v0121-{run}-1")).unwrap(),
+                "order preserved: {subs:?}");
         }
         let (pending, ack_pending) = ch.consumer_info("gpt").await.unwrap();
         assert_eq!((pending, ack_pending), (0, 0), "ACK drained");
+        let subs_before = submissions.lock().unwrap().len();
         let r = rt.deliver_one(&ch, "gpt", &gpt, &muse, &snap, 5_000).await;
         assert!(matches!(r, DeliverResult::Idle), "idle after drain: {r:?}");
-        assert_eq!(submissions.lock().unwrap().len(), 1,
+        assert_eq!(submissions.lock().unwrap().len(), subs_before,
             "no resubmission after drain");
-        eprintln!("v0121 V03 done={done} submissions=1 pending=0 ack_pending=0");
+        eprintln!("v0121 V03 done={done} submissions={} pending=0 ack_pending=0", submissions.lock().unwrap().len());
         hb.shutdown().await.unwrap();
         crate::collaboration::set(&dir, false).unwrap();
         let _ = std::fs::remove_file(&file);

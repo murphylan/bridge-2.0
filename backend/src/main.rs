@@ -52,6 +52,7 @@ async fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     std::mem::forget(lock_file);
+    bridge_backend::collaboration::load(&c.data_dir);
     let runtime_token = tokio_util::sync::CancellationToken::new();
     let hb = std::sync::Arc::new(h);
     // Task API: same backend, loopback only; failure is degraded,

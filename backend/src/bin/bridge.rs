@@ -589,16 +589,21 @@ mod tests{
         assert!(!stamp_matches_text(stamp_of(dotted.as_bytes()),"services.nudge_enabled=false # c\r\n"));
     }
     #[test]
-    fn sigterm_ignoring_process_is_sigkilled_after_identity_recheck(){
-        let mut child=Command::new("sh").args(["-c","trap '' TERM; sleep 30"]).spawn().unwrap();
+    fn stop_record_sigkills_sigterm_ignoring_process(){
+        let dir=std::env::temp_dir().join(format!("bridge-stop-test-{}",std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut c=Config::defaults().unwrap(); c.data_dir=dir.clone();
+        let s=Svc{name:"web",file:"web.pid",port:19999};
+        let mut child=Command::new("sh").args(["-c","trap '' TERM; while :; do :; done"]).spawn().unwrap();
+        thread::sleep(Duration::from_millis(300));
         let id=identity(child.id()).unwrap().unwrap();
-        assert!(owned(&id).unwrap());
-        signal(&id).unwrap();
-        thread::sleep(Duration::from_millis(200));
-        assert!(child.try_wait().unwrap().is_none());
-        assert!(owned(&id).unwrap());
-        Command::new("kill").args(["-KILL",&id.pid.to_string()]).status().unwrap();
-        assert!(child.wait().unwrap().code().is_none());
+        let r=Record{role:"web".into(),port:19999,config_stamp:0,root:id.clone(),listener:Some(id)};
+        fs::write(dir.join("web.pid"),serde_json::to_string(&r).unwrap()).unwrap();
+        let result=stop_record(&c,&s,&r,Some(&mut child));
+        let _=child.kill(); let _=child.wait();
+        assert!(result.is_ok(),"{result:?}");
+        assert!(!dir.join("web.pid").exists());
+        fs::remove_dir_all(&dir).unwrap();
     }
     #[test]
     fn snapshot_requires_actual_pid(){

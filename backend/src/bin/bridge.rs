@@ -524,19 +524,41 @@ fn command_lock(c:&Config)->R<File>{
     f.try_lock().map_err(|_| "another CLI command running")?;
     Ok(f)
 }
+fn init_inner(c:&Config,path:Option<&Path>)->R<()>{
+    preflight(c,path)?;
+    stop_inner(c)?;
+    let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d|d.as_secs()).unwrap_or(0);
+    let backup=c.data_dir.join(format!("backup-init-{stamp}"));
+    fs::create_dir_all(&backup).map_err(|e|e.to_string())?;
+    for name in ["bridge.sqlite3","bridge.sqlite3-wal","bridge.sqlite3-shm","backend.log","web.log"]{
+        let src=c.data_dir.join(name);
+        if src.exists(){fs::copy(&src,backup.join(name)).map_err(|e|e.to_string())?;}
+    }
+    // Clean completed tasks and shell history via sqlite3 CLI if available
+    let db=c.data_dir.join("bridge.sqlite3");
+    if db.exists(){
+        let sql="BEGIN; DELETE FROM task_checks WHERE task_id IN (SELECT id FROM tasks WHERE status='Completed'); DELETE FROM tasks WHERE status='Completed'; DELETE FROM shell_executions; COMMIT;";
+        let st=Command::new("sqlite3").arg(&db).arg(sql).status().map_err(|e|e.to_string())?;
+        if !st.success(){return Err("init cleanup failed; backup retained".into());}
+    }
+    start_inner(c,path)?;
+    println!("init complete; backup {}",backup.display());
+    Ok(())
+}
 fn run()->R<ExitCode>{
     let a:Vec<String>=env::args().skip(1).collect();
-    let cmd=match a.as_slice(){[cmd]=>cmd.as_str(),_=>return Err("usage: bridge <start|stop|restart|status|version>".into())};
+    let cmd=match a.as_slice(){[cmd]=>cmd.as_str(),_=>return Err("usage: bridge <start|stop|restart|status|version|init>".into())};
     if cmd=="version"{println!("bridge {}",env!("CARGO_PKG_VERSION"));return Ok(ExitCode::SUCCESS);}
     let path=Config::effective_path().map_err(|e|e.to_string())?;
     let c=match &path{Some(p)=>Config::load(p),None=>Config::defaults()}.map_err(|e|e.to_string())?;
     if cmd=="status"{return Ok(status(&c));}
-    if !matches!(cmd,"start"|"stop"|"restart"){return Err("invalid command".into());}
+    if !matches!(cmd,"start"|"stop"|"restart"|"init"){return Err("invalid command".into());}
     let _lock=command_lock(&c)?;
     match cmd{
         "start"=>start_inner(&c,path.as_deref())?,
         "stop"=>stop_inner(&c)?,
         "restart"=>{preflight(&c,path.as_deref())?;stop_inner(&c)?;start_inner(&c,path.as_deref())?;}
+        "init"=>init_inner(&c,path.as_deref())?,
         _=>unreachable!(),
     }
     Ok(ExitCode::SUCCESS)

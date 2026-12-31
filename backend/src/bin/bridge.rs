@@ -396,6 +396,7 @@ fn stop_record(c:&Config,s:&Svc,r:&Record,mut child:Option<&mut Child>)->R<()>{
     }
     let r=&effective;
     if owned(&r.root)? { signal(&r.root)?; }
+    if let Some(l)=&r.listener { if l.pid!=r.root.pid && owned(l)? { signal(l)?; } }
     let deadline=Instant::now()+Duration::from_secs(65);
     let mut child_signalled=false;
     loop {
@@ -406,7 +407,7 @@ fn stop_record(c:&Config,s:&Svc,r:&Record,mut child:Option<&mut Child>)->R<()>{
             Some(l) if l.pid!=r.root.pid=>{
                 let current=identity(l.pid)?;
                 if current.as_ref().is_some_and(|id|id!=l){return Err("listener pid reused during stop".into());}
-                if root.is_none()&&current.is_some()&&!child_signalled{signal(l)?;child_signalled=true;}
+                if current.is_some()&&!child_signalled{signal(l)?;child_signalled=true;}
                 current.is_some()
             }
             _=>false,

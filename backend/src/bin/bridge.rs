@@ -468,6 +468,7 @@ fn start_one(c:&Config,s:&Svc,p:&StartConfig)->R<()>{
     let mut rec=Record{role:s.name.into(),port:s.port,config_stamp:stamp,root,listener:None};
     atomic_record(c,s,&rec)?;
     await_ready(c,s,&mut rec,p,&mut child)?;
+    println!("{} ready pid={}",s.name,rec.root.pid);
     Ok(())
 }
 fn start_inner(c:&Config,path:Option<&Path>)->R<()> {
@@ -481,29 +482,12 @@ fn start_inner(c:&Config,path:Option<&Path>)->R<()> {
             _=>return Err(format!("{} unmanaged/unknown/degraded; refusing start",s.name)),
         }
     }
-    let stamp=config_stamp()?;
-    let mut started:Vec<(Svc,Record,Child)>=Vec::new();
+    let mut started:Vec<Svc>=Vec::new();
     let result=(||->R<()>{
         for (s,needed) in list.iter().zip(initial){
             if !needed{continue;}
-            if state(c,s)!=St::Stopped{return Err(format!("{} ownership changed",s.name));}
-            let mut child=spawn_logged(&mut launch_cmd(c,s,&p),&c.data_dir.join(format!("{}.log",s.name)))?;
-            let expected=expected_exe(c,s);
-            let identity_deadline=Instant::now()+Duration::from_secs(2);
-            let root=loop {
-                match identity(child.id()) {
-                    Ok(Some(id)) if Some(&id.exe)==expected.as_ref()=>break Ok(id),
-                    _ if Instant::now()>=identity_deadline || !matches!(child.try_wait(),Ok(None))=>break Err("spawned process identity mismatch".to_string()),
-                    _=>thread::sleep(Duration::from_millis(50)),
-                }
-            };
-            let root=match root {Ok(r)=>r,Err(e)=>{stop_unrecorded_child(&mut child)?;return Err(e);}};
-            let rec=Record{role:s.name.into(),port:s.port,config_stamp:stamp,root,listener:None};
-            started.push((s.clone(),rec,child));
-            let (_,r,child)=started.last_mut().unwrap();
-            atomic_record(c,s,r)?;
-            await_ready(c,s,r,&p,child)?;
-            println!("{} ready pid={}",s.name,r.root.pid);
+            start_one(c,s,&p)?;
+            started.push(s.clone());
         }
         for s in &list {
             if !matches!(state(c,s), St::Running(ref r) if ready(c,s,r,&p.token)) {
@@ -513,8 +497,10 @@ fn start_inner(c:&Config,path:Option<&Path>)->R<()> {
         Ok(())
     })();
     if let Err(e)=result{
-        for (s,r,child) in started.iter_mut().rev(){
-            if let Err(reason)=stop_record(c,s,r,Some(child)){eprintln!("{} rollback incomplete: {reason}",s.name);}
+        for s in started.iter().rev(){
+            if let St::Running(r)=state(c,s){
+                if let Err(reason)=stop_record(c,s,&r,None){eprintln!("{} rollback incomplete: {reason}",s.name);}
+            }
         }
         return Err(e);
     }
@@ -585,16 +571,52 @@ fn backup_init(c:&Config,p:&StartConfig,backup:&Path)->R<()>{
     }
     Ok(())
 }
+fn dir_size(p:&Path)->R<(u64,u64)>{
+    let mut files=0u64; let mut bytes=0u64;
+    for e in fs::read_dir(p).map_err(|e|e.to_string())?{
+        let e=e.map_err(|e|e.to_string())?;
+        if e.path().is_dir(){let (f,b)=dir_size(&e.path())?;files+=f;bytes+=b;}
+        else{files+=1;bytes+=e.metadata().map_err(|e|e.to_string())?.len();}
+    }
+    Ok((files,bytes))
+}
+fn verify_backup(c:&Config,p:&StartConfig,backup:&Path)->R<()>{
+    for name in ["bridge.sqlite3","bridge.sqlite3-wal","bridge.sqlite3-shm","backend.log","web.log","nats.log","patrol-gpt-capture.json","patrol-muse-capture.json"]{
+        let src=c.data_dir.join(name); let dst=backup.join(name);
+        if src.exists(){
+            let a=fs::metadata(&src).map_err(|e|e.to_string())?.len();
+            let b=fs::metadata(&dst).map_err(|_|format!("backup missing {name}"))?.len();
+            if a!=b{return Err(format!("backup size mismatch {name}"));}
+        }
+    }
+    if p.state.exists(){
+        let a=fs::metadata(&p.state).map_err(|e|e.to_string())?.len();
+        let b=fs::metadata(backup.join("state.json")).map_err(|_|"backup missing state.json".to_string())?.len();
+        if a!=b{return Err("backup size mismatch state.json".into());}
+    }
+    if p.store.exists(){
+        if dir_size(&p.store)?!=dir_size(&backup.join("nats-store"))?{return Err("backup size mismatch nats-store".into());}
+    }
+    Ok(())
+}
 fn restore_init(c:&Config,p:&StartConfig,backup:&Path)->R<()>{
     for name in ["bridge.sqlite3","bridge.sqlite3-wal","bridge.sqlite3-shm","backend.log","web.log","nats.log","patrol-gpt-capture.json","patrol-muse-capture.json"]{
-        let src=backup.join(name);
-        if src.exists(){fs::copy(&src,c.data_dir.join(name)).map_err(|e|e.to_string())?;}
+        let src=backup.join(name); let dst=c.data_dir.join(name);
+        if src.exists(){fs::copy(&src,&dst).map_err(|e|e.to_string())?;}
+        else if dst.exists(){fs::remove_file(&dst).map_err(|e|e.to_string())?;}
     }
     let js=backup.join("nats-store");
-    if js.exists(){copy_dir(&js,&p.store)?;}
-    if let Some(parent)=p.state.parent(){let prefix=format!("{}.proof-",p.state.file_name().unwrap_or_default().to_string_lossy());if let Ok(rd)=fs::read_dir(backup){for e in rd.flatten(){let n=e.file_name().to_string_lossy().to_string();if n.starts_with(&prefix){fs::copy(e.path(),parent.join(&n)).map_err(|e|e.to_string())?;}}}}
+    if !js.exists(){return Err("backup missing nats-store".into());}
+    if p.store.exists(){fs::remove_dir_all(&p.store).map_err(|e|e.to_string())?;}
+    copy_dir(&js,&p.store)?;
+    if let Some(parent)=p.state.parent(){
+        let prefix=format!("{}.proof-",p.state.file_name().unwrap_or_default().to_string_lossy());
+        if let Ok(rd)=fs::read_dir(parent){for e in rd.flatten(){let n=e.file_name().to_string_lossy().to_string();if n.starts_with(&prefix){fs::remove_file(e.path()).map_err(|e|e.to_string())?;}}}
+        if let Ok(rd)=fs::read_dir(backup){for e in rd.flatten(){let n=e.file_name().to_string_lossy().to_string();if n.starts_with(&prefix){fs::copy(e.path(),parent.join(&n)).map_err(|e|e.to_string())?;}}}
+    }
     let st=backup.join("state.json");
     if st.exists(){fs::copy(&st,&p.state).map_err(|e|e.to_string())?;}
+    else if p.state.exists(){fs::remove_file(&p.state).map_err(|e|e.to_string())?;}
     Ok(())
 }
 fn init_inner(c:&Config,path:Option<&Path>)->R<()>{
@@ -606,7 +628,7 @@ fn init_inner(c:&Config,path:Option<&Path>)->R<()>{
     let stage=c.data_dir.join(".init-stage");
     if backup.exists(){return Err("backup dir exists".into());}
     write_stage(&stage,"BackingUp",&backup)?;
-    if let Err(e)=backup_init(c,&p,&backup){let _=start_inner(c,path);return Err(format!("backup failed, original retained: {e}"));}
+    if let Err(e)=backup_init(c,&p,&backup).and_then(|()|verify_backup(c,&p,&backup)){let _=start_inner(c,path);return Err(format!("backup failed, original retained: {e}"));}
     write_stage(&stage,"Cleaning",&backup)?;
     let result=(||->R<()>{
         let rt=tokio::runtime::Runtime::new().map_err(|e|e.to_string())?;
@@ -621,7 +643,8 @@ fn init_inner(c:&Config,path:Option<&Path>)->R<()>{
         let purge=(||->R<()>{
             let rt=tokio::runtime::Runtime::new().map_err(|e|e.to_string())?;
             let token=c.nats_token().map_err(|e|e.to_string())?;
-            rt.block_on(async{let ch=Channel::connect(&c.nats_url,&token).await.map_err(|e|e.to_string())?;ch.purge_acked_history(&protected).await.map_err(|e|e.to_string())})?;
+            let state_exists=p.state.exists();
+            rt.block_on(async{let ch=Channel::connect(&c.nats_url,&token).await.map_err(|e|e.to_string())?;if !state_exists && ch.history_present().await.map_err(|e|e.to_string())?{return Err("state file missing but communication history exists; refusing cleanup".to_string());}ch.purge_acked_history(&protected).await.map_err(|e|e.to_string())})?;
             Ok(())
         })();
         let stop=match state(c,&nats){St::Running(r)=>stop_record(c,&nats,&r,None),St::Stopped=>Ok(()),_=>Err("nats state unknown".into())};

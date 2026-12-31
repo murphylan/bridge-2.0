@@ -175,8 +175,17 @@ impl Channel {
     /// Gated fetch: the gate is held only while starting/awaiting the
     /// pull, never during send. While a clear holds both gates a new
     /// pull does not start (FETCH_BUSY); publishes and ACKs proceed.
+    pub async fn history_present(&self) -> Result<bool, Box<dyn std::error::Error>> {
+        let mut stream = self.js.get_stream(&self.stream_name).await?;
+        let info = stream.info().await?;
+        Ok(info.state.messages > 0 || info.state.last_sequence > 0)
+    }
     pub async fn purge_acked_history(&self, protected: &std::collections::HashSet<u64>) -> Result<u64, Box<dyn std::error::Error>> {
-        let stream = self.js.get_stream(&self.stream_name).await?;
+        let mut stream = self.js.get_stream(&self.stream_name).await?;
+        // Fresh install: no messages and no consumers yet is a
+        // valid empty history, not a cleanup failure.
+        let info = stream.info().await?;
+        if info.state.messages == 0 && info.state.last_sequence == 0 { return Ok(0); }
         let mut floor = u64::MAX;
         for target in ["gpt", "muse"] {
             let ci = stream.consumer_info(&format!("{target}-durable")).await?;

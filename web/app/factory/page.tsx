@@ -1,5 +1,5 @@
 'use client';
-import {createContext,useCallback,useContext,useEffect,useRef,useState,type KeyboardEvent,type ReactNode} from 'react';
+import {createContext,useCallback,useContext,useEffect,useRef,useState,type ReactNode} from 'react';
 import AnimatedNumber from '../../components/AnimatedNumber';
 import './factory.css';
 import {Badge,Button,RadioGroup,Select,Separator,Tabs,TextArea} from '@radix-ui/themes';
@@ -8,7 +8,7 @@ import {pendingLevel,pendingLevelText,heartbeatCountdown,trackQueue,type QueueTr
 import {validCount,isGptReadFailEvent,readStateNote,isRecovered,recoveryNote,newestFirst} from '../../lib/readfail';
 import {deriveStatuses,type StatusItem} from '../../lib/status';
 type Drawer='task'|'tasks'|'alerts'|'settings'|'communication'|'message'|'metric'|null;
-const labels:Record<string,string>={fresh:'实时',stale:'过期',unavailable:'不可得',off:'关闭',Pending:'待办',InProgress:'进行中',Completed:'已完成',Cancelled:'已取消',Delivered:'已送达',Unknown:'未知',Parked:'已隔离',Failed:'发送失败',failed:'发送失败',delivered:'已送达',unknown:'未知',parked:'已隔离'};
+const labels:Record<string,string>={waiting:'等待',attempting:'转发中',recoverable:'对账中',fresh:'实时',stale:'过期',unavailable:'不可得',off:'关闭',Pending:'待办',InProgress:'进行中',Completed:'已完成',Cancelled:'已取消',Delivered:'已送达',Unknown:'未知',Parked:'已隔离',Failed:'发送失败',failed:'发送失败',delivered:'已送达',unknown:'未知',parked:'已隔离'};
 const state=(s?:string)=>s?labels[s]??s:'未知';
 const fmt=(v:number)=>v.toFixed(1)+'%';
 // 0116: metrics/alarm/bottom-bar derived only from the real snapshot.
@@ -162,56 +162,93 @@ function Tasks({onTask,open}:{onTask:(id:string)=>void;open:()=>void}){
 }
 // §18 first-version collaboration network: prototype robots + Bridge cube, static glow only.
 // Bottom metrics and detail hits remain bound to the real snapshot; no per-message animation.
-function Scene(){
+const steps=['会话读取','解析去重','通道排队','PM 转发','送达确认'];
+function elapsed(ms?:number|null){
+ if(ms==null||ms<0||!Number.isFinite(ms))return '—';
+ return ms<1000?Math.round(ms)+' ms':ms<60000?(ms/1000).toFixed(1)+' s':blockedText(ms);
+}
+function Scene({onMessage}:{onMessage:(id:string)=>void}){
  const inspect=useContext(OpenDetail);
  const activate=(id:SceneId)=>()=>inspect({kind:'scene',id});
- const keyboard=(id:SceneId)=>(e:KeyboardEvent<SVGElement>)=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();activate(id)();}};
- const hb=useFactoryStore(s=>s.snapshot?.heartbeat),chan=useFactoryStore(s=>s.snapshot?.channel),patrol=useFactoryStore(s=>s.snapshot?.patrol),stale=useFactoryStore(s=>s.stale);
- const hbState=eff(hb?.state,stale),chanState=eff(chan?.state,stale),patrolState=eff(patrol?.state,stale);
- const now=useNow(),snap=useFactoryStore(s=>s.snapshot);
- const chanFresh=!stale&&chanState==='fresh';
+ const snap=useFactoryStore(s=>s.snapshot), stale=useFactoryStore(s=>s.stale),now=useNow();
+ const chan=snap?.channel,chanFresh=!stale&&chan?.state==='fresh';
  const alarms={gpt:backlogAlarm(snap,'gpt',now,chanFresh),muse:backlogAlarm(snap,'muse',now,chanFresh)};
- const pLevels={gpt:chanFresh?pendingLevel(chan?.value?.gpt?.pending):null,muse:chanFresh?pendingLevel(chan?.value?.muse?.pending):null};
- // Pending no-progress duration is shown on the home bottom bar
- // too (1-2 stuck items must not hide until the drawer); the
- // 0-2 number style itself is unchanged, badge is separate.
- const hbCount=heartbeatCountdown(stale?undefined:hb,now);
- const flowPaused=stale||hbState!=='fresh'||hb?.value?.running!==true||hbCount.overdue;
- const patrolMs={gpt:snap?.agents?.value?.gpt?.lastObservedMs??null,muse:snap?.agents?.value?.muse?.lastObservedMs??null};
- const patrolMissing=patrolMs.gpt===null||patrolMs.muse===null;
- const lastPatrolMs=patrolMissing?null:Math.min(patrolMs.gpt!,patrolMs.muse!);
- const patrolAgeMs=lastPatrolMs===null?null:now-lastPatrolMs;
- const patrolStale=stale||patrolState!=='fresh'||patrolMissing||patrolAgeMs===null||patrolAgeMs>15000;
- const hit=(id:SceneId,name:string)=>({role:'button',tabIndex:0,'aria-label':name+'详情',onClick:activate(id),onKeyDown:keyboard(id),className:'network-hit'});
- const colors=['#39ebca','#54bbff','#ae8bff'];
+ const live=!stale&&snap?.communication?.state==='fresh';
+ const prior=useRef<Record<string,string>>({});
+ const motion=live&&chanFresh&&snap?.heartbeat?.value?.running&&snap.heartbeat.state==='fresh'&&!heartbeatCountdown(snap.heartbeat,now).overdue;
+ useEffect(()=>{
+  const next:Record<string,string>={};
+  for(const t of ['gpt','muse']){
+   const r=snap?.recentCommunications?.filter(x=>x.target===t&&x.kind==='normal').sort((a,b)=>b.atMs-a.atMs)[0];
+   if(!motion||!r)continue;
+   next[t]=r.id+':'+r.state+':'+r.atMs;
+   if(prior.current[t]&&prior.current[t]!==next[t]&&!window.matchMedia('(prefers-reduced-motion: reduce)').matches){
+    document.querySelectorAll('.route-map .'+t+' .station.passed').forEach((el,i)=>{
+     el.animate([{boxShadow:'none'},{boxShadow:'0 0 1em var(--lane)'},{boxShadow:'none'}],{delay:i*130,duration:450});
+    });
+   }
+  }
+  prior.current=next;
+ },[snap?.recentCommunications,motion]);
+ const colors=['#39ebca','#b39aff'];
  const robot=(n:number)=>{const c=colors[n];return <g transform={`scale(${n?-1:1} 1)`}><ellipse rx="37" ry="10" fill={c} filter="url(#gl)"/><rect x="-27" y="-52" width="54" height="46" rx="20" fill="url(#shell)"/><rect x="-41" y="-46" width="14" height="33" rx="7" fill="url(#shell)" transform="rotate(14 -41 -46)"/><rect x="29" y="-46" width="14" height="33" rx="7" fill="url(#shell)" transform="rotate(-20 29 -46)"/><rect x="-42" y="-109" width="84" height="66" rx="29" fill="url(#shell)"/><rect x="-29" y="-99" width="68" height="45" rx="20" fill="#071a35" stroke="#7391c2" strokeWidth="2"/><path d="M-8 -81V-72M19 -81V-72" stroke={c} strokeWidth="7" strokeLinecap="round"/><rect x="-46" y="-87" width="11" height="26" rx="5" fill={c}/><path d="M-11 -31H13" stroke={c} strokeWidth="6" strokeLinecap="round"/><path d="M-5 -108V-120" stroke="#c9e0ff" strokeWidth="4"/><circle cx="-5" cy="-123" r="6" fill={c}/></g>;};
- const cube=<g><path d="M-53 -67L0 -93L53 -67V-9L0 18L-53 -9Z" fill="#164890" stroke="#85dfff" strokeWidth="2"/><path d="M0 -41L53 -67V-9L0 18Z" fill="#0b3068"/><path d="M-53 -67L0 -93L53 -67L0 -41Z" fill="#368df4" stroke="#a1eaff" strokeWidth="2"/><path d="M-41 -67L0 -87L41 -67L0 -47Z" fill="#1558af" stroke="#a1eaff"/><path d="M0 -41V18M-53 -17L0 10L53 -17" stroke="#6edeff" fill="none"/><use href="#mark" transform="matrix(.85 .41 0 .94 -47 -59)"/><use href="#mark" transform="matrix(.85 -.41 0 .94 6 -39)"/>{Array.from({length:19},(_,j)=><rect key={j} x={(j*53)%143-72} y={-45-j*4} width="2" height={j%5+2} fill="#6ccaff" opacity=".68"/>)}</g>;
- return <section className={"panel hero"+(flowPaused?" flow-paused":"")}><Name icon="net" title="协作网络" action="链路详情" onClick={activate('channel')}/><div className="scene">
- <svg viewBox="0 0 700 320" id="network" role="group" aria-label="GPT、Bridge 消息通道与 Muse 协作网络">
- <defs><filter id="gl"><feGaussianBlur stdDeviation="4"/></filter><linearGradient id="shell" x2=".4" y2="1"><stop stopColor="#fff"/><stop offset=".55" stopColor="#cedfff"/><stop offset="1" stopColor="#7193ce"/></linearGradient>
- <linearGradient id="blue"><stop stopColor="#52edfa"/><stop offset="1" stopColor="#4077ff"/></linearGradient>
- <path id="mark" fill="none" stroke="url(#blue)" strokeWidth="4" d="M3 34V17L14 8v26M34 34V8l11 9v17M0 26H48M14 10Q24 30 34 10M24 20v6"/>
- {colors.map((c,n)=><radialGradient key={n} id={'h'+n}><stop stopColor={c} stopOpacity=".36"/><stop offset="1" stopColor={c} stopOpacity="0"/></radialGradient>)}
- </defs>
- {colors.map((c,n)=><ellipse key={n} cx={[112,350,588][n]} cy="155" rx="129" ry="137" fill={`url(#h${n})`}/>)}
- <ellipse className="breathe" cx="350" cy="155" rx="150" ry="125" fill="url(#h1)"/>
- {[0,2].map(i=>{const c=colors[i];return <g key={i} transform={i?'translate(700 0) scale(-1 1)':undefined}>
-  {Array.from({length:9},(_,k)=>{const y=185+(k-4)*12;return <g key={k}><path d={`M0 ${y-30}H46L91 ${y}H185L236 ${y-36}H350`} stroke={c} fill="none" opacity=".14"/><circle cx="236" cy={y-36} r="2.4" fill={c} opacity=".4"/></g>;})}
-  {[-1,1].map(k=>{const d=`M154 ${182+k*8}H197L246 ${150+k*8}H294`;return <g key={k}><path d={d} fill="none" stroke={c} strokeWidth="8" filter="url(#gl)" opacity=".52"/><path d={d} fill="none" stroke={c} strokeWidth="2"/><path className="flow-line" d={d} fill="none" stroke="white" strokeWidth="2.6" strokeDasharray="19 141" strokeDashoffset={k===1?-35:-87}/></g>;})}
- </g>;})}
- <path d="M150 182H197L246 150H300" fill="none" stroke="transparent" strokeWidth="28" pointerEvents="stroke" {...hit('gpt-line','GPT侧通信线路')}/>
- <path d="M550 182H503L454 150H400" fill="none" stroke="transparent" strokeWidth="28" pointerEvents="stroke" {...hit('muse-line','Muse侧通信线路')}/>
- {[0,1,2].map(n=>{const c=colors[n],mid=n===1;const body=mid?cube:robot(n);const id:SceneId=mid?'channel':n===0?'gpt':'muse';const name=mid?'Message Channel':n===0?'GPT角色':'Muse角色';
-  return <g key={n} transform={`translate(${[112,350,588][n]} ${mid?161:184}) scale(${mid?1.15:.88})`} {...hit(id,name)}>
-  {[86,97,112].map(r=><ellipse key={r} cy="20" rx={r} ry={r*.42} stroke={c} strokeDasharray={r===97?'4 5':undefined} opacity=".33" fill="none"/>)}
-  {[24,12,0].map(y=><g key={y} transform={`translate(0 ${y})`}><path d="M-76 0L0 -36L76 0V8L0 44L-76 8Z" fill="#102446" stroke={c} strokeOpacity=".64"/><path d="M-76 0L0 -36L76 0L0 36Z" fill="#102442" stroke={c}/><path d="M-60 8L0 36L60 8" stroke={c} strokeWidth="5" fill="none" filter="url(#gl)"/></g>)}
-  {body}</g>;})}
- <g textAnchor="middle" fill="#eff8ff" fontWeight="400">
-  <text x="112" y="272" fontSize="19">GPT</text><text x="112" y="292" fontSize="12" fill="#92a8c3">架构与审查</text>
-  <text x="350" y="272" fontSize="19">Bridge</text><text x="350" y="292" fontSize="12" fill="#92a8c3">消息通道 · {state(chanState)}</text>
-  <text x="588" y="272" fontSize="19">Muse</text><text x="588" y="292" fontSize="12" fill="#92a8c3">开发与测试</text>
- </g>
- </svg></div>
+ function agent(t:Target,n:number){
+  const c=snap?.communication?.value?.counts[t],read=live?c?.lastReadState:undefined;
+  const status=read==='ok'?'正常':read==='busy'?'执行中':read==='failure'?'读取失败':stale?'过期':'未知';
+  return <button className={'endpoint '+(n?'p':'g')} onClick={activate(t)}>
+   <svg viewBox="-90 -140 180 186" aria-hidden="true">
+    <ellipse cy="13" rx="86" ry="29" fill="currentColor" fillOpacity=".04" stroke="currentColor" strokeOpacity=".4"/>
+    <ellipse cy="12" rx="68" ry="21" fill="none" stroke="currentColor"/>
+    {robot(n)}
+   </svg><strong>{targetName(t)}</strong><span className={'dot '+(read==='failure'?'a':'')}>{status}</span>
+   <b>{elapsed(c?.patrolLastMs)}</b><small>最近巡检耗时</small></button>
+ }
+ function lane(t:Target){
+  const rev=t==='gpt',from=rev?'Muse':'GPT',to=targetName(t);
+  const candidates=snap?.recentCommunications?.filter(r=>r.target===t&&r.kind==='normal').sort((a,b)=>b.atMs-a.atMs)??[];
+  const row=candidates.find(r=>['attempting','waiting','recoverable'].includes(r.state))??candidates[0];
+  const pending=chanFresh?chan?.value?.[t]?.pending:null;
+  const queued=!!pending&&(!row||row.state==='delivered');
+  const active=queued?undefined:row, done=active?.state==='delivered';
+  const current=queued?2:!active?-1:done||['recoverable','unknown','parked'].includes(active.state)?4:3;
+  const issue=!!active&&exception(active);
+  const label=queued?'待消费 '+pending:active?messageState(active):'暂无消息';
+  const hist=active?.history??[];
+  const attempt=hist.length<20?hist.find(h=>h.state==='attempting'):null;
+  const confirm=done&&attempt&&active?elapsed(active.atMs-attempt.atMs):'—';
+  const age=queued?elapsed(alarms[t].pending.blockedMs):live&&active&&['waiting','attempting','recoverable'].includes(active.state)?elapsed(now-active.atMs):'—';
+  const tone=issue?'bad':queued||active?.state==='waiting'?'a':done?'g':'b';
+  return <div className={'lane '+t+' '+(rev?'reverse':'forward')}>
+    <div className="lane-title"><span>{from} → {to}</span>
+     <small>{active?'#'+active.id.split(':').pop():''}</small>
+     <span className={'push '+tone}>{!live?'快照未更新':label}{done&&confirm!=='—'?' · 确认 '+confirm:age!=='—'?' · '+age:''}</span>
+    </div>
+    <div className="stations">
+     {steps.map((name,i)=>{
+      const here=i===current,passed=done||i<Math.min(current,3);
+      const duration=here?(done?confirm:age):'—';
+      const counts=snap?.communication?.value?.counts?.[t];
+      const fallback=[counts?.discovered,counts?.deduped,pending,active?.attempts,null][i];
+      const unit=['发现','去重','待取','尝试',''][i];
+      const hint=duration!=='—'?(done?'首次尝试至确认':queued?'当前方向待消费无进展时间':'当前状态停留'):i===3?'当前消息尝试次数':i===2?'当前方向待消费':'本次运行方向累计';
+      return <button key={name} className={'station '+(here&&!done?tone:passed?'passed':'unseen')}
+       onClick={active?()=>onMessage(active.id):i===2?()=>inspect({kind:'metric',id:'pending'}):activate(rev?'muse-line':'gpt-line')}
+       title={name+' · '+hint+(here&&active?.reasonCode?' · '+active.reasonCode:'')}>
+       <span>{name}</span><b>{duration==='—'&&fallback!=null?<span className="step-count">{unit} <Num value={fallback}/></span>:duration}</b>
+       <small>{passed?'✓ 完成':here?label:current<0?'暂无数据':i<current?'待核实':'未到达'}</small>
+      </button>
+     })}
+    </div>
+  </div>
+ }
+ return <section className="panel hero">
+  <h2><Icon name="net"/>实时消息链路<small className="muted">方向统计与停留时间 · 点击查看明细</small>
+   <small className="push g dot">已完成</small><small className="a dot">等待</small><small className="bad dot">异常</small><small className="muted dot">未到达</small>
+   <button className="more" onClick={activate('channel')}>链路详情</button></h2>
+  <div className="route-map">
+   <svg width="0" height="0" style={{position:'absolute'}} aria-hidden="true"><defs><filter id="gl"><feGaussianBlur stdDeviation="4"/></filter><linearGradient id="shell" x2=".4" y2="1"><stop stopColor="#fff"/><stop offset=".55" stopColor="#cedfff"/><stop offset="1" stopColor="#7193ce"/></linearGradient></defs></svg>
+   {agent('gpt',0)}<div className="lanes">{lane('muse')}{lane('gpt')}</div>{agent('muse',1)}
+  </div>
  <div className="bottom">{([{id:'pending',name:'待消费',tag:'当前',g:chan?.value?.gpt?.pending,m:chan?.value?.muse?.pending},{id:'failed',name:'转发失败',tag:'累计',g:snap?.communication?.value?.counts?.gpt?.failed,m:snap?.communication?.value?.counts?.muse?.failed},{id:'ackPending',name:'未 ACK',tag:'当前',g:chan?.value?.gpt?.ackPending,m:chan?.value?.muse?.ackPending},{id:'delivered',name:'已送达',tag:'累计',g:snap?.communication?.value?.counts?.gpt?.delivered,m:snap?.communication?.value?.counts?.muse?.delivered}] as const).map(x=><button key={x.id} onClick={()=>inspect({kind:'metric',id:x.id})} title={x.name+' G=发往GPT M=发往Muse '+x.tag}><em>{x.name} <small>{x.tag}</small></em><b className={'bottom-small'+(x.id==='failed'&&((x.g??0)+(x.m??0))?' a':'')}>{(x.id==='pending'||x.id==='ackPending')?<><DurPop align="left" level={chanFresh?alarms.gpt[x.id==='pending'?'pending':'ack'].level:0} text={'GPT '+x.name+' '+blockedText(alarms.gpt[x.id==='pending'?'pending':'ack'].blockedMs)}><span>G<Num value={x.g??null}/></span></DurPop> / <DurPop align="right" level={chanFresh?alarms.muse[x.id==='pending'?'pending':'ack'].level:0} text={'Muse '+x.name+' '+blockedText(alarms.muse[x.id==='pending'?'pending':'ack'].blockedMs)}><span>M<Num value={x.m??null}/></span></DurPop></>:<>G<Num value={x.g??null}/> / M<Num value={x.m??null}/></>}</b></button>)}</div></section>;
 }
 // 0118 ten-item resident status bar: PM three prominent, seven
@@ -275,29 +312,37 @@ function Current({onOpen,selected}:{onOpen:(id:string)=>void;selected:string}){
  return <section className="panel current-panel"><Name icon="target" title="当前任务" action={d?'详情':undefined} onClick={()=>d&&onOpen(d.id)}/>{d?<div className="spread"><div className="pair"><small title={d.id}>{d.id}</small><span className="tag">{state(d.status)}</span></div><button className="task" title={d.title} onClick={()=>onOpen(d.id)}>{d.title}</button><div className="pair"><em>{d.assignee??'未指派'}</em><span>创建至今 <span className="nowrap">{duration}</span></span></div><div className="pair"><span>{d.prNumber?(prUrl(projects?.find(x=>x.id===projectId)?.repository,d.prNumber)?<a href={prUrl(projects?.find(x=>x.id===projectId)?.repository,d.prNumber)!} target="_blank" rel="noreferrer noopener">PR #{d.prNumber}</a>:'PR #'+d.prNumber):'未关联 PR'}</span><span>{d.branch??'未关联分支'}</span></div><div className="pair"><span>DoR　{dor?dor.yes+' / '+dor.total:'—'}</span><span>DoD　{dod?dod.yes+' / '+dod.total:'—'}</span></div><div className="track" aria-label={dod?'DoD通过比例':'DoD未定义'}>{dod&&<i className="b" style={{width:percent(dod.yes/dod.total*100)+'%'}}/>}</div></div>:<div className="spread"><p className="muted">{activeTask===undefined&&selected?'当前任务不可得（后端未提供 activeTask）':'无当前进行中任务或数据未取得'}</p></div>}</section>
 }
 function sum(c:Record<string,Counts>|undefined,key:keyof Counts){const a=c?.gpt?.[key],b=c?.muse?.[key];return typeof a==='number'&&typeof b==='number'?a+b:null;}
-function FlowMetric({id,name}:{id:MetricId;name:string}){const v=useMetric(id);const inspect=useContext(OpenDetail);return <button onClick={()=>inspect({kind:'metric',id})}><small>{name}</small><b><Num value={v}/></b></button>;}
 function Communication({open}:{open:()=>void}){
- const comm=useFactoryStore(s=>s.snapshot?.communication),stale=useFactoryStore(s=>s.stale),delivered=useMetric('delivered'),nudge=useMetric('nudgeDelivered'),failed=useMetric('failed'),unknown=useMetric('unknown'),parked=useMetric('parked');
- const counts=comm?.state==='off'||comm?.state==='unavailable'?undefined:comm?.value?.counts;
- const inspect=useContext(OpenDetail);
- return <section className="panel communication-panel"><Name icon="wave" title="通信指标" action="本次运行" onClick={open}/><div className="spread"><div className="pair"><button className="main-delivered" onClick={()=>inspect({kind:'metric',id:'delivered'})}><small>已确认送达</small><span className="big"><Num value={delivered} format={n=>n.toLocaleString()}/></span></button><button className="main-delivered" onClick={()=>inspect({kind:'metric',id:'nudgeDelivered'})}><small>催办送达</small><span className="big"><Num value={nudge}/></span></button></div><div className="pair direction-count"><span className="g dot">发往 GPT　<Num value={counts?.gpt?.delivered}/></span><span className="p dot">发往 Muse　<Num value={counts?.muse?.delivered}/></span></div><div className="stats flow-grid">{([{id:'discovered',name:'发现'},{id:'deduped',name:'去重'},{id:'published',name:'入队'},{id:'consumed',name:'消费'}] as const).map(m=><FlowMetric key={m.id} id={m.id} name={m.name}/>)}{([{id:'unknown',name:'未知',value:unknown},{id:'parked',name:'隔离',value:parked}] as const).map(m=><button key={m.id} onClick={()=>inspect({kind:'metric',id:m.id})}><small>{m.name}</small><b><Num value={m.value}/></b></button>)}</div>{stale&&<small className="a">数据过期</small>}</div></section>
+ const snap=useFactoryStore(s=>s.snapshot), stale=useFactoryStore(s=>s.stale),inspect=useContext(OpenDetail);
+ const counts=snap?.communication?.value?.counts;
+ const clock=useNow();
+ const observed=(['gpt','muse'] as const).map(t=>backlogAlarm(snap,t,clock,!stale&&snap?.channel?.state==='fresh').pending.blockedMs);
+ const longest=Math.max(...observed.map(ms=>ms??-1));
+ const stats=[['delivered','送达 GPT',counts?.gpt?.delivered,'g'],['delivered','送达 Muse',counts?.muse?.delivered,'p'],
+  ['pending','待消费',useMetric('pending'),''],['ackPending','未 ACK',useMetric('ackPending'),'']] as const;
+ return <section className="panel communication-panel"><Name icon="wave" title="通信指标" action={stale?'数据过期':longest>=0?'待消费无进展 '+blockedText(longest):'本次运行'} onClick={open}/>
+  <div className="compact-counts">{stats.map(([id,label,value,color])=><button key={label} onClick={()=>inspect({kind:'metric',id})}><small>{label}</small><b className={color||(value?'a':'')}><Num value={value}/></b></button>)}</div>
+ </section>
 }
-function Runtime({open,openMode}:{open:()=>void;openMode:()=>void}){
- const hb=useFactoryStore(s=>s.snapshot?.heartbeat),now=useNow(),sys=useFactoryStore(s=>s.snapshot?.system),ag=useFactoryStore(s=>s.snapshot?.agents),ch=useFactoryStore(s=>s.snapshot?.channel),comm=useFactoryStore(s=>s.snapshot?.communication),stale=useFactoryStore(s=>s.stale);
+function Runtime({open}:{open:()=>void}){
+ const hb=useFactoryStore(s=>s.snapshot?.heartbeat),now=useNow(),sys=useFactoryStore(s=>s.snapshot?.system),comm=useFactoryStore(s=>s.snapshot?.communication),stale=useFactoryStore(s=>s.stale);
+ const agents=useFactoryStore(s=>s.snapshot?.agents);
+ const last=agents?.value?.gpt?.lastObservedMs,other=agents?.value?.muse?.lastObservedMs;
+ const lastRead=!stale&&agents?.state==='fresh'&&last&&other?relText(Math.min(last,other),now):'—';
  const gptCounts=comm?.value?.counts?.gpt;
  const consecStale=stale||comm?.state!=='fresh';
  const consecNote=readStateNote(gptCounts?.lastReadState,consecStale,comm?.state);
- const cpu=useMetric('cpu'),mem=useMetric('memory'),gptConsec=useMetric('gptConsecFail'),gptTotal=useMetric('gptReadFailTotal'),inspect=useContext(OpenDetail);
- const health=(a:{state:string;value:Record<string,Counts>|null}|undefined,key:'agentValid'|'channelOk')=>{const e=eff(a?.state,stale);if(e!=='fresh')return state(e);const g=a?.value?.gpt?.[key],m=a?.value?.muse?.[key];return g===false||m===false?'异常':g===true&&m===true?'正常':'未知';};
- const session=health(ag,'agentValid'),channel=health(ch,'channelOk');
- return <section className="panel runtime-panel"><Name icon="cpu" title="运行与系统" action="巡检详情" onClick={open}/><div className="spread">{([{id:'cpu',label:'CPU',value:cpu,c:'b'},{id:'memory',label:'内存',value:mem,c:'p'}] as const).map(x=><button key={x.id} className="meter" onClick={()=>inspect({kind:'metric',id:x.id})}><span>{x.label}</span><div className="track">{x.value!==null&&<i className={x.c} style={{width:percent(x.value)+'%'}}/>}</div><b><Num value={x.value} format={fmt} animate={sys?.state==='fresh'}/></b></button>)}<div className="pair rule"><em>会话巡检</em><span className={'dot '+(session==='正常'?'g':'a')}>{session}</span></div><div className="pair"><em>通道巡检</em><span className={'dot '+(channel==='正常'?'g':'a')}>{channel}</span></div><div className="pair readfail-row"><em>GPT 读取失败</em><span className="readfail-nums"><button className="plain" aria-label="GPT 连续读取失败详情" onClick={()=>inspect({kind:'metric',id:'gptConsecFail'})}>连续 <span className={gptConsec?'a':''}><Num value={gptConsec} animate={!consecStale}/></span></button> · <button className="plain" aria-label="GPT 本次累计读取失败详情" onClick={()=>inspect({kind:'metric',id:'gptReadFailTotal'})}>本次累计 <Num value={gptTotal} animate={!consecStale}/></button> ›</span></div>{(()=>{const c=heartbeatCountdown(stale?undefined:hb,now);const r=ag?.value?.gpt?.lastObservedMs&&ag?.value?.muse?.lastObservedMs?relText(Math.min(ag.value.gpt.lastObservedMs,ag.value.muse.lastObservedMs),now):'不可得';const frac=c.secs===null||c.overdue?0:c.secs/(hb?.value?.periodSecs||5);return <><div className="pair"><em>心跳</em><span className="g" style={{fontSize:'1.4em',display:'inline-flex',alignItems:'center',gap:'7px',fontVariantNumeric:'tabular-nums',fontWeight:400}}><svg width="22" height="22" viewBox="0 0 22 22"><circle cx="11" cy="11" r="9" fill="none" stroke="#22344d" strokeWidth="2"/><circle cx="11" cy="11" r="9" fill="none" stroke="#40dfba" strokeWidth="2" strokeDasharray={56.5} strokeDashoffset={56.5*(1-frac)} transform="rotate(-90 11 11)"/></svg> {c.secs===null?'—':c.overdue?'过期':c.secs+' s'}</span></div><div className="pair"><em>最近巡检</em><span>{r}</span></div></>;})()}</div></section>
+ const cpu=useMetric('cpu'),mem=useMetric('memory'),gptConsec=useMetric('gptConsecFail'),inspect=useContext(OpenDetail);
+ return <section className="panel runtime-panel"><Name icon="cpu" title="运行与系统" action={'最近巡检 '+lastRead} onClick={open}/><div className="spread">{([{id:'cpu',label:'CPU',value:cpu,c:'b'},{id:'memory',label:'内存',value:mem,c:'p'}] as const).map(x=><button key={x.id} className="meter" onClick={()=>inspect({kind:'metric',id:x.id})}><span>{x.label}</span><div className="track">{x.value!==null&&<i className={x.c} style={{width:percent(x.value)+'%'}}/>}</div><b><Num value={x.value} format={fmt} animate={sys?.state==='fresh'}/></b></button>)}<div className="pair readfail-row"><button onClick={()=>inspect({kind:'metric',id:'gptConsecFail'})} title={consecNote}>GPT 连续读取失败　<Num value={gptConsec}/></button>
+ <button onClick={()=>inspect({kind:'scene',id:'heartbeat'})}>心跳　{(()=>{const h=heartbeatCountdown(stale?undefined:hb,now);return <span className={h.overdue||h.secs==null?"r":"g"}>{h.secs==null?'—':h.overdue?'过期':h.secs+' s'}</span>})()}</button></div>
+ </div></section>
 }
 type Recent=Snapshot['recentCommunications'][number];
 type Filter='all'|'gpt-muse'|'muse-gpt'|'exception';
 const messageDirection=(r:Recent):[string,string]=>[r.kind==='nudge'?'PM':r.target==='gpt'?'Muse':r.target==='muse'?'GPT':'未知',r.target==='gpt'?'GPT':r.target==='muse'?'Muse':'未知'];
 const messageState=(r:Recent)=>state(r.state),exception=(r:Recent)=>/unknown|parked|fail/i.test(r.state);
 function MessageDirection({row}:{row:Recent}){const [from,to]=messageDirection(row);const cls=(n:string)=>n==='GPT'?'g':n==='Muse'?'p':'a';return <span className="row direction"><b className={cls(from)}>{from}</b><em>→</em><b className={cls(to)}>{to}</b></span>}
-function MessageStatus({row}:{row:Recent}){return <span className={'dot '+(row.state.toLowerCase()==='delivered'?'g':exception(row)?'a':'muted')}>{messageState(row)}</span>}
+function MessageStatus({row}:{row:Recent}){return <span className={'dot '+(row.state.toLowerCase()==='delivered'?'g':exception(row)?'bad':row.state==='waiting'?'a':'muted')}>{messageState(row)}</span>}
 function RecentCommunications({open,onMessage,onTask}:{open:()=>void;onMessage:(id:string)=>void;onTask:(id:string)=>void}){
  const recent=useFactoryStore(s=>s.snapshot?.recentCommunications),stale=useFactoryStore(s=>s.stale);
  const taskItems=useFactoryStore(s=>s.snapshot?.tasks?.items);
@@ -621,5 +666,5 @@ export default function Factory(){
  const openTasks=()=>{setTask('');setDrawer('tasks');};
  const openList=()=>setDrawer('communication');
  const toggleFull=async()=>{try{if(document.fullscreenElement)await document.exitFullscreen();else await document.documentElement.requestFullscreen();}catch{alert('当前环境不支持全屏，请使用浏览器的全屏功能。');}};
- return <OpenDetail.Provider value={openMetric}><div className="factory"><header className="header"><div className="row brand-wrap"><svg className="logo" viewBox="0 0 48 42" aria-hidden="true"><defs><linearGradient id="factory-logo-blue"><stop stopColor="#52edfa"/><stop offset="1" stopColor="#4077ff"/></linearGradient></defs><path fill="none" stroke="url(#factory-logo-blue)" strokeWidth="4" d="M3 34V17L14 8v26M34 34V8l11 9v17M0 26H48M14 10Q24 30 34 10M24 20v6"/></svg><div className="brand">Bridge <small>2.0</small></div></div><strong>数字工厂</strong><Select.Root value={project||undefined} onValueChange={select}><Select.Trigger className="project" aria-label="项目" placeholder="选择项目"/><Select.Content>{projects?.map(p=><Select.Item key={p.id} value={p.id}>{p.name}</Select.Item>)}</Select.Content></Select.Root><small className={'push '+(stale?'a':'muted')}>{stale?'数据过期':projects?'快照已连接':'加载中'}</small><Clock/><button title="告警" className="header-icon" aria-label={'告警 '+(alertCount??'未知')} onClick={()=>setDrawer('alerts')}><Icon name="bell"/>{!!alertCount&&<sup/>}</button><button title="设置" className="header-icon" aria-label="设置" onClick={()=>setDrawer('settings')}><Icon name="gear"/></button><button title="全屏" className="header-icon" aria-label="切换全屏" onClick={toggleFull}><Icon name="full"/></button></header><StatusBar/><main className="factory-grid"><Tasks onTask={onTask} open={openTasks}/><Scene/><Communication open={()=>openMetric({kind:'overview'})}/><Current onOpen={onTask} selected={task}/><Runtime open={()=>openMetric({kind:'overview'})} openMode={()=>setDrawer('settings')}/><RecentCommunications open={openList} onMessage={onMessage} onTask={onTask}/></main><Detail selection={selection} type={drawer} project={project} task={task} close={close} offset={offset} setOffset={setOffset} onTask={onTask} onMessage={onMessage} messageId={messageId} openList={openList} openTasks={openTasks}/></div></OpenDetail.Provider>
+ return <OpenDetail.Provider value={openMetric}><div className="factory"><header className="header"><div className="row brand-wrap"><svg className="logo" viewBox="0 0 48 42" aria-hidden="true"><defs><linearGradient id="factory-logo-blue"><stop stopColor="#52edfa"/><stop offset="1" stopColor="#4077ff"/></linearGradient></defs><path fill="none" stroke="url(#factory-logo-blue)" strokeWidth="4" d="M3 34V17L14 8v26M34 34V8l11 9v17M0 26H48M14 10Q24 30 34 10M24 20v6"/></svg><div className="brand">Bridge <small>2.0</small></div></div><strong>数字工厂</strong><Select.Root value={project||undefined} onValueChange={select}><Select.Trigger className="project" aria-label="项目" placeholder="选择项目"/><Select.Content>{projects?.map(p=><Select.Item key={p.id} value={p.id}>{p.name}</Select.Item>)}</Select.Content></Select.Root><small className={'push '+(stale?'a':'muted')}>{stale?'数据过期':projects?'快照已连接':'加载中'}</small><Clock/><button title="告警" className="header-icon" aria-label={'告警 '+(alertCount??'未知')} onClick={()=>setDrawer('alerts')}><Icon name="bell"/>{!!alertCount&&<sup/>}</button><button title="设置" className="header-icon" aria-label="设置" onClick={()=>setDrawer('settings')}><Icon name="gear"/></button><button title="全屏" className="header-icon" aria-label="切换全屏" onClick={toggleFull}><Icon name="full"/></button></header><StatusBar/><main className="factory-grid"><Tasks onTask={onTask} open={openTasks}/><Scene onMessage={onMessage}/><Communication open={()=>openMetric({kind:'overview'})}/><Current onOpen={onTask} selected={task}/><Runtime open={()=>openMetric({kind:'overview'})}/><RecentCommunications open={openList} onMessage={onMessage} onTask={onTask}/></main><Detail selection={selection} type={drawer} project={project} task={task} close={close} offset={offset} setOffset={setOffset} onTask={onTask} onMessage={onMessage} messageId={messageId} openList={openList} openTasks={openTasks}/></div></OpenDetail.Provider>
 }

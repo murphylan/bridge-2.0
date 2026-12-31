@@ -614,4 +614,3 @@ mod tests{
         assert_eq!(snapshot_pid(br#"{"pid":"42"}"#),None);
         assert_eq!(snapshot_pid(br#"{"pid":4294967296}"#),None);
     }
-}

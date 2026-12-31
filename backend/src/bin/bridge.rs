@@ -539,7 +539,7 @@ fn backup_init(c:&Config,p:&StartConfig,backup:&Path)->R<()>{
     Ok(())
 }
 fn restore_init(c:&Config,backup:&Path)->R<()>{
-    for name in ["bridge.sqlite3","backend.log","web.log","nats.log"]{
+    for name in ["bridge.sqlite3","bridge.sqlite3-wal","bridge.sqlite3-shm","backend.log","web.log","nats.log","patrol-gpt-capture.json","patrol-muse-capture.json"]{
         let src=backup.join(name);
         if src.exists(){fs::copy(&src,c.data_dir.join(name)).map_err(|e|e.to_string())?;}
     }
@@ -551,9 +551,11 @@ fn init_inner(c:&Config,path:Option<&Path>)->R<()>{
     let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d|d.as_secs()).unwrap_or(0);
     let backup=c.data_dir.join(format!("backup-init-{stamp}"));
     let stage=c.data_dir.join(".init-stage");
+    if backup.exists(){return Err("backup dir exists".into());}
+    let _=fs::write(&stage,format!("BackingUp {}",backup.display()));
+    if let Err(e)=backup_init(c,&p,&backup){let _=start_inner(c,path);return Err(format!("backup failed, original retained: {e}"));}
+    let _=fs::write(&stage,format!("Cleaning {}",backup.display()));
     let result=(||->R<()>{
-        backup_init(c,&p,&backup)?;
-        fs::write(&stage,backup.display().to_string()).map_err(|e|e.to_string())?;
         let db=c.data_dir.join("bridge.sqlite3");
         if db.exists(){
             let sql="BEGIN; DELETE FROM task_checks WHERE task_id IN (SELECT id FROM tasks WHERE status='Completed'); DELETE FROM tasks WHERE status='Completed'; DELETE FROM shell_executions WHERE status IN ('succeeded','failed','timed_out','spawn_failed') AND notify_status='unavailable'; COMMIT;";
@@ -564,9 +566,7 @@ fn init_inner(c:&Config,path:Option<&Path>)->R<()>{
         Ok(())
     })();
     if let Err(e)=result{
-        let _=restore_init(c,&backup);
-        let _=start_inner(c,path);
-        return Err(format!("init failed, restored: {e}"));
+        match restore_init(c,&backup){Ok(())=>{match start_inner(c,path){Ok(())=>return Err(format!("init failed, restored: {e}")),Err(se)=>return Err(format!("init failed {e}; restore ok but start failed: {se}"))}},Err(re)=>return Err(format!("init failed {e}; restore failed: {re}"))}
     }
     let _=fs::remove_file(&stage);
     start_inner(c,path)?;

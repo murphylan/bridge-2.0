@@ -109,8 +109,10 @@ fn unique_tail(initial: &[Row], prepress: &[Row], obs: &[Row], m: &str) -> bool 
 /// 0115A §3.12A2: exit34 keeps code, structured reason only
 /// (no body): proof_mismatch|foreign_draft|window_changed|
 /// echo_suspected|draft_empty|unreadable.
-fn draft_blocked(reason: &str) -> i32 {
-    println!("{}", json!({"kind":"draft_blocked","reason":reason}));
+fn draft_blocked(reason: &str) -> i32 { draft_blocked_fp(reason, None) }
+fn draft_blocked_fp(reason: &str, draft: Option<&str>) -> i32 {
+    println!("{}", json!({"kind":"draft_blocked","reason":reason,
+        "draft_fingerprint":draft.map(body_fingerprint)}));
     34
 }
 fn postwrite(reason: &str) -> i32 {
@@ -254,7 +256,7 @@ impl<B: AxBackend> Sender<B> {
         // history drift/echo (delivered or manually sent). Caller
         // Parks and releases the head; never press here.
         if strip(draft).is_empty() { return Ok("already_clear"); }
-        if draft != message { return Err(draft_blocked("foreign_draft")); }
+        if draft != message { return Err(draft_blocked_fp("foreign_draft", Some(draft))); }
         // Exact own draft, but echo already in history beyond
         // before: may be delivered, never clear. History suffix
         // itself is not required (last-5 window slides).

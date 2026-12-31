@@ -968,7 +968,7 @@ impl GptAdapter {
                         | "draft_empty" | "unreadable")) => s,
                     _ => "unknown",
                 };
-                SendOutcome::Failed(format!("prewrite_code=34:{reason}"))
+                SendOutcome::Failed(match v["draft_fingerprint"].as_str() { Some(fp) => format!("prewrite_code=34:{reason}:{fp}"), None => format!("prewrite_code=34:{reason}") })
             }
             Err(AdapterError::WorkerFailed(code, _))
                 if matches!(code, 12 | 17 | 30 | 31 | 32 | 33) =>

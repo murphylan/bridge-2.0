@@ -269,9 +269,14 @@ fn preserved_draft_probes(existing: &Option<State>) -> u32 {
     }
 }
 fn prior_unclosed_proof(state_file: &Path, target: &str, seq: u64) -> Option<String> {
-    (1..=5u64).filter_map(|d| seq.checked_sub(d)).find_map(|s| {
+    let dir = state_file.parent()?;
+    let prefix = format!("{}.proof-{target}-", state_file.file_name()?.to_string_lossy());
+    std::fs::read_dir(dir).ok()?.filter_map(|e| e.ok()).find_map(|e| {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let s: u64 = name.strip_prefix(&prefix)?.strip_suffix(".json")?.parse().ok()?;
+        if s >= seq { return None; }
         let id = format!("{target}:{s}");
-        read_proof_file(&proof_file_path(state_file, &id), &id, None).map(|_| id)
+        read_proof_file(&e.path(), &id, None).map(|_| id)
     })
 }
 fn proof_file_path(state_file: &Path, id: &str) -> PathBuf {

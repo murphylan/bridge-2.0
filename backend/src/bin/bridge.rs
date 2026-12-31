@@ -618,7 +618,7 @@ fn init_inner(c:&Config,path:Option<&Path>)->R<()>{
             Ok(())
         })();
         let stop=match state(c,&nats){St::Running(r)=>stop_record(c,&nats,&r,None),_=>Ok(())};
-        purge?; stop?;
+        stop?; purge?;
         for name in ["backend.log","web.log","nats.log"]{let f=c.data_dir.join(name);if f.exists(){fs::write(&f,"").map_err(|e|e.to_string())?;}}
         Ok(())
     })();

@@ -175,6 +175,49 @@ impl Channel {
     /// Gated fetch: the gate is held only while starting/awaiting the
     /// pull, never during send. While a clear holds both gates a new
     /// pull does not start (FETCH_BUSY); publishes and ACKs proceed.
+    pub async fn history_present(&self) -> Result<bool, Box<dyn std::error::Error>> {
+        let mut stream = self.js.get_stream(&self.stream_name).await?;
+        let info = stream.info().await?;
+        Ok(info.state.messages > 0 || info.state.last_sequence > 0)
+    }
+    pub async fn purge_acked_history(&self, protected: &std::collections::HashSet<u64>) -> Result<u64, Box<dyn std::error::Error>> {
+        let mut stream = self.js.get_stream(&self.stream_name).await?;
+        // Fresh install: no messages and no consumers yet is a
+        // valid empty history, not a cleanup failure.
+        let info = stream.info().await?;
+        if info.state.messages == 0 && info.state.last_sequence == 0 { return Ok(0); }
+        // Per-direction cleanup: each message is judged against
+        // its own subject consumer ACK floor, so one direction's
+        // lag never retains the other direction's closed history.
+        // Protected seqs and seqs above their floor are retained;
+        // unknown subjects are retained.
+        let mut floors = std::collections::HashMap::new();
+        for target in ["gpt", "muse"] {
+            let ci = stream.consumer_info(&format!("{target}-durable")).await?;
+            floors.insert(format!("agent.{target}"), ci.ack_floor.stream_sequence);
+        }
+        let max_floor = floors.values().copied().max().unwrap_or(0);
+        if max_floor == 0 { return Ok(0); }
+        let mut deleted = 0u64;
+        for seq in 1..=max_floor {
+            if protected.contains(&seq) { continue; }
+            // Repeat init: already-deleted seqs are absent, and
+            // delete_message on them errors (10057) instead of
+            // returning false. Skip only provably absent seqs;
+            // every other error still propagates.
+            let msg = match stream.get_raw_message(seq).await {
+                Ok(m) => m,
+                Err(e) if matches!(e.kind(), RawMessageErrorKind::NoMessageFound) => continue,
+                Err(e) => return Err(Box::new(e)),
+            };
+            match floors.get(msg.subject.as_str()) {
+                Some(&floor) if seq <= floor => {}
+                _ => continue,
+            }
+            if stream.delete_message(seq).await? { deleted += 1; }
+        }
+        Ok(deleted)
+    }
     pub async fn fetch_next(
         &self,
         target: &str,

@@ -1,4 +1,6 @@
 use bridge_backend::config::Config;
+use bridge_backend::factory::Factory;
+use bridge_backend::channel::Channel;
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::fs::{self, File, OpenOptions};
@@ -455,6 +457,31 @@ fn await_ready(c:&Config,s:&Svc,r:&mut Record,p:&StartConfig,child:&mut Child)->
         thread::sleep(Duration::from_millis(200));
     }
 }
+fn start_one(c:&Config,s:&Svc,p:&StartConfig)->R<()>{
+    if state(c,s)!=St::Stopped{return Err(format!("{} not stopped",s.name));}
+    let stamp=config_stamp()?;
+    let mut child=spawn_logged(&mut launch_cmd(c,s,p),&c.data_dir.join(format!("{}.log",s.name)))?;
+    let expected=expected_exe(c,s);
+    let deadline=Instant::now()+Duration::from_secs(2);
+    let root=loop{match identity(child.id()){Ok(Some(id)) if Some(&id.exe)==expected.as_ref()=>break Ok(id),_ if Instant::now()>=deadline||!matches!(child.try_wait(),Ok(None))=>break Err("spawned process identity mismatch".to_string()),_=>thread::sleep(Duration::from_millis(50))}};
+    let root=match root{Ok(r)=>r,Err(e)=>{stop_unrecorded_child(&mut child)?;return Err(e);}};
+    let mut rec=Record{role:s.name.into(),port:s.port,config_stamp:stamp,root,listener:None};
+    // Any failure after spawn must reclaim this child here:
+    // start_inner only tracks services start_one reports as
+    // started, so returning early would leak a live process.
+    // Prefer identity-verified stop_record when our record is
+    // on disk; otherwise stop the unrecorded child directly.
+    let result=atomic_record(c,s,&rec).and_then(|()|await_ready(c,s,&mut rec,p,&mut child));
+    if let Err(e)=result{
+        let cleanup=match state(c,s){
+            St::Running(ref r) if r.root.pid==rec.root.pid=>stop_record(c,s,r,Some(&mut child)),
+            _=>stop_unrecorded_child(&mut child),
+        };
+        return Err(match cleanup{Ok(())=>e,Err(ce)=>format!("{e}; child cleanup failed: {ce}")});
+    }
+    println!("{} ready pid={}",s.name,rec.root.pid);
+    Ok(())
+}
 fn start_inner(c:&Config,path:Option<&Path>)->R<()> {
     let p=preflight(c,path)?;
     let list=svcs(c)?;
@@ -466,29 +493,12 @@ fn start_inner(c:&Config,path:Option<&Path>)->R<()> {
             _=>return Err(format!("{} unmanaged/unknown/degraded; refusing start",s.name)),
         }
     }
-    let stamp=config_stamp()?;
-    let mut started:Vec<(Svc,Record,Child)>=Vec::new();
+    let mut started:Vec<Svc>=Vec::new();
     let result=(||->R<()>{
         for (s,needed) in list.iter().zip(initial){
             if !needed{continue;}
-            if state(c,s)!=St::Stopped{return Err(format!("{} ownership changed",s.name));}
-            let mut child=spawn_logged(&mut launch_cmd(c,s,&p),&c.data_dir.join(format!("{}.log",s.name)))?;
-            let expected=expected_exe(c,s);
-            let identity_deadline=Instant::now()+Duration::from_secs(2);
-            let root=loop {
-                match identity(child.id()) {
-                    Ok(Some(id)) if Some(&id.exe)==expected.as_ref()=>break Ok(id),
-                    _ if Instant::now()>=identity_deadline || !matches!(child.try_wait(),Ok(None))=>break Err("spawned process identity mismatch".to_string()),
-                    _=>thread::sleep(Duration::from_millis(50)),
-                }
-            };
-            let root=match root {Ok(r)=>r,Err(e)=>{stop_unrecorded_child(&mut child)?;return Err(e);}};
-            let rec=Record{role:s.name.into(),port:s.port,config_stamp:stamp,root,listener:None};
-            started.push((s.clone(),rec,child));
-            let (_,r,child)=started.last_mut().unwrap();
-            atomic_record(c,s,r)?;
-            await_ready(c,s,r,&p,child)?;
-            println!("{} ready pid={}",s.name,r.root.pid);
+            start_one(c,s,&p)?;
+            started.push(s.clone());
         }
         for s in &list {
             if !matches!(state(c,s), St::Running(ref r) if ready(c,s,r,&p.token)) {
@@ -498,8 +508,10 @@ fn start_inner(c:&Config,path:Option<&Path>)->R<()> {
         Ok(())
     })();
     if let Err(e)=result{
-        for (s,r,child) in started.iter_mut().rev(){
-            if let Err(reason)=stop_record(c,s,r,Some(child)){eprintln!("{} rollback incomplete: {reason}",s.name);}
+        for s in started.iter().rev(){
+            if let St::Running(r)=state(c,s){
+                if let Err(reason)=stop_record(c,s,&r,None){eprintln!("{} rollback incomplete: {reason}",s.name);}
+            }
         }
         return Err(e);
     }
@@ -521,22 +533,256 @@ fn stop_inner(c:&Config)->R<()> {
 fn command_lock(c:&Config)->R<File>{
     fs::create_dir_all(&c.data_dir).map_err(|e|e.to_string())?;
     let f=OpenOptions::new().create(true).read(true).write(true).mode(0o600).open(c.data_dir.join("cli.lock")).map_err(|e|e.to_string())?;
-    f.try_lock().map_err(|_| "another CLI command running")?;
-    Ok(f)
+    // Interrupted is not contention. WouldBlock is retried for
+    // a bounded 2s: a forked child can briefly inherit the lock
+    // fd before exec closes it, which must not look like a real
+    // competing CLI command. A holder beyond the bound is real
+    // contention and is still refused.
+    let deadline=Instant::now()+Duration::from_secs(2);
+    loop {
+        match f.try_lock() {
+            Ok(()) => return Ok(f),
+            Err(fs::TryLockError::Error(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(fs::TryLockError::WouldBlock) if Instant::now()<deadline => thread::sleep(Duration::from_millis(10)),
+            Err(e) => return Err(format!("another CLI command running: {e:?}")),
+        }
+    }
+}
+fn copy_dir(src:&Path,dst:&Path)->R<()>{
+    fs::create_dir_all(dst).map_err(|e|e.to_string())?;
+    for e in fs::read_dir(src).map_err(|e|e.to_string())?{
+        let e=e.map_err(|e|e.to_string())?; let to=dst.join(e.file_name());
+        if e.path().is_dir(){copy_dir(&e.path(),&to)?;}else{fs::copy(e.path(),&to).map_err(|e|e.to_string())?;}
+    } Ok(())
+}
+fn write_stage(stage:&Path,phase:&str,backup:&Path)->R<()>{
+    let tmp=stage.with_extension("tmp");
+    fs::write(&tmp,format!("{phase} {}",backup.display())).map_err(|e|e.to_string())?;
+    fs::rename(&tmp,stage).map_err(|e|e.to_string())
+}
+fn recover_init_stage(c:&Config,path:Option<&Path>)->R<()>{
+    let stage=c.data_dir.join(".init-stage");
+    if !stage.exists(){return Ok(());}
+    let text=fs::read_to_string(&stage).map_err(|e|e.to_string())?;
+    let mut parts=text.splitn(2,' ');
+    let phase=parts.next().unwrap_or(""); let backup=PathBuf::from(parts.next().unwrap_or(""));
+    match phase{
+        "BackingUp"|"BackedUp"=>{let _=fs::remove_file(&stage);Ok(())}
+        "Cleaning"=>{stop_inner(c)?;let p=preflight(c,path)?;restore_init(c,&p,&backup)?;fs::remove_file(&stage).map_err(|e|e.to_string())}
+        "Cleaned"=>{let _=fs::remove_file(&stage);Ok(())}
+        // Starting interruption: reuse start_inner to fill in
+        // stopped services (refuses unmanaged/unknown/degraded,
+        // stage retained), never restore over live data, clear
+        // marker only after final readiness passes.
+        "Starting"=>{start_inner(c,path)?;fs::remove_file(&stage).map_err(|e|e.to_string())?;Ok(())}
+        _=>Err("unknown init stage".into()),
+    }
+}
+const MANIFEST:&str="backup-manifest.txt";
+fn collect_files(base:&Path,dir:&Path,out:&mut Vec<(String,u64)>)->R<()>{
+    for e in fs::read_dir(dir).map_err(|e|e.to_string())?{
+        let e=e.map_err(|e|e.to_string())?;
+        let path=e.path();
+        if path.is_dir(){collect_files(base,&path,out)?;}
+        else{
+            let rel=path.strip_prefix(base).map_err(|e|e.to_string())?.to_string_lossy().replace('\\',"/");
+            if rel!=MANIFEST{out.push((rel,e.metadata().map_err(|e|e.to_string())?.len()));}
+        }
+    }
+    Ok(())
+}
+fn backup_files(backup:&Path)->R<Vec<(String,u64)>>{
+    let mut out=Vec::new(); collect_files(backup,backup,&mut out)?; out.sort(); Ok(out)
+}
+fn backup_init(c:&Config,p:&StartConfig,backup:&Path)->R<()>{
+    fs::create_dir_all(backup).map_err(|e|e.to_string())?;
+    for name in ["bridge.sqlite3","bridge.sqlite3-wal","bridge.sqlite3-shm","backend.log","web.log","nats.log","patrol-gpt-capture.json","patrol-muse-capture.json"]{
+        let src=c.data_dir.join(name);
+        if src.exists(){fs::copy(&src,backup.join(name)).map_err(|e|e.to_string())?;}
+    }
+    if p.state.exists(){fs::copy(&p.state,backup.join("state.json")).map_err(|e|e.to_string())?;}
+    let parent=p.state.parent().ok_or("state parent missing")?;
+    let prefix=format!("{}.proof-",p.state.file_name().unwrap_or_default().to_string_lossy());
+    for e in fs::read_dir(parent).map_err(|e|e.to_string())?{
+        let e=e.map_err(|e|e.to_string())?;
+        let n=e.file_name().to_string_lossy().to_string();
+        if n.starts_with(&prefix){fs::copy(e.path(),backup.join(&n)).map_err(|e|e.to_string())?;}
+    }
+    if p.store.exists(){
+        copy_dir(&p.store,&backup.join("nats-store"))?;
+    }
+    // Manifest of every backed-up original file (relative path
+    // and size): database, JetStream, state, proof, patrol.
+    // Restore refuses if any listed file is missing or resized,
+    // so a lost credential can never silently delete the live one.
+    let mut text=String::new();
+    for (rel,size) in backup_files(backup)?{text.push_str(&format!("{rel}\t{size}\n"));}
+    fs::write(backup.join(MANIFEST),text).map_err(|e|e.to_string())?;
+    Ok(())
+}
+fn dir_size(p:&Path)->R<(u64,u64)>{
+    let mut files=0u64; let mut bytes=0u64;
+    for e in fs::read_dir(p).map_err(|e|e.to_string())?{
+        let e=e.map_err(|e|e.to_string())?;
+        if e.path().is_dir(){let (f,b)=dir_size(&e.path())?;files+=f;bytes+=b;}
+        else{files+=1;bytes+=e.metadata().map_err(|e|e.to_string())?.len();}
+    }
+    Ok((files,bytes))
+}
+fn verify_backup(c:&Config,p:&StartConfig,backup:&Path)->R<()>{
+    for name in ["bridge.sqlite3","bridge.sqlite3-wal","bridge.sqlite3-shm","backend.log","web.log","nats.log","patrol-gpt-capture.json","patrol-muse-capture.json"]{
+        let src=c.data_dir.join(name); let dst=backup.join(name);
+        if src.exists(){
+            let a=fs::metadata(&src).map_err(|e|e.to_string())?.len();
+            let b=fs::metadata(&dst).map_err(|_|format!("backup missing {name}"))?.len();
+            if a!=b{return Err(format!("backup size mismatch {name}"));}
+        }
+    }
+    if p.state.exists(){
+        let a=fs::metadata(&p.state).map_err(|e|e.to_string())?.len();
+        let b=fs::metadata(backup.join("state.json")).map_err(|_|"backup missing state.json".to_string())?.len();
+        if a!=b{return Err("backup size mismatch state.json".into());}
+    }
+    if p.store.exists(){
+        if dir_size(&p.store)?!=dir_size(&backup.join("nats-store"))?{return Err("backup size mismatch nats-store".into());}
+    }
+    Ok(())
+}
+fn validate_restore_backup(c:&Config,p:&StartConfig,backup:&Path)->R<()>{
+    if !backup.is_dir(){return Err(format!("backup missing: {}",backup.display()));}
+    let js=backup.join("nats-store");
+    if !js.is_dir(){return Err("backup missing nats-store".into());}
+    dir_size(&js)?;
+    let db=backup.join("bridge.sqlite3");
+    if c.data_dir.join("bridge.sqlite3").exists() && !db.exists(){
+        return Err("backup missing bridge.sqlite3".into());
+    }
+    if db.exists(){
+        let head=fs::read(&db).map_err(|e|e.to_string())?;
+        if head.len()<16 || &head[..16]!=b"SQLite format 3\0"{
+            return Err("backup bridge.sqlite3 corrupt (bad header)".into());
+        }
+    }
+    // Manifest must list exactly the files present, each with
+    // its original size. Missing manifest (old backup), missing
+    // or resized listed file, or unlisted extra file: refuse.
+    let manifest=fs::read_to_string(backup.join(MANIFEST)).map_err(|_|"backup manifest missing".to_string())?;
+    let mut listed:Vec<(String,u64)>=Vec::new();
+    for line in manifest.lines(){
+        let (rel,size)=line.rsplit_once('\t').ok_or("backup manifest corrupt")?;
+        if rel.is_empty()||rel.starts_with('/')||rel.split('/').any(|x|x==".."){return Err("backup manifest corrupt path".into());}
+        listed.push((rel.to_string(),size.parse::<u64>().map_err(|_|"backup manifest corrupt size".to_string())?));
+    }
+    listed.sort();
+    if listed!=backup_files(backup)?{return Err("backup manifest mismatch: file missing, resized or extra".into());}
+    let prefix=format!("{}.proof-",p.state.file_name().unwrap_or_default().to_string_lossy());
+    for e in fs::read_dir(backup).map_err(|e|e.to_string())?{
+        let e=e.map_err(|e|e.to_string())?;
+        let n=e.file_name().to_string_lossy().to_string();
+        if n.starts_with(&prefix){
+            let md=e.metadata().map_err(|e|e.to_string())?;
+            if !md.is_file() || md.len()==0{return Err(format!("backup proof corrupt: {n}"));}
+            fs::read(e.path()).map_err(|e|e.to_string())?;
+        }
+    }
+    let st=backup.join("state.json");
+    if st.exists(){fs::read(&st).map_err(|e|e.to_string())?;}
+    Ok(())
+}
+fn restore_init(c:&Config,p:&StartConfig,backup:&Path)->R<()>{
+    validate_restore_backup(c,p,backup)?;
+    for name in ["bridge.sqlite3","bridge.sqlite3-wal","bridge.sqlite3-shm","backend.log","web.log","nats.log","patrol-gpt-capture.json","patrol-muse-capture.json"]{
+        let src=backup.join(name); let dst=c.data_dir.join(name);
+        if src.exists(){fs::copy(&src,&dst).map_err(|e|e.to_string())?;}
+        else if dst.exists(){fs::remove_file(&dst).map_err(|e|e.to_string())?;}
+    }
+    let js=backup.join("nats-store");
+    if !js.exists(){return Err("backup missing nats-store".into());}
+    if p.store.exists(){fs::remove_dir_all(&p.store).map_err(|e|e.to_string())?;}
+    copy_dir(&js,&p.store)?;
+    if let Some(parent)=p.state.parent(){
+        let prefix=format!("{}.proof-",p.state.file_name().unwrap_or_default().to_string_lossy());
+        for e in fs::read_dir(parent).map_err(|e|e.to_string())?{let e=e.map_err(|e|e.to_string())?;let n=e.file_name().to_string_lossy().to_string();if n.starts_with(&prefix){fs::remove_file(e.path()).map_err(|e|e.to_string())?;}}
+        for e in fs::read_dir(backup).map_err(|e|e.to_string())?{let e=e.map_err(|e|e.to_string())?;let n=e.file_name().to_string_lossy().to_string();if n.starts_with(&prefix){fs::copy(e.path(),parent.join(&n)).map_err(|e|e.to_string())?;}}
+    }
+    let st=backup.join("state.json");
+    if st.exists(){fs::copy(&st,&p.state).map_err(|e|e.to_string())?;}
+    else if p.state.exists(){fs::remove_file(&p.state).map_err(|e|e.to_string())?;}
+    Ok(())
+}
+fn init_inner(c:&Config,path:Option<&Path>)->R<()>{
+    let p=preflight(c,path)?;
+    // State missing but proof present: refuse before stopping
+    // anything, so a later backend start cannot orphan-clean
+    // the proof files that prove unclosed work exists.
+    if !p.state.exists(){
+        if let Some(parent)=p.state.parent(){
+            let prefix=format!("{}.proof-",p.state.file_name().unwrap_or_default().to_string_lossy());
+            for e in fs::read_dir(parent).map_err(|e|e.to_string())?{
+                let e=e.map_err(|e|e.to_string())?;
+                if e.file_name().to_string_lossy().starts_with(&prefix){
+                    return Err("state file missing but proof files exist; refusing init".into());
+                }
+            }
+        }
+    }
+    let stamp0=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d|d.as_secs()).unwrap_or(0);
+    if c.data_dir.join(format!("backup-init-{stamp0}")).exists(){return Err("backup dir exists".into());}
+    stop_inner(c)?;
+    let backup=c.data_dir.join(format!("backup-init-{stamp0}"));
+    let stage=c.data_dir.join(".init-stage");
+    if backup.exists(){return Err("backup dir exists".into());}
+    write_stage(&stage,"BackingUp",&backup)?;
+    if let Err(e)=backup_init(c,&p,&backup).and_then(|()|verify_backup(c,&p,&backup)){let _=start_inner(c,path);return Err(format!("backup failed, original retained: {e}"));}
+    write_stage(&stage,"Cleaning",&backup)?;
+    let result=(||->R<()>{
+        let rt=tokio::runtime::Runtime::new().map_err(|e|e.to_string())?;
+        rt.block_on(async{
+            let f=Factory::open(&c.data_dir).await.map_err(|e|e.to_string())?;
+            let r=f.reset_history().await.map_err(|e|e.to_string());
+            f.close().await; r
+        })?;
+        let protected=bridge_backend::runtime::protected_seqs(&p.state)?;
+        let list=svcs(c)?; let nats=list.iter().find(|s|s.name=="nats").ok_or("nats svc missing")?.clone();
+        start_one(c,&nats,&p)?;
+        let purge=(||->R<()>{
+            let rt=tokio::runtime::Runtime::new().map_err(|e|e.to_string())?;
+            let token=c.nats_token().map_err(|e|e.to_string())?;
+            let state_exists=p.state.exists();
+            rt.block_on(async{let ch=Channel::connect(&c.nats_url,&token).await.map_err(|e|e.to_string())?;if !state_exists && ch.history_present().await.map_err(|e|e.to_string())?{return Err("state file missing but communication history exists; refusing cleanup".to_string());}ch.purge_acked_history(&protected).await.map_err(|e|e.to_string())})?;
+            Ok(())
+        })();
+        let stop=match state(c,&nats){St::Running(r)=>stop_record(c,&nats,&r,None),St::Stopped=>Ok(()),_=>Err("nats state unknown".into())};
+        stop?; purge?;
+        for name in ["backend.log","web.log","nats.log"]{let f=c.data_dir.join(name);if f.exists(){fs::write(&f,"").map_err(|e|e.to_string())?;}}
+        Ok(())
+    })();
+    if let Err(e)=result{
+        let list=svcs(c)?; if !list.iter().all(|s|matches!(state(c,s),St::Stopped)){return Err(format!("init failed {e}; services not confirmed stopped, backup retained {}",backup.display()));}
+        match restore_init(c,&p,&backup){Ok(())=>{if let Err(se)=write_stage(&stage,"Cleaned",&backup){return Err(format!("stage update failed: {se}"));}match start_inner(c,path){Ok(())=>{let _=fs::remove_file(&stage);return Err(format!("init failed, restored: {e}"));},Err(se)=>return Err(format!("init failed {e}; restore ok but start failed: {se}"))}},Err(re)=>return Err(format!("init failed {e}; restore failed: {re}"))}
+    }
+    write_stage(&stage,"Cleaned",&backup)?;
+    write_stage(&stage,"Starting",&backup)?;
+    start_inner(c,path)?;
+    let _=fs::remove_file(&stage);
+    println!("init complete; backup {}",backup.display());
+    Ok(())
 }
 fn run()->R<ExitCode>{
     let a:Vec<String>=env::args().skip(1).collect();
-    let cmd=match a.as_slice(){[cmd]=>cmd.as_str(),_=>return Err("usage: bridge <start|stop|restart|status|version>".into())};
+    let cmd=match a.as_slice(){[cmd]=>cmd.as_str(),_=>return Err("usage: bridge <start|stop|restart|status|version|init>".into())};
     if cmd=="version"{println!("bridge {}",env!("CARGO_PKG_VERSION"));return Ok(ExitCode::SUCCESS);}
     let path=Config::effective_path().map_err(|e|e.to_string())?;
     let c=match &path{Some(p)=>Config::load(p),None=>Config::defaults()}.map_err(|e|e.to_string())?;
     if cmd=="status"{return Ok(status(&c));}
-    if !matches!(cmd,"start"|"stop"|"restart"){return Err("invalid command".into());}
+    if !matches!(cmd,"start"|"stop"|"restart"|"init"){return Err("invalid command".into());}
     let _lock=command_lock(&c)?;
+    if matches!(cmd,"start"|"restart"|"init"){recover_init_stage(&c,path.as_deref())?;}
     match cmd{
         "start"=>start_inner(&c,path.as_deref())?,
         "stop"=>stop_inner(&c)?,
         "restart"=>{preflight(&c,path.as_deref())?;stop_inner(&c)?;start_inner(&c,path.as_deref())?;}
+        "init"=>init_inner(&c,path.as_deref())?,
         _=>unreachable!(),
     }
     Ok(ExitCode::SUCCESS)
@@ -603,6 +849,27 @@ mod tests{
         let _=child.kill(); let _=child.wait();
         assert!(result.is_ok(),"{result:?}");
         assert!(!dir.join("web.pid").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn init_backup_restore_roundtrip(){
+        let dir=std::env::temp_dir().join(format!("bridge-init-test-{}",std::process::id()));
+        let _=fs::remove_dir_all(&dir); fs::create_dir_all(dir.join("store/sub")).unwrap();
+        fs::write(dir.join("bridge.sqlite3"),b"SQLite format 3\0db").unwrap();
+        fs::write(dir.join("store/sub/f"),"js").unwrap();
+        fs::write(dir.join("state.json"),"st").unwrap(); fs::write(dir.join("state.json.proof-gpt-123.json"),"proof").unwrap();
+        let mut c=Config::defaults().unwrap(); c.data_dir=dir.clone();
+        let p=StartConfig{config_path:dir.join("bridge.toml"),nats:dir.clone(),node:dir.clone(),web:dir.clone(),store:dir.join("store"),backend:dir.clone(),state:dir.join("state.json"),token:String::new(),nats_conf:dir.clone(),runtime:false,nudge:false};
+        let backup=dir.join("backup");
+        backup_init(&c,&p,&backup).unwrap();
+        assert_eq!(fs::read(backup.join("bridge.sqlite3")).unwrap(),b"SQLite format 3\0db");
+        assert_eq!(fs::read_to_string(backup.join("nats-store/sub/f")).unwrap(),"js");
+        assert!(backup.join("state.json.proof-gpt-123.json").exists()); fs::remove_file(dir.join("state.json.proof-gpt-123.json")).unwrap(); fs::write(dir.join("bridge.sqlite3"),"corrupt").unwrap();
+        restore_init(&c,&p,&backup).unwrap();
+        assert_eq!(fs::read(dir.join("bridge.sqlite3")).unwrap(),b"SQLite format 3\0db");
+        assert!(!dir.join("store/nats-store").exists()); assert_eq!(fs::read_to_string(dir.join("state.json.proof-gpt-123.json")).unwrap(),"proof");
+        let stage=dir.join(".init-stage"); write_stage(&stage,"Cleaning",&backup).unwrap();
+        assert!(fs::read_to_string(&stage).unwrap().starts_with("Cleaning "));
         fs::remove_dir_all(&dir).unwrap();
     }
     #[test]

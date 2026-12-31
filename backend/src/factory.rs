@@ -498,6 +498,17 @@ impl Factory {
             .map_err(|e| FactoryError::Unavailable(format!("migrate {}: {e}", path.display())))?;
         Ok(Self { pool })
     }
+    pub async fn reset_history(&self) -> Result<(u64,u64), FactoryError> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let before: (i64,i64,i64) = sqlx::query_as("SELECT (SELECT COUNT(*) FROM tasks WHERE status!='Completed'), (SELECT COALESCE(SUM(revision),0) FROM tasks WHERE status!='Completed'), (SELECT COUNT(*) FROM task_checks c JOIN tasks t ON t.id=c.task_id WHERE t.status!='Completed')").fetch_one(&mut *tx).await.map_err(db_err)?;
+        sqlx::query("DELETE FROM task_checks WHERE task_id IN (SELECT id FROM tasks WHERE status='Completed')").execute(&mut *tx).await.map_err(db_err)?;
+        let tasks = sqlx::query("DELETE FROM tasks WHERE status='Completed'").execute(&mut *tx).await.map_err(db_err)?.rows_affected();
+        let shell = sqlx::query("DELETE FROM shell_executions WHERE status IN ('succeeded','failed','timed_out','spawn_failed') AND notify_status='unavailable'").execute(&mut *tx).await.map_err(db_err)?.rows_affected();
+        let after: (i64,i64,i64) = sqlx::query_as("SELECT (SELECT COUNT(*) FROM tasks WHERE status!='Completed'), (SELECT COALESCE(SUM(revision),0) FROM tasks WHERE status!='Completed'), (SELECT COUNT(*) FROM task_checks c JOIN tasks t ON t.id=c.task_id WHERE t.status!='Completed')").fetch_one(&mut *tx).await.map_err(db_err)?;
+        if before != after { return Err(FactoryError::Invalid("unfinished tasks changed".into())); }
+        tx.commit().await.map_err(db_err)?;
+        Ok((tasks, shell))
+    }
     pub async fn close(&self) {
         self.pool.close().await;
     }

@@ -1219,7 +1219,7 @@ mod tests {
         assert!(parse_35(&stageless, "msg", "gpt:7").is_none());
         // Latest-stage merge: file maybe_submitted beats stale
         // readback; missing file on recovery downgrades.
-        let rec = RecoverProof { session: "s".into(),
+        let rec = RecoverProof { session: "s".into(), body: None,
             message_id: "gpt:7".into(), fingerprint: fp.clone(),
             reason: "r".into(), stage: "readback".into(), pre_submit_users: vec!["a".into()] };
         let mut other = rec.clone();
@@ -1331,7 +1331,7 @@ mod tests {
         let after = vec![t("user","b"), t("assistant","rX"),
                          t("user","msg")];
         let ev = vec!["a".to_string(), "b".to_string()];
-        let proof = RecoverProof { session: "s".into(),
+        let proof = RecoverProof { session: "s".into(), body: None,
             message_id: "gpt:7".into(),
             fingerprint: body_fingerprint("msg"), reason: "r".into(),
             stage: "maybe_submitted".into(),
@@ -1403,7 +1403,7 @@ mod tests {
         let after = vec![t("user","b"), t("assistant","rX"),
                          t("user","msg")];
         let scan = (Some("s".to_string()), after.clone());
-        let proof = RecoverProof { session: "s".into(),
+        let proof = RecoverProof { session: "s".into(), body: None,
             message_id: "gpt:7".into(),
             fingerprint: body_fingerprint("msg"),
             reason: "history_changed".into(),

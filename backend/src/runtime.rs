@@ -2379,7 +2379,7 @@ impl Runtime {
                             read_proof_file(&self.proof_file(&id), &id,
                                 Some(&body_fingerprint(&body)))
                         } else { None };
-                        let base = RecoverProof { session: session.clone(),
+                        let base = RecoverProof { session: session.clone(), body: None,
                             message_id: message_id.clone(),
                             fingerprint: fingerprint.clone(), stage: stage.clone(),
                             reason: reason.clone(), pre_submit_users: vec![] };

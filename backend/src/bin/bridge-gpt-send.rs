@@ -238,7 +238,7 @@ impl<B: AxBackend> Sender<B> {
                        -> Result<&'static str, i32> {
         let Some(p) = recover else { return Err(draft_blocked("proof_mismatch")); };
         if !self.pause.is_absolute() || !self.pause.is_file() { return Err(17); }
-        if p.message_id != message_id || p.stage != "readback"
+        if p.message_id != message_id || !matches!(p.stage.as_str(), "readback" | "maybe_submitted")
             || p.fingerprint != body_fingerprint(message) { return Err(draft_blocked("proof_mismatch")); }
         let initial = self.backend.scan()?;
         // Original-window binding (same as send path): the scan must

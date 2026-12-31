@@ -498,106 +498,16 @@ fn start_inner(c:&Config,path:Option<&Path>)->R<()> {
         Ok(())
     })();
     if let Err(e)=result{
-        for (s,r,child) in started.iter_mut().rev(){
-            if let Err(reason)=stop_record(c,s,r,Some(child)){eprintln!("{} rollback incomplete: {reason}",s.name);}
+        match restore_init(c,&p,&backup){
+            Ok(())=>{
+                write_stage(&stage,"Cleaned",&backup).map_err(|se|format!("stage update failed: {se}"))?;
+                match start_inner(c,path){
+                    Ok(())=>return Err(format!("init failed, restored: {e}")),
+                    Err(se)=>return Err(format!("init failed {e}; restore ok but start failed: {se}")),
+                }
+            }
+            Err(re)=>return Err(format!("init failed {e}; restore failed: {re}")),
         }
-        return Err(e);
-    }
-    Ok(())
-}
-fn stop_inner(c:&Config)->R<()> {
-    let list=svcs(c)?;
-    let mut running=Vec::new();
-    for s in &list{
-        match state(c,s){St::Running(r)=>running.push((s,r)),St::Stopped=>{},_=>return Err(format!("{} unmanaged/unknown; refusing stop",s.name))}
-    }
-    for (s,r) in running.into_iter().rev(){
-        if !matches!(state(c,s),St::Running(ref now) if now==&r){return Err(format!("{} identity changed",s.name));}
-        stop_record(c,s,&r,None)?;
-        println!("{} stopped",s.name);
-    }
-    Ok(())
-}
-fn command_lock(c:&Config)->R<File>{
-    fs::create_dir_all(&c.data_dir).map_err(|e|e.to_string())?;
-    let f=OpenOptions::new().create(true).read(true).write(true).mode(0o600).open(c.data_dir.join("cli.lock")).map_err(|e|e.to_string())?;
-    f.try_lock().map_err(|_| "another CLI command running")?;
-    Ok(f)
-}
-fn copy_dir(src:&Path,dst:&Path)->R<()>{
-    fs::create_dir_all(dst).map_err(|e|e.to_string())?;
-    for e in fs::read_dir(src).map_err(|e|e.to_string())?{
-        let e=e.map_err(|e|e.to_string())?; let to=dst.join(e.file_name());
-        if e.path().is_dir(){copy_dir(&e.path(),&to)?;}else{fs::copy(e.path(),&to).map_err(|e|e.to_string())?;}
-    } Ok(())
-}
-fn write_stage(stage:&Path,phase:&str,backup:&Path)->R<()>{
-    let tmp=stage.with_extension("tmp");
-    fs::write(&tmp,format!("{phase} {}",backup.display())).map_err(|e|e.to_string())?;
-    fs::rename(&tmp,stage).map_err(|e|e.to_string())
-}
-fn recover_init_stage(c:&Config,path:Option<&Path>)->R<()>{
-    let stage=c.data_dir.join(".init-stage");
-    if !stage.exists(){return Ok(());}
-    let text=fs::read_to_string(&stage).map_err(|e|e.to_string())?;
-    let mut parts=text.splitn(2,' ');
-    let phase=parts.next().unwrap_or(""); let backup=PathBuf::from(parts.next().unwrap_or(""));
-    match phase{
-        "BackingUp"|"BackedUp"=>{let _=fs::remove_file(&stage);Ok(())}
-        "Cleaning"=>{stop_inner(c)?;let p=preflight(c,path)?;restore_init(c,&p,&backup)?;fs::remove_file(&stage).map_err(|e|e.to_string())}
-        "Cleaned"=>{let _=fs::remove_file(&stage);Ok(())}
-        "Starting"=>{let _=fs::remove_file(&stage);Ok(())}
-        _=>Err("unknown init stage".into()),
-    }
-}
-fn backup_init(c:&Config,p:&StartConfig,backup:&Path)->R<()>{
-    fs::create_dir_all(backup).map_err(|e|e.to_string())?;
-    for name in ["bridge.sqlite3","bridge.sqlite3-wal","bridge.sqlite3-shm","backend.log","web.log","nats.log","patrol-gpt-capture.json","patrol-muse-capture.json"]{
-        let src=c.data_dir.join(name);
-        if src.exists(){fs::copy(&src,backup.join(name)).map_err(|e|e.to_string())?;}
-    }
-    if p.state.exists(){fs::copy(&p.state,backup.join("state.json")).map_err(|e|e.to_string())?;}
-    if let Some(parent)=p.state.parent(){if let Ok(rd)=fs::read_dir(parent){for e in rd.flatten(){let n=e.file_name().to_string_lossy().to_string();let prefix=format!("{}.proof-",p.state.file_name().unwrap_or_default().to_string_lossy()); if n.starts_with(&prefix){fs::copy(e.path(),backup.join(&n)).map_err(|e|e.to_string())?;}}}}
-    if p.store.exists(){
-        copy_dir(&p.store,&backup.join("nats-store"))?;
-    }
-    Ok(())
-}
-fn restore_init(c:&Config,p:&StartConfig,backup:&Path)->R<()>{
-    for name in ["bridge.sqlite3","bridge.sqlite3-wal","bridge.sqlite3-shm","backend.log","web.log","nats.log","patrol-gpt-capture.json","patrol-muse-capture.json"]{
-        let src=backup.join(name);
-        if src.exists(){fs::copy(&src,c.data_dir.join(name)).map_err(|e|e.to_string())?;}
-    }
-    let js=backup.join("nats-store");
-    if js.exists(){copy_dir(&js,&p.store)?;}
-    if let Some(parent)=p.state.parent(){let prefix=format!("{}.proof-",p.state.file_name().unwrap_or_default().to_string_lossy());if let Ok(rd)=fs::read_dir(backup){for e in rd.flatten(){let n=e.file_name().to_string_lossy().to_string();if n.starts_with(&prefix){fs::copy(e.path(),parent.join(&n)).map_err(|e|e.to_string())?;}}}}
-    let st=backup.join("state.json");
-    if st.exists(){fs::copy(&st,&p.state).map_err(|e|e.to_string())?;}
-    Ok(())
-}
-fn init_inner(c:&Config,path:Option<&Path>)->R<()>{
-    let p=preflight(c,path)?;
-    let stamp0=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d|d.as_secs()).unwrap_or(0);
-    if c.data_dir.join(format!("backup-init-{stamp0}")).exists(){return Err("backup dir exists".into());}
-    stop_inner(c)?;
-    let backup=c.data_dir.join(format!("backup-init-{stamp0}"));
-    let stage=c.data_dir.join(".init-stage");
-    if backup.exists(){return Err("backup dir exists".into());}
-    write_stage(&stage,"BackingUp",&backup)?;
-    if let Err(e)=backup_init(c,&p,&backup){let _=start_inner(c,path);return Err(format!("backup failed, original retained: {e}"));}
-    write_stage(&stage,"Cleaning",&backup)?;
-    let result=(||->R<()>{
-        let db=c.data_dir.join("bridge.sqlite3");
-        if db.exists(){
-            let sql="BEGIN; DELETE FROM task_checks WHERE task_id IN (SELECT id FROM tasks WHERE status='Completed'); DELETE FROM tasks WHERE status='Completed'; DELETE FROM shell_executions WHERE status IN ('succeeded','failed','timed_out','spawn_failed') AND notify_status='unavailable'; COMMIT;";
-            let st=Command::new("sqlite3").arg(&db).arg(sql).status().map_err(|e|e.to_string())?;
-            if !st.success(){return Err("init cleanup failed".into());}
-        }
-        for name in ["backend.log","web.log","nats.log"]{let f=c.data_dir.join(name);if f.exists(){fs::write(&f,"").map_err(|e|e.to_string())?;}}
-        Ok(())
-    })();
-    if let Err(e)=result{
-        match restore_init(c,&p,&backup){Ok(())=>{match write_stage(&stage,"Cleaned",&backup){Err(e)=>return Err(format!("stage update failed: {e}")),Ok(())=>match start_inner(c,path){Ok(())=>return Err(format!("init failed, restored: {e}")),Err(se)=>return Err(format!("init failed {e}; restore ok but start failed: {se}"))}},Err(re)=>return Err(format!("init failed {e}; restore failed: {re}"))}}
     }
     write_stage(&stage,"Cleaned",&backup)?;
     write_stage(&stage,"Starting",&backup)?;

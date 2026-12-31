@@ -372,8 +372,12 @@ pub fn protected_seqs(state_file: &Path) -> Result<std::collections::HashSet<u64
         if let State::Batch { members, .. } = &s {
             for (seq, _) in members { out.insert(*seq); }
         }
-        if let Some(seq) = k.rsplit(':').next().and_then(|x| x.parse::<u64>().ok()) {
+        if k.starts_with("gpt:") || k.starts_with("muse:") {
+            let seq = k.rsplit(':').next().and_then(|x| x.parse::<u64>().ok()).ok_or("state id parse failed")?;
             out.insert(seq);
+        } else if k.starts_with("batch:") || k.starts_with("nudge:") {
+        } else {
+            return Err("unknown state id".into());
         }
     }
     Ok(out)

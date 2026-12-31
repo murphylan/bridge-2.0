@@ -3855,6 +3855,46 @@ mod tests {
     }
     #[tokio::test]
     #[ignore]
+    async fn g04_parked_deterministic() {
+        use std::os::unix::fs::PermissionsExt;
+        let url = std::env::var("BRIDGE_TEST_NATS").expect("isolated");
+        assert!(!url.contains(":14222"));
+        let telemetry = crate::telemetry::Telemetry::new(); crate::telemetry::init(telemetry.clone());
+        let counts = |t: &Arc<crate::telemetry::Telemetry>| t.snapshot(None).4.get("gpt").cloned().unwrap_or_default();
+        let run = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
+        let dir = std::env::temp_dir().join(format!("bridge-g04park-{run}")); std::fs::create_dir_all(&dir).unwrap();
+        let body1 = format!("G04PARK1-{run}"); let body2 = format!("G04PARK2-{run}");
+        let fp = crate::gpt_adapter::body_fingerprint(&body1);
+        let ax = dir.join("fake-ax.sh");
+        std::fs::write(&ax, "#!/bin/sh\nprintf '%s\\n' '[{\"session\":\"s\",\"role\":\"user\",\"text\":\"before\"}]'\n").unwrap();
+        let sender = dir.join("fake-sender.sh");
+        std::fs::write(&sender, format!("#!/bin/sh\ncat > '{dir}/req.json'\necho x >> '{dir}/sender-starts'\nif grep -q PARK1 '{dir}/req.json'; then printf '%s\\n' '{{\"kind\":\"submit_not_taken\",\"draft_intact\":true,\"fresh\":true,\"presses\":1,\"wrote\":true,\"stage\":\"maybe_submitted\",\"session\":\"s\",\"message_id\":\"gpt:1\",\"fingerprint\":\"{fp}\"}}'; exit 35; fi\nprintf '%s\\n' '{{\"sent\":true,\"echo_confirmed\":true,\"ledger_fresh_echo\":true,\"ledger_echo_proof\":\"unique_user_tail\"}}'\n", dir = dir.display())).unwrap();
+        let muse_cli = dir.join("fake-muse.sh");
+        std::fs::write(&muse_cli, "#!/bin/sh\ncase \"$1\" in\nhistory) echo '[{\"role\":\"user\",\"text\":\"hi\"}]' ;;\nwatch) echo '{\"event\":\"task.status\",\"status\":\"idle\"}' ;;\nstatus) echo '{\"sessions\":1}' ;;\nthreads) echo '[{\"session_id\":\"sess-1\"}]' ;;\n*) echo '{}' ;;\nesac\n").unwrap();
+        for f in [&ax, &sender, &muse_cli] { std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755)).unwrap(); }
+        let stream = format!("AGENT_G04PARK_{run}");
+        let ch = Arc::new(Channel::connect_stream(&url, &stream, None).await.expect("connect"));
+        ch.publish_with_id("gpt", &body1, "muse", &body1).await.unwrap();
+        ch.publish_with_id("gpt", &body2, "muse", &body2).await.unwrap();
+        let _ = ch.consumer("gpt").await;
+        let gpt = Arc::new(GptAdapter { ax_bin: ax.clone(), sender_bin: sender.clone(), bundle_id: "com.example.g04park".into(), test_submissions: None });
+        let muse = Arc::new(crate::muse_adapter::MuseAdapter { cli: vec![muse_cli.to_string_lossy().into_owned()], session_id: "sess-1".into() });
+        let file = tmp_state(&format!("g04park-{run}")); let _ = std::fs::remove_file(&file);
+        let rt = Arc::new(Runtime::load(file.clone()));
+        let hb = Arc::new(crate::heartbeat::Heartbeat::start(Duration::from_secs(5)).expect("hb"));
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let task = { let (rt, hb, gpt, muse, ch, cancel, dir) = (rt.clone(), hb.clone(), gpt.clone(), muse.clone(), ch.clone(), cancel.clone(), dir.clone()); tokio::spawn(async move { rt.run_ticks(&hb, &gpt, &muse, &ch, 0, 5_000, cancel, dir).await; }) };
+        let t0 = std::time::Instant::now(); let mut last = String::new();
+        while t0.elapsed() < Duration::from_secs(150) { let c = counts(&telemetry); let info = ch.consumer_info("gpt").await; let starts = start_count(&dir.join("sender-starts")); let line = format!("t={} delivered={} ack={} parked={} unknown={} failed={} starts={} info={:?}", t0.elapsed().as_secs(), c.delivered, c.ack, c.parked, c.unknown, c.failed, starts, info); if line != last { eprintln!("g04park {line}"); last = line; } if info == Some((0, 0)) && c.delivered == 1 && c.parked == 1 { break; } tokio::time::sleep(Duration::from_secs(2)).await; }
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        let c = counts(&telemetry); let starts = start_count(&dir.join("sender-starts"));
+        eprintln!("g04park final delivered={} ack={} parked={} starts={} info={:?}", c.delivered, c.ack, c.parked, starts, ch.consumer_info("gpt").await);
+        cancel.cancel(); let _ = tokio::time::timeout(Duration::from_secs(10), task).await;
+        assert_eq!((c.delivered, c.ack, c.parked), (1, 2, 1));
+        assert_eq!(ch.consumer_info("gpt").await, Some((0, 0)));
+    }
+    #[tokio::test]
+    #[ignore]
     async fn d3_isolated_auto_recovery_timing() {
         use std::os::unix::fs::PermissionsExt;
         let url = std::env::var("BRIDGE_TEST_NATS")

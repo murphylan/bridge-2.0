@@ -1034,6 +1034,17 @@ impl Runtime {
     /// Long scheduler (D01/D02): two source Patrol tasks and two
     /// target deliver tasks, all subscribing the unique Heartbeat,
     /// none awaiting another. ticks=0 runs forever (production).
+    fn reconcile_acked(&self, turns: &[Turn]) {
+        let ids: Vec<String> = self.states.lock().unwrap().iter().filter(|(id,st)| id.starts_with("gpt:") && matches!(st, State::Recoverable{..}|State::Parked{ack_confirmed:true,..})).map(|(id,_)|id.clone()).collect();
+        for id in ids {
+            let Some(proof)=read_proof_file(&self.proof_file(&id),&id,None) else {continue};
+            let Some(body)=proof.body.clone() else {continue};
+            let before: Vec<Turn> = proof.pre_submit_users.iter().map(|t|Turn{role:"user".into(),text:t.clone()}).collect();
+            if reconcile_confirm_proof(&proof,&(Some(proof.session.clone()),turns.to_vec()),&before,&body) {
+                if self.commit(&id,Some(State::Delivered)) { eprintln!("reconcile_acked delivered id={id}"); } else { eprintln!("reconcile_acked persist_failed id={id}"); }
+            }
+        }
+    }
     pub async fn run_ticks(
         self: &Arc<Self>,
         hb: &Arc<Heartbeat>,
@@ -1160,7 +1171,7 @@ impl Runtime {
                     // completion; consumer_info below is telemetry
                     // only and must not delay publication (fresh
                     // window has zero margin vs patrol period).
-                    let capture = patrol.tick_source(agent, source_session, read, &ch, &snap).await;
+                    let gpt_turns = if agent==Agent::Gpt { read.as_ref().ok().cloned() } else { None }; let capture = patrol.tick_source(agent, source_session, read, &ch, &snap).await;
                     if let Some(t) = crate::telemetry::global() { t.patrol_ms(agent.subject(), patrol_start.elapsed().as_millis() as u64); }
                     if agent == Agent::Gpt && read_ok {
                         // Wake gpt deliver now: gate sees age~0
@@ -1168,7 +1179,7 @@ impl Runtime {
                         // Never notify on invalidate/busy: gate
                         // would fail; heartbeat still drives the
                         // gate-exception/batch timing.
-                        watch_notify.notify_one();
+                        watch_notify.notify_one(); if let Some(t)=&gpt_turns { rt.reconcile_acked(t); }
                     }
                     let info = ch.consumer_info(agent.other().subject()).await;
                     if let Some(t) = crate::telemetry::global() {

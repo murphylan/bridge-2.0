@@ -357,6 +357,27 @@ fn encode(state: &State) -> String {
     };
     v.to_string()
 }
+pub fn protected_seqs(state_file: &Path) -> Result<std::collections::HashSet<u64>, String> {
+    let mut out = std::collections::HashSet::new();
+    let content = match std::fs::read_to_string(state_file) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+        Err(e) => return Err(e.to_string()),
+    };
+    for line in content.lines() {
+        let mut p = line.splitn(2, '\t');
+        let (k, v) = match (p.next(), p.next()) { (Some(k), Some(v)) => (k, v), _ => return Err("state parse failed".into()) };
+        let s = decode(v, now_ms()).ok_or("state decode failed")?;
+        if matches!(s, State::Delivered) { continue; }
+        if let State::Batch { members, .. } = &s {
+            for (seq, _) in members { out.insert(*seq); }
+        }
+        if let Some(seq) = k.rsplit(':').next().and_then(|x| x.parse::<u64>().ok()) {
+            out.insert(seq);
+        }
+    }
+    Ok(out)
+}
 fn decode(value: &str, now: u64) -> Option<State> {
     if value == "delivered" {
         return Some(State::Delivered);

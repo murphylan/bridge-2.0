@@ -199,24 +199,11 @@ struct Frame {
     body_key: String,
     primary: String,
     context: String,
-    historical: String,
-    prev: Option<String>,
-    next: Option<String>,
-    start_next: Option<String>,
-    end_prev: Option<String>,
-    has_prev: bool,
-    has_next: bool,
 }
 impl Frame {
-    fn seed(&self, cursor: &mut Cursor, historical: bool) {
+    fn seed(&self, cursor: &mut Cursor) {
         for id in [&self.body_key, &self.primary, &self.context] {
             cursor.remember(id.clone());
-        }
-        for id in [&self.prev, &self.next, &self.start_next, &self.end_prev].into_iter().flatten() {
-            cursor.remember(id.clone());
-        }
-        if historical {
-            cursor.remember(self.historical.clone());
         }
     }
     fn known_gap(&self, cursor: &Cursor, _ambiguous: bool) -> bool {
@@ -250,26 +237,13 @@ fn frame_rows(agent: Agent, turns: &[Turn], row_keys: &[String]) -> Vec<Vec<Fram
             let context = identity("gap/v3", prev, next, *ordinal);
             *ordinal += 1;
             let body_key = digest(&serde_json::json!(["gap/v1", agent.subject(), &body]).to_string());
-            let historical = identity("historical", prev, next, 0);
-            // Boundary aliases are seeded when an occurrence actually
-            // lies at that boundary; on lookup we can compare either.
-            let prev_id = prev.map(|key| identity("prev", Some(key), None, 0));
-            let next_id = next.map(|key| identity("next", Some(key), None, 0));
-            let start_next = next.map(|key| identity("start-next", Some(key), None, 0));
-            let end_prev = prev.map(|key| identity("end-prev", Some(key), None, 0));
-            Frame { body, body_key, primary, context, historical, prev: prev_id, next: next_id,
-                start_next, end_prev, has_prev: prev.is_some(), has_next: next.is_some() }
+            Frame { body, body_key, primary, context }
         }).collect()
     }).collect()
 }
 
-fn remember_frame(cursor: &mut Cursor, f: &Frame, historical: bool) {
-    // Do not seed start/end aliases for an interior row. This is the
-    // boundary rule in 1.0 seed_gap_ids.
-    let mut f = f.clone();
-    if f.has_prev { f.start_next = None; }
-    if f.has_next { f.end_prev = None; }
-    f.seed(cursor, historical);
+fn remember_frame(cursor: &mut Cursor, f: &Frame, _historical: bool) {
+    f.seed(cursor);
 }
 
 fn mark_row(cursor: &mut Cursor, row_keys: &[String], frames: &[Frame], row: usize, handled: usize) {
@@ -318,8 +292,11 @@ fn plan(agent: Agent, cursor: &Cursor, turns: &[Turn], unverified_restart: bool)
     let mut c = cursor.clone();
     let mut skip = 0;
     let mut gap = None;
-    let mut mutated = None;
-    let aligned = align(&cursor.anchor, &k);
+    // Prefix priority only in plan capture, not PubACK align.
+    let aligned = if !cursor.anchor.is_empty() && k.len() > cursor.anchor.len()
+        && k[..cursor.anchor.len()] == cursor.anchor[..] {
+        Ok(cursor.anchor.len())
+    } else { align(&cursor.anchor, &k) };
     // A *short* valid overlap can belong to an older identical
     // assistant row (A,user,A -> A,user,A+new). Check 1.0's unique
     // preceding-user boundary before choosing that shorter overlap.
@@ -345,10 +322,7 @@ fn plan(agent: Agent, cursor: &Cursor, turns: &[Turn], unverified_restart: bool)
             skip = handled;
             n
         }
-        Some((n, false, _)) => {
-            // Proven preceding context, but old prefix was edited
-            // or incomplete: do not forward rewritten historical frames.
-            mutated = Some(n);
+        Some((_, false, _)) => {
             gap = Some("mutated_tail");
             0
         }
@@ -382,16 +356,11 @@ fn plan(agent: Agent, cursor: &Cursor, turns: &[Turn], unverified_restart: bool)
     for fs in frames.iter().take(start) {
         for f in fs { remember_frame(&mut c, f, true); }
     }
-    let historical_rows: Vec<usize> = if gap_mode {
-        frames.iter().enumerate().filter(|(_, fs)| fs.iter().any(|f| cursor.aliases.contains(&f.historical)))
-            .map(|(row, _)| row).collect()
-    } else { vec![] };
     for row in start..frames.len() {
         let fs = &frames[row];
         let skip_row = if row == start { skip } else { 0 };
         for (idx, f) in fs.iter().enumerate() {
             if idx < skip_row { remember_frame(&mut c, f, false); continue; }
-            let _ = &historical_rows; let _ = mutated;
             let suppress = gap_mode &&
                 (unverified_restart || f.known_gap(&c, c.gap_ambiguous));
             remember_frame(&mut c, f, suppress);
@@ -756,6 +725,11 @@ mod tests {
         let first = plan(Agent::Gpt, &c, &cur, false).candidate.unwrap();
         assert_eq!(first.body, "same");
         assert!(plan(Agent::Gpt, &first.after, &cur, false).candidate.is_none());
+        // True no-overlap history_gap + saturated still finds new.
+        let disjoint = vec![turn("other"), turn("BRIDGE-BEGIN-MUSE\nnew\nBRIDGE-END-MUSE")];
+        let p = plan(Agent::Gpt, &c, &disjoint, false);
+        assert_eq!(p.gap, Some("history_gap"));
+        assert_eq!(p.candidate.unwrap().body, "new");
     }
     #[test]
     fn rolling_duplicate() {
@@ -792,10 +766,11 @@ mod tests {
         complete.push(turn("BRIDGE-BEGIN-MUSE\npartial\nBRIDGE-END-MUSE"));
         // 0127: ambiguity may republish once; drain to partial.
         let mut cur = p.after.clone(); let mut bodies = vec![];
-        while let Some(cand) = plan(Agent::Gpt, &cur, &complete, false).candidate {
-            bodies.push(cand.body.clone()); cur = cand.after;
-        }
+        for _ in 0..10 { match plan(Agent::Gpt, &cur, &complete, false).candidate {
+            Some(cand) => { bodies.push(cand.body.clone()); cur = cand.after; }
+            None => break } }
         assert_eq!(bodies.last().map(String::as_str), Some("partial"));
+        assert!(plan(Agent::Gpt, &cur, &complete, false).candidate.is_none());
     }
     #[test]
     fn a06_gap_ambiguous_publishes_nothing() {
@@ -814,10 +789,11 @@ mod tests {
         next.push(turn("new ordinary context"));
         next.push(turn("BRIDGE-BEGIN-MUSE\nD\nBRIDGE-END-MUSE"));
         let mut cur = p.after.clone(); let mut bodies = vec![];
-        while let Some(cand) = plan(Agent::Gpt, &cur, &next, false).candidate {
-            bodies.push(cand.body.clone()); cur = cand.after;
-        }
+        for _ in 0..10 { match plan(Agent::Gpt, &cur, &next, false).candidate {
+            Some(cand) => { bodies.push(cand.body.clone()); cur = cand.after; }
+            None => break } }
         assert_eq!(bodies.last().map(String::as_str), Some("D"));
+        assert!(plan(Agent::Gpt, &cur, &next, false).candidate.is_none());
         let disjoint = vec![turn("different context"), turn("BRIDGE-BEGIN-MUSE\nD\nBRIDGE-END-MUSE")];
         assert_eq!(plan(Agent::Gpt, &c, &disjoint, false).candidate.unwrap().body, "D");
         // Across a GPT restart without identity, the same disjoint
@@ -1023,10 +999,6 @@ mod tests {
 fn align(old: &[String], current: &[String]) -> Result<usize, &'static str> {
     if old.is_empty() { return Ok(0); }
     if old == current { return Ok(current.len()); }
-    // 0127: explicit prefix wins over ambiguous overlaps.
-    if current.len() > old.len() && current[..old.len()] == old[..] {
-        return Ok(old.len());
-    }
     let mut hits = (1..=old.len().min(current.len()))
         .filter(|&n| old[old.len()-n..] == current[..n]);
     let overlap = hits.next();

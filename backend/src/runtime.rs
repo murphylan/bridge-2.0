@@ -3961,7 +3961,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("bridge-t0124-{run}")); std::fs::create_dir_all(&dir).unwrap();
         let body1 = format!("T0124RESIDUE-{run}"); let body2 = format!("T0124NEXT-{run}");
         let fp = crate::gpt_adapter::body_fingerprint(&body1);
-        let ax = dir.join("fake-ax.sh"); std::fs::write(&ax, "#!/bin/sh\nprintf '%s\\n' '[{\"session\":\"s\",\"role\":\"user\",\"text\":\"before\"}]'\n").unwrap();
+        let ax = dir.join("fake-ax.sh"); std::fs::write(&ax, format!("#!/bin/sh\nprintf '%s\\n' '[{{\"session\":\"s\",\"role\":\"user\",\"text\":\"before\"}},{{\"session\":\"s\",\"role\":\"user\",\"text\":\"{body1}\"}}]'\n")).unwrap();
         let sender = dir.join("fake-sender.sh");
         std::fs::write(&sender, format!("#!/bin/sh\ncat > '{dir}/req.json'\necho x >> '{dir}/starts'\nif grep -q clear_own_draft '{dir}/req.json'; then printf '%s\\n' '{{\"sent\":true,\"echo_confirmed\":true,\"ledger_fresh_echo\":true,\"ledger_echo_proof\":\"cleared\"}}'; exit 0; fi\nif [ ! -f '{dir}/cleared' ]; then touch '{dir}/cleared'; printf '%s\\n' '{{\"kind\":\"draft_blocked\",\"reason\":\"foreign_draft\",\"draft_fingerprint\":\"{fp}\"}}'; exit 34; fi\nprintf '%s\\n' '{{\"sent\":true,\"echo_confirmed\":true,\"ledger_fresh_echo\":true,\"ledger_echo_proof\":\"unique_user_tail\"}}'\n", dir=dir.display())).unwrap();
         let muse_cli = dir.join("fake-muse.sh"); std::fs::write(&muse_cli, "#!/bin/sh\ncase \"$1\" in\nhistory) echo '[{\"role\":\"user\",\"text\":\"hi\"}]' ;;\nwatch) echo '{\"event\":\"task.status\",\"status\":\"idle\"}' ;;\nstatus) echo '{\"sessions\":1}' ;;\nthreads) echo '[{\"session_id\":\"sess-1\"}]' ;;\n*) echo '{}' ;;\nesac\n").unwrap();
@@ -3981,7 +3981,7 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(25)).await; cancel.cancel(); let _ = tokio::time::timeout(Duration::from_secs(10),task).await;
         let c = telemetry.snapshot(None).4.get("gpt").cloned().unwrap_or_default();
         eprintln!("t0124 proof_path={} exists={} read_none={:?} read_fp={:?} state_file={}",proof_path.display(),proof_path.exists(),crate::gpt_adapter::read_proof_file(&proof_path,"gpt:1",None).map(|p|p.stage),crate::gpt_adapter::read_proof_file(&proof_path,"gpt:1",Some(&fp)).map(|p|p.stage),file.display()); eprintln!("t0124 delivered={} ack={} info={:?} state={:?}",c.delivered,c.ack,ch.consumer_info("gpt").await,rt.states.lock().unwrap().get("gpt:1"));
-        assert_eq!(ch.consumer_info("gpt").await, Some((0,0))); let rt2=Runtime::load(file.clone()); eprintln!("t0124 restart state={:?} proof_exists={}",rt2.states.lock().unwrap().get("gpt:1"),proof_path.exists()); assert!(matches!(rt2.states.lock().unwrap().get("gpt:1"),Some(State::Recoverable{stage,..}) if stage=="maybe_submitted")); assert!(proof_path.exists());
+        assert_eq!(ch.consumer_info("gpt").await, Some((0,0))); let rt2=Runtime::load(file.clone()); eprintln!("t0124 restart state={:?} proof_exists={}",rt2.states.lock().unwrap().get("gpt:1"),proof_path.exists()); assert!(matches!(rt2.states.lock().unwrap().get("gpt:1"),Some(State::Delivered))); assert!(!proof_path.exists());
     }
     #[tokio::test]
     #[ignore]

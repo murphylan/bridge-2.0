@@ -560,39 +560,6 @@ impl Patrol {
             }
         }
 
-        // Archived exception recovery: one bounded attempt per tick.
-        if let Ok(entries) = std::fs::read_dir(&self.data_dir) {
-            let prefix = format!("patrol-{}-exception-", agent.subject());
-            let mut files: Vec<_> = entries.flatten().collect();
-            files.sort_by_key(|e| e.file_name());
-            if !files.is_empty() {
-                let start = ((now_ms() / 5000) as usize) % files.len();
-                files.rotate_left(start);
-                files.truncate(3); // bounded budget, rotating start
-            }
-            for e in files {
-                let name = e.file_name().to_string_lossy().to_string();
-                if !name.starts_with(&prefix) || !name.ends_with(".json") { continue; }
-                let Ok(text) = std::fs::read_to_string(e.path()) else { continue };
-                let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
-                let Ok(p) = serde_json::from_value::<Pending>(v["pending"].clone()) else { continue };
-                if ch.find_publish(&p.stream, &p.target, &p.id, &p.body).await.is_some() {
-                    let _ = std::fs::remove_file(e.path()); continue;
-                }
-                let same_session = session.map_or(p.after.session.is_none(),
-                    |id| p.after.session.as_deref() == Some(id));
-                if let Some(stream) = ch.publish_stream().await {
-                    let expired = now_ms().checked_sub(p.at_ms)
-                        .is_some_and(|age| age >= stream.duplicate_window_ms);
-                    if expired && same_session && p.stream.same_generation(&stream) {
-                        if let Some(ack) = Self::publish_intent(agent, &p, ch).await {
-                            if !ack.duplicate { outcome.published += 1; }
-                            let _ = std::fs::remove_file(e.path());
-                        }
-                    }
-                } // each archived gets a chance; A failure skips to B/C
-            }
-        }
         let cp = self.states[idx].as_ref().expect("loaded").clone();
         if let Some(p) = cp.pending {
             // A parked production intent is not retried on every tick.
@@ -685,6 +652,39 @@ impl Patrol {
                     return outcome;
                 }
                 self.remote_unverified[idx] = false;
+        // Archived exception recovery: one bounded attempt per tick.
+        if let Ok(entries) = std::fs::read_dir(&self.data_dir) {
+            let prefix = format!("patrol-{}-exception-", agent.subject());
+            let mut files: Vec<_> = entries.flatten().filter(|e| { let n=e.file_name().to_string_lossy().to_string(); n.starts_with(&prefix) && n.ends_with(".json") }).collect();
+            files.sort_by_key(|e| e.file_name());
+            if !files.is_empty() {
+                let start = ((now_ms() / 5000) as usize) % files.len();
+                files.rotate_left(start);
+                files.truncate(3); // bounded budget, rotating start
+            }
+            for e in files {
+                let name = e.file_name().to_string_lossy().to_string();
+                if !name.starts_with(&prefix) || !name.ends_with(".json") { continue; }
+                let Ok(text) = std::fs::read_to_string(e.path()) else { continue };
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+                let Ok(p) = serde_json::from_value::<Pending>(v["pending"].clone()) else { continue };
+                if ch.find_publish(&p.stream, &p.target, &p.id, &p.body).await.is_some() {
+                    let _ = std::fs::remove_file(e.path()); continue;
+                }
+                let same_session = session.map_or(p.after.session.is_none(),
+                    |id| p.after.session.as_deref() == Some(id));
+                if let Some(stream) = ch.publish_stream().await {
+                    let expired = now_ms().checked_sub(p.at_ms)
+                        .is_some_and(|age| age >= stream.duplicate_window_ms);
+                    if expired && same_session && p.stream.same_generation(&stream) {
+                        if let Some(ack) = Self::publish_intent(agent, &p, ch).await {
+                            if !ack.duplicate { outcome.published += 1; }
+                            let _ = std::fs::remove_file(e.path());
+                        }
+                    }
+                } // each archived gets a chance; A failure skips to B/C
+            }
+        }
                 if !reported_gap && !gap_pending && self.gap_alert[idx] {
                     crate::telemetry::record("capture_aligned", agent.subject(), Some(agent.other().subject()), None, None);
                     self.gap_alert[idx] = false;

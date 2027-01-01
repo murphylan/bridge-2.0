@@ -1,4 +1,5 @@
 import {heartbeatCountdown} from './alarm.ts';
+import {translate} from './messages.ts';
 // 0118 ten-item core-function status mapping (frozen design).
 // Pure frontend mapping over the real snapshot plus the backend
 // read-only nudge/recovery projection. No simulated data: missing
@@ -19,7 +20,7 @@ type CountsLike = {
 };
 type SampleLike<T> = {state: string; sampledAtMs: number | null; value: T | null};
 export type StatusInput = {
-  stale: boolean; now: number; forwardLevel: 0 | 1 | 2;
+  stale: boolean; now: number; forwardLevel: 0 | 1 | 2; locale?: string;
   heartbeat?: SampleLike<{running: boolean; sequence: number;
     periodSecs: number; lastTickAgoMs: number | null}>;
   channel?: SampleLike<Record<string, CountsLike>>;
@@ -47,32 +48,30 @@ const fresh = (s: SampleLike<unknown> | undefined, stale: boolean) =>
   !stale && s?.state === 'fresh';
 const item = (id: string, name: string, tone: Tone, label: string,
   detail: string): StatusItem => ({id, name, tone, label, detail});
-const grey = (id: string, name: string, detail: string) =>
-  item(id, name, 'unknown', '未知', detail);
+const grey = (id: string, name: string, detail: string, locale?: string) =>
+  item(id, name, 'unknown', translate(locale, 'status.unknown'), detail);
+const tr = (inp: StatusInput, key: string, values?: Record<string, string | number>) =>
+  translate(inp.locale, 'status.' + key, values);
 const dirName = (t: string) => t === 'gpt' ? 'GPT' : t === 'muse' ? 'Muse' : t;
 
 function agentItem(id: 'gpt' | 'muse', name: string, inp: StatusInput): StatusItem {
   const c = inp.communication?.value?.counts?.[id]
     ?? inp.patrol?.value?.[id];
   if (!fresh(inp.communication, inp.stale) && !fresh(inp.patrol, inp.stale))
-    return grey(id, name, '样本过期/不可得，保留最后采样');
+    return grey(id, name, tr(inp, 'sampleStale'), inp.locale);
   if (!c || c.lastReadState == null)
-    return grey(id, name, '尚无分类读取结果');
+    return grey(id, name, tr(inp, 'noClassified'), inp.locale);
   const fail = c.consecutiveReadFail ?? null;
   switch (c.lastReadState) {
-    case 'ok': return item(id, name, 'ok', '正常',
-      '读取有效 · 最近观测 ' + (c.lastObservedMs
-        ? Math.max(0, Math.round((inp.now - c.lastObservedMs) / 1000)) + ' 秒前'
-        : '不可得'));
-    case 'busy': return item(id, name, 'run', '执行中',
-      '正常 Busy，不告警');
+    case 'ok': return item(id, name, 'ok', tr(inp, 'normal'),
+      tr(inp, 'readValidAgo', {ago: c.lastObservedMs
+        ? translate(inp.locale, 'common.secondsAgo', {n: Math.max(0, Math.round((inp.now - c.lastObservedMs) / 1000))})
+        : translate(inp.locale, 'common.unavailable')}));
+    case 'busy': return item(id, name, 'run', tr(inp, 'running'), tr(inp, 'busyNoAlarm'));
     case 'failure': return fail !== null && fail >= 3
-      ? item(id, name, 'bad', '阻塞',
-          name + ' 读取失败 · 连续 ' + fail + ' 次')
-      : item(id, name, 'warn', '延迟',
-          name + ' 读取失败 · 连续 ' + (fail ?? '不可得') + ' 次');
-    default: return item(id, name, 'warn', '延迟',
-      '读取状态待确认，连续失败计数保留');
+      ? item(id, name, 'bad', tr(inp, 'blocked'), tr(inp, 'readFailConsec', {name, n: fail}))
+      : item(id, name, 'warn', tr(inp, 'delayed'), tr(inp, 'readFailConsec', {name, n: fail ?? translate(inp.locale, 'common.unavailable')}));
+    default: return item(id, name, 'warn', tr(inp, 'delayed'), tr(inp, 'readPending'));
   }
 }
 
@@ -83,39 +82,39 @@ export function deriveStatuses(inp: StatusInput): StatusItem[] {
   {
     const p = inp.patrol?.value;
     if (!fresh(inp.patrol, inp.stale) && !fresh(inp.communication, inp.stale))
-      out.push(grey('patrol', 'PM 巡检', '样本过期/不可得，保留最后采样'));
+      out.push(grey('patrol', tr(inp, 'patrol'), tr(inp, 'sampleStale'), inp.locale));
     else {
       const bad = (['gpt', 'muse'] as const).filter(t =>
         (counts?.[t]?.consecutiveReadFail ?? p?.[t]?.consecutiveReadFail ?? 0) >= 3);
       const warn = (['gpt', 'muse'] as const).filter(t =>
         (counts?.[t]?.consecutiveReadFail ?? p?.[t]?.consecutiveReadFail ?? 0) >= 1);
       const rounds = (p?.gpt?.patrolRounds ?? 0) + (p?.muse?.patrolRounds ?? 0);
-      if (bad.length) out.push(item('patrol', 'PM 巡检', 'bad', '阻塞',
-        bad.map(dirName).join('/') + ' 连续读取失败 · 共 ' + rounds + ' 轮'));
-      else if (warn.length) out.push(item('patrol', 'PM 巡检', 'warn', '延迟',
-        warn.map(dirName).join('/') + ' 读取失败重试中 · 共 ' + rounds + ' 轮'));
-      else out.push(item('patrol', 'PM 巡检', 'ok', '正常',
-        '双向巡检推进 · 共 ' + rounds + ' 轮'));
+      if (bad.length) out.push(item('patrol', tr(inp, 'patrol'), 'bad', tr(inp, 'blocked'),
+        tr(inp, 'patrolBad', {dirs: bad.map(dirName).join('/'), rounds})));
+      else if (warn.length) out.push(item('patrol', tr(inp, 'patrol'), 'warn', tr(inp, 'delayed'),
+        tr(inp, 'patrolWarn', {dirs: warn.map(dirName).join('/'), rounds})));
+      else out.push(item('patrol', tr(inp, 'patrol'), 'ok', tr(inp, 'normal'),
+        tr(inp, 'patrolOk', {rounds})));
     }
   }
   // 02 PM forwarding: consumption/delivery/ACK progress (30/60s levels).
   {
     const ch = inp.channel?.value;
     if (!fresh(inp.channel, inp.stale))
-      out.push(grey('forward', 'PM 转发', '通道样本过期/不可得，保留最后采样'));
+      out.push(grey('forward', tr(inp, 'forward'), tr(inp, 'forwardSampleStale'), inp.locale));
     else if (inp.forwardLevel === 2)
-      out.push(item('forward', 'PM 转发', 'bad', '阻塞',
-        '消息等待处理 · 无进展 ≥60 秒'));
+      out.push(item('forward', tr(inp, 'forward'), 'bad', tr(inp, 'blocked'),
+        tr(inp, 'forwardBlocked60')));
     else if (inp.forwardLevel === 1)
-      out.push(item('forward', 'PM 转发', 'warn', '延迟',
-        '消息等待处理 · 无进展 ≥30 秒'));
+      out.push(item('forward', tr(inp, 'forward'), 'warn', tr(inp, 'delayed'),
+        tr(inp, 'forwardBlocked30')));
     else {
       const pend = (ch?.gpt?.pending ?? 0) + (ch?.muse?.pending ?? 0);
       const ack = (ch?.gpt?.ackPending ?? 0) + (ch?.muse?.ackPending ?? 0);
       out.push(pend + ack > 0
-        ? item('forward', 'PM 转发', 'run', '执行中',
-            '转发处理中 · 待消费 ' + pend + ' · 未 ACK ' + ack)
-        : item('forward', 'PM 转发', 'ok', '正常', '待消费 0 · 未 ACK 0'));
+        ? item('forward', tr(inp, 'forward'), 'run', tr(inp, 'running'),
+            tr(inp, 'forwardBusy', {pend, ack}))
+        : item('forward', tr(inp, 'forward'), 'ok', tr(inp, 'normal'), tr(inp, 'forwardIdle')));
     }
   }
   // 03 PM nudge: backend read-only projection only.
@@ -123,10 +122,10 @@ export function deriveStatuses(inp: StatusInput): StatusItem[] {
     const n = inp.nudge?.value;
     // F03: no real observation time = uninitialized, grey unknown.
     if (!fresh(inp.nudge, inp.stale) || !n || n.updatedAtMs == null)
-      out.push(grey('nudge', 'PM 催办', '催办状态未初始化/不可得'));
+      out.push(grey('nudge', tr(inp, 'nudge'), tr(inp, 'nudgeUninit'), inp.locale));
     else if (n.enabled === false)
-      out.push(item('nudge', 'PM 催办', 'unknown', '未启用',
-        '催办未启用，不判故障'));
+      out.push(item('nudge', tr(inp, 'nudge'), 'unknown', tr(inp, 'notEnabled'),
+        tr(inp, 'nudgeDisabled')));
     else {
       // F01: a failure/unknown outcome is current only when it is
       // the latest projection event (stage failed/unknown, or the
@@ -139,57 +138,52 @@ export function deriveStatuses(inp: StatusInput): StatusItem[] {
           (n.lastOutcomeAtMs == null ||
             n.updatedAtMs <= n.lastOutcomeAtMs));
       const consec = n.consecutiveFailures == null
-        ? '连续失败不可得' : '连续失败 ' + n.consecutiveFailures + ' 次';
+        ? tr(inp, 'consecNa') : tr(inp, 'consecN', {n: n.consecutiveFailures});
       if (outcomeCurrent && n.lastOutcome === 'unknown')
-        out.push(item('nudge', 'PM 催办', 'warn', '延迟',
-          '最近催办结果未知，等待对账 · ' + consec + ' · ' +
-          (n.lastReason ?? '原因不可得')));
+        out.push(item('nudge', tr(inp, 'nudge'), 'warn', tr(inp, 'delayed'),
+          tr(inp, 'nudgeUnknown', {consec, reason: n.lastReason ?? tr(inp, 'reasonNa')})));
       else if (outcomeCurrent &&
           (n.lastOutcome === 'failed' || n.lastOutcome === 'recoverable'))
-        out.push(item('nudge', 'PM 催办',
+        out.push(item('nudge', tr(inp, 'nudge'),
           'warn',
-          '延迟',
-          '最近催办未送达 · ' + consec + ' · ' +
-          (n.lastReason ?? '原因不可得')));
+          tr(inp, 'delayed'),
+          tr(inp, 'nudgeFailed', {consec, reason: n.lastReason ?? tr(inp, 'reasonNa')})));
       else if (n.stage === 'waiting' || n.stage === 'sent')
-        out.push(item('nudge', 'PM 催办', 'run', '执行中',
-          '等待 ' + dirName(n.awaiting ?? '') + ' 回复' +
-          (n.idleSinceMs ? ' · 空闲 ' +
-            Math.max(0, Math.round((inp.now - n.idleSinceMs) / 1000)) + ' 秒' : '')));
-      else out.push(item('nudge', 'PM 催办', 'ok', '待命',
-        n.stopReason === 'legal_reply' ? '已收到合法回复，停催'
-          : '无等待对象'));
+        out.push(item('nudge', tr(inp, 'nudge'), 'run', tr(inp, 'running'),
+          tr(inp, 'nudgeWaiting', {name: dirName(n.awaiting ?? ''), idle: n.idleSinceMs ? tr(inp, 'idleSec', {n: Math.max(0, Math.round((inp.now - n.idleSinceMs) / 1000))}) : ''})));
+      else out.push(item('nudge', tr(inp, 'nudge'), 'ok', tr(inp, 'standby'),
+        n.stopReason === 'legal_reply' ? tr(inp, 'nudgeLegal')
+          : tr(inp, 'nudgeNone')));
     }
   }
   // 04 Heartbeat.
   {
     const hb = inp.heartbeat?.value;
     if (!fresh(inp.heartbeat, inp.stale) || !hb)
-      out.push(grey('heartbeat', '心跳', '样本过期/不可得'));
+      out.push(grey('heartbeat', tr(inp, 'heartbeat'), tr(inp, 'hbSampleStale'), inp.locale));
     else if (!hb.running)
-      out.push(item('heartbeat', '心跳', 'bad', '阻塞', '心跳未运行'));
+      out.push(item('heartbeat', tr(inp, 'heartbeat'), 'bad', tr(inp, 'blocked'), tr(inp, 'hbNotRunning')));
     else if (heartbeatCountdown(inp.heartbeat, inp.now).overdue)
-      out.push(item('heartbeat', '心跳', 'warn', '延迟',
-        '最近 Tick ' + Math.round((hb.lastTickAgoMs ?? 0) / 1000) + ' 秒前 · 周期 ' +
-        hb.periodSecs + ' 秒'));
-    else out.push(item('heartbeat', '心跳', 'ok', '正常',
-      '序列 ' + hb.sequence + ' · 周期 ' + hb.periodSecs + ' 秒'));
+      out.push(item('heartbeat', tr(inp, 'heartbeat'), 'warn', tr(inp, 'delayed'),
+        tr(inp, 'hbOverdue', {n: Math.round((hb.lastTickAgoMs ?? 0) / 1000), period: hb.periodSecs})));
+    else out.push(item('heartbeat', tr(inp, 'heartbeat'), 'ok', tr(inp, 'normal'),
+      tr(inp, 'hbOk', {seq: hb.sequence, period: hb.periodSecs})));
   }
   // 05 Message channel: connectivity only, not queue progress.
   {
     const ch = inp.channel?.value;
     if (!fresh(inp.channel, inp.stale) || !ch)
-      out.push(grey('channel', '消息通道', '样本过期/不可得，保留最后采样'));
+      out.push(grey('channel', tr(inp, 'channel'), tr(inp, 'sampleStale'), inp.locale));
     else {
       const down = (['gpt', 'muse'] as const)
         .filter(t => ch[t]?.channelOk === false);
       const unknown = (['gpt', 'muse'] as const)
         .filter(t => ch[t]?.channelOk == null);
-      if (down.length) out.push(item('channel', '消息通道', 'bad', '阻塞',
-        down.map(dirName).join('/') + ' 方向通道不可用'));
+      if (down.length) out.push(item('channel', tr(inp, 'channel'), 'bad', tr(inp, 'blocked'),
+        tr(inp, 'channelDown', {dirs: down.map(dirName).join('/')})));
       else if (unknown.length)
-        out.push(grey('channel', '消息通道', '通道可用性不可确认'));
-      else out.push(item('channel', '消息通道', 'ok', '正常', '双向连接可用'));
+        out.push(grey('channel', tr(inp, 'channel'), tr(inp, 'channelUnknown'), inp.locale));
+      else out.push(item('channel', tr(inp, 'channel'), 'ok', tr(inp, 'normal'), tr(inp, 'channelOk')));
     }
   }
   // 06/07 Agents.
@@ -200,54 +194,51 @@ export function deriveStatuses(inp: StatusInput): StatusItem[] {
   {
     const s = inp.shell?.value;
     if (!fresh(inp.shell, inp.stale) || !s)
-      out.push(grey('shell', 'Shell 执行', '执行器样本不可得'));
+      out.push(grey('shell', tr(inp, 'shell'), tr(inp, 'shellNa'), inp.locale));
     else {
       const tools = s.tools ?? [];
       const avail = tools.filter(t => t.available).length;
       const running = s.running ?? s.inFlight ?? 0;
       if (tools.length && avail === 0)
-        out.push(item('shell', 'Shell 执行', 'bad', '阻塞', '无可用工具'));
+        out.push(item('shell', tr(inp, 'shell'), 'bad', tr(inp, 'blocked'), tr(inp, 'shellNoTools')));
       else if (running > 0)
-        out.push(item('shell', 'Shell 执行', 'run', '执行中',
-          '运行中 ' + running + ' · 工具可用 ' + avail + '/' + tools.length));
-      else out.push(item('shell', 'Shell 执行', 'ok', '待命',
-        '工具可用 ' + avail + '/' + tools.length +
-        (s.latest?.status ? ' · 最近 ' + s.latest.status : '')));
+        out.push(item('shell', tr(inp, 'shell'), 'run', tr(inp, 'running'),
+          tr(inp, 'shellRunning', {n: running, avail, total: tools.length})));
+      else out.push(item('shell', tr(inp, 'shell'), 'ok', tr(inp, 'standby'),
+        tr(inp, 'shellStandby', {avail, total: tools.length, latest: s.latest?.status ? tr(inp, 'shellLatest', {status: s.latest.status}) : ''})));
     }
   }
   // 09 Task management: snapshot task projection availability.
   {
     const m = inp.taskMetrics;
     if (inp.stale || !m)
-      out.push(grey('tasks', '任务管理', '任务数据过期/不可得'));
+      out.push(grey('tasks', tr(inp, 'tasks'), tr(inp, 'tasksStale'), inp.locale));
     else out.push(m.inProgress > 0
-      ? item('tasks', '任务管理', 'run', '执行中',
-          '进行中 ' + m.inProgress + ' · 待办 ' + m.pending +
-          ' · 完成 ' + m.completed)
-      : item('tasks', '任务管理', 'ok', '待命',
-          '无进行中任务 · 待办 ' + m.pending + ' · 完成 ' + m.completed));
+      ? item('tasks', tr(inp, 'tasks'), 'run', tr(inp, 'running'),
+          tr(inp, 'tasksRunning', {ip: m.inProgress, pend: m.pending, done: m.completed}))
+      : item('tasks', tr(inp, 'tasks'), 'ok', tr(inp, 'standby'),
+          tr(inp, 'tasksStandby', {pend: m.pending, done: m.completed})));
   }
   // 10 Exception recovery: unclosed set from backend projection.
   {
     const r = inp.recovery?.value;
     if (!fresh(inp.recovery, inp.stale) || !r)
-      out.push(grey('recovery', '异常恢复', '恢复状态未知'));
+      out.push(grey('recovery', tr(inp, 'recovery'), tr(inp, 'recoveryUnknown'), inp.locale));
     else if ((r.unclosed?.length ?? 0) > 0)
       out.push(r.recovering === true
-        ? item('recovery', '异常恢复', 'run', '执行中',
-            '恢复执行中 · 未闭环 ' + r.unclosed!.length + ' 项')
-        : item('recovery', '异常恢复', 'warn', '延迟',
-            '异常状态待确认 · 未闭环 ' + r.unclosed!.length + ' 项'));
-    else out.push(item('recovery', '异常恢复', 'ok', '正常',
+        ? item('recovery', tr(inp, 'recovery'), 'run', tr(inp, 'running'),
+            tr(inp, 'recoveryRunning', {n: r.unclosed!.length}))
+        : item('recovery', tr(inp, 'recovery'), 'warn', tr(inp, 'delayed'),
+            tr(inp, 'recoveryDelayed', {n: r.unclosed!.length})));
+    else out.push(item('recovery', tr(inp, 'recovery'), 'ok', tr(inp, 'normal'),
       // Alert removal is not always recovery: only genuine
       // recovery evidence is worded as 最近恢复; parking/clearing
       // is disposition, never recovery success.
       r.lastClearedKind === 'recovered' && r.lastRecoveredKey
-        ? '无未闭环异常 · 最近恢复 ' + r.lastRecoveredKey
+        ? tr(inp, 'recoveryOkRecent', {key: r.lastRecoveredKey})
         : r.lastClearedKey
-          ? '无未闭环异常 · 最近处置 ' + r.lastClearedKey +
-            '（非恢复成功）'
-          : '无未闭环异常'));
+          ? tr(inp, 'recoveryOkDisposed', {key: r.lastClearedKey})
+          : tr(inp, 'recoveryOk')));
   }
   return out;
 }

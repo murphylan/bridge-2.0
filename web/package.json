@@ -5,18 +5,19 @@
     "dev": "next dev -H 127.0.0.1",
     "build": "next build",
     "start": "next start -H 127.0.0.1",
-    "test": "node lib/alarm.test.ts && node lib/readfail.test.ts && node lib/status.test.ts"
+    "test": "node lib/alarm.test.ts && node lib/readfail.test.ts && node lib/status.test.ts && node lib/i18n.test.ts"
   },
   "dependencies": {
+    "@radix-ui/themes": "^3.2.1",
     "next": "15.5.31",
+    "next-intl": "^4.17.5",
     "react": "19.1.10",
     "react-dom": "19.1.10",
-    "zustand": "5.0.8",
-    "@radix-ui/themes": "^3.2.1"
+    "zustand": "5.0.8"
   },
   "devDependencies": {
-    "typescript": "5.9.2",
+    "@types/node": "24.3.0",
     "@types/react": "19.1.13",
-    "@types/node": "24.3.0"
+    "typescript": "5.9.2"
   }
 }

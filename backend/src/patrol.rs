@@ -184,6 +184,8 @@ struct Pending {
     at_ms: u64,
     after: Cursor,
     unknown: bool,
+    #[serde(default)]
+    retried: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Checkpoint {
@@ -563,13 +565,40 @@ impl Patrol {
             // A parked production intent is not retried on every tick.
             // No AX conversation identifier is invented for GPT.
             if p.unknown {
-                if !self.local_pending[idx] {
-                    if ch.find_publish(&p.stream, &p.target, &p.id, &p.body).await.is_some() {
+                if ch.find_publish(&p.stream, &p.target, &p.id, &p.body).await.is_some() {
+                    outcome.confirmed = self.commit_pending(agent);
+                    return outcome;
+                }
+                let stream = ch.publish_stream().await;
+                let Some(stream) = stream else { return outcome; }; // NATS down: retain
+                let same_session = session.map_or(p.after.session.is_none(),
+                    |id| p.after.session.as_deref() == Some(id));
+                let expired = now_ms().checked_sub(p.at_ms)
+                    .is_some_and(|age| age >= stream.duplicate_window_ms);
+                if !p.retried && expired && same_session
+                    && p.stream.same_generation(&stream) {
+                    // Persist retry mark before the one recovery publish.
+                    let mut cp2 = self.states[idx].as_ref().unwrap().clone();
+                    if let Some(pp) = &mut cp2.pending { pp.retried = true; }
+                    if !self.save(agent, cp2) { return outcome; }
+                    if let Some(ack) = Self::publish_intent(agent, &p, ch).await {
+                        if !ack.duplicate { outcome.published += 1; }
                         outcome.confirmed = self.commit_pending(agent);
-                        return outcome;
                     }
-                    Self::diagnostic(agent, "capture_unknown", "pending_unknown");
-                    self.local_pending[idx] = true; // report once per process
+                    return outcome;
+                }
+                { // archive immediately; recovery below, B/C not blocked
+                    // Archive exception credential, then advance cursor.
+                    let path = self.data_dir.join(format!(
+                        "patrol-{}-exception-{}.json", agent.subject(), p.id));
+                    let body = serde_json::json!({"pending": p,
+                        "reason": "pending_unknown_unconfirmed"}).to_string();
+                    let tmp = path.with_extension("tmp");
+                    if std::fs::write(&tmp, body).is_ok()
+                        && std::fs::rename(&tmp, &path).is_ok() {
+                        Self::diagnostic(agent, "capture_unknown", "pending_archived");
+                        self.commit_pending(agent);
+                    }
                 }
                 return outcome;
             }
@@ -623,6 +652,39 @@ impl Patrol {
                     return outcome;
                 }
                 self.remote_unverified[idx] = false;
+        // Archived exception recovery: one bounded attempt per tick.
+        if let Ok(entries) = std::fs::read_dir(&self.data_dir) {
+            let prefix = format!("patrol-{}-exception-", agent.subject());
+            let mut files: Vec<_> = entries.flatten().filter(|e| { let n=e.file_name().to_string_lossy().to_string(); n.starts_with(&prefix) && n.ends_with(".json") }).collect();
+            files.sort_by_key(|e| e.file_name());
+            if !files.is_empty() {
+                let start = ((now_ms() / 5000) as usize) % files.len();
+                files.rotate_left(start);
+                files.truncate(3); // bounded budget, rotating start
+            }
+            for e in files {
+                let name = e.file_name().to_string_lossy().to_string();
+                if !name.starts_with(&prefix) || !name.ends_with(".json") { continue; }
+                let Ok(text) = std::fs::read_to_string(e.path()) else { continue };
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+                let Ok(p) = serde_json::from_value::<Pending>(v["pending"].clone()) else { continue };
+                if ch.find_publish(&p.stream, &p.target, &p.id, &p.body).await.is_some() {
+                    let _ = std::fs::remove_file(e.path()); continue;
+                }
+                let same_session = session.map_or(p.after.session.is_none(),
+                    |id| p.after.session.as_deref() == Some(id));
+                if let Some(stream) = ch.publish_stream().await {
+                    let expired = now_ms().checked_sub(p.at_ms)
+                        .is_some_and(|age| age >= stream.duplicate_window_ms);
+                    if expired && same_session && p.stream.same_generation(&stream) {
+                        if let Some(ack) = Self::publish_intent(agent, &p, ch).await {
+                            if !ack.duplicate { outcome.published += 1; }
+                            let _ = std::fs::remove_file(e.path());
+                        }
+                    }
+                } // each archived gets a chance; A failure skips to B/C
+            }
+        }
                 if !reported_gap && !gap_pending && self.gap_alert[idx] {
                     crate::telemetry::record("capture_aligned", agent.subject(), Some(agent.other().subject()), None, None);
                     self.gap_alert[idx] = false;
@@ -636,7 +698,7 @@ impl Patrol {
             crate::telemetry::record("discovered", agent.subject(), Some(agent.other().subject()), Some(&candidate.id), None);
             let p = Pending {
                 id: candidate.id, body: candidate.body, target: agent.other().subject().into(),
-                stream: identity, at_ms: now_ms(), after: candidate.after, unknown: false,
+                stream: identity, at_ms: now_ms(), after: candidate.after, unknown: false, retried: false,
             };
             if !self.save(agent, Checkpoint { pending: Some(p.clone()), ..cp }) { return outcome; }
             self.local_pending[idx] = true;
@@ -885,7 +947,7 @@ mod tests {
     fn make_pending(cursor: &Cursor, candidate: Candidate, stream: PublishStream, at_ms: u64) -> Checkpoint {
         Checkpoint { version: CHECKPOINT_VERSION, source: "muse".into(), cursor: cursor.clone(),
             pending: Some(Pending { id: candidate.id, body: candidate.body, target: "gpt".into(),
-                stream, at_ms, after: candidate.after, unknown: false }) }
+                stream, at_ms, after: candidate.after, unknown: false, retried: false }) }
     }
 
     #[test]

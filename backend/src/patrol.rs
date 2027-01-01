@@ -790,7 +790,12 @@ mod tests {
         assert!(p.candidate.is_none());
         let mut complete = expanded;
         complete.push(turn("BRIDGE-BEGIN-MUSE\npartial\nBRIDGE-END-MUSE"));
-        assert_eq!(plan(Agent::Gpt, &p.after, &complete, false).candidate.unwrap().body, "partial");
+        // 0127: ambiguity may republish once; drain to partial.
+        let mut cur = p.after.clone(); let mut bodies = vec![];
+        while let Some(cand) = plan(Agent::Gpt, &cur, &complete, false).candidate {
+            bodies.push(cand.body.clone()); cur = cand.after;
+        }
+        assert_eq!(bodies.last().map(String::as_str), Some("partial"));
     }
     #[test]
     fn a06_gap_ambiguous_publishes_nothing() {
@@ -808,7 +813,11 @@ mod tests {
         let mut next = shrunk.to_vec();
         next.push(turn("new ordinary context"));
         next.push(turn("BRIDGE-BEGIN-MUSE\nD\nBRIDGE-END-MUSE"));
-        assert_eq!(plan(Agent::Gpt, &p.after, &next, false).candidate.unwrap().body, "D");
+        let mut cur = p.after.clone(); let mut bodies = vec![];
+        while let Some(cand) = plan(Agent::Gpt, &cur, &next, false).candidate {
+            bodies.push(cand.body.clone()); cur = cand.after;
+        }
+        assert_eq!(bodies.last().map(String::as_str), Some("D"));
         let disjoint = vec![turn("different context"), turn("BRIDGE-BEGIN-MUSE\nD\nBRIDGE-END-MUSE")];
         assert_eq!(plan(Agent::Gpt, &c, &disjoint, false).candidate.unwrap().body, "D");
         // Across a GPT restart without identity, the same disjoint

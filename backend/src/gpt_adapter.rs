@@ -929,10 +929,11 @@ impl GptAdapter {
                 let echo = receipt["sent"].as_bool() == Some(true)
                     && receipt["echo_confirmed"].as_bool() == Some(true);
                 // R01: trusted only sent+echo+strong -> 0 reads.
-                let reread = !(echo && strong)
+                // Reread confirm requires valid session binding.
+                let reread = !(echo && strong) && bound.is_some()
                     && self.reread_confirmed(before, body, bound.as_ref());
                 let outcome = classify(echo, strong, reread,
-                    if reread && !echo { "reread".into() } else { proof });
+                    if reread { "reread".into() } else { proof });
                 // 0115 runtime proof recovery: weak/no-echo receipt
                 // Unknown with a valid sender proof file and no
                 // reread confirmation -> Recoverable in-process,
@@ -1207,7 +1208,13 @@ mod tests {
             let ad = GptAdapter { ax_bin: ax.clone(), sender_bin: sender.clone(),
                 bundle_id: "com.example.app".into(), test_submissions: None };
             let before = vec![Turn{role:"assistant".into(),text:"ready".into()}];
-            let out = ad.send_recover_proof("msg", &before, "gpt:126", None, None);
+            let proof = RecoverProof { session: "s".into(), message_id: "gpt:126".into(),
+                fingerprint: body_fingerprint("msg"), reason: String::new(),
+                stage: "readback".into(), body: Some("msg".into()), pre_submit_users: vec![] };
+            let pf = dir.join(format!("b126-{tag}-{}.proof", std::process::id()));
+            std::fs::write(&pf, serde_json::json!({"wrote":true,"stage":"readback","readback":true,"session":"s","message_id":"gpt:126","fingerprint":body_fingerprint("msg"),"body":"msg","pre_submit_users":[]}).to_string()).unwrap();
+            let out = ad.send_recover_proof("msg", &before, "gpt:126", Some(&proof), Some(&pf));
+            let _ = std::fs::remove_file(&pf);
             let reads = std::fs::read_to_string(&cnt).map(|s| s.lines().count()).unwrap_or(0);
             for f in [&sender,&ax,&cnt] { let _ = std::fs::remove_file(f); }
             (out, reads)
@@ -1216,6 +1223,7 @@ mod tests {
         assert_eq!(run("strong", strong, "s"), (SendOutcome::Delivered("full_history".into()), 0));
         let weak = r#"{"sent":true,"echo_confirmed":false,"ledger_echo_proof":"weak"}"#;
         assert_eq!(run("weak", weak, "s"), (SendOutcome::Delivered("reread".into()), 1));
+        assert_ne!(run("wrong", weak, "other").0, SendOutcome::Delivered("reread".into()));
         // Wrong session: proof-bound reread must not confirm.
         let proof = RecoverProof { session: "s".into(), message_id: "gpt:126".into(),
             fingerprint: body_fingerprint("msg"), reason: String::new(),

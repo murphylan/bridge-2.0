@@ -1,3 +1,4 @@
+import {translate} from './messages.ts';
 // 0116 §19: GPT read-failure metrics, web-only pure helpers.
 // Values come from communication.value.counts.gpt in one snapshot;
 // the page never derives counts from events, exit codes or deltas.
@@ -22,15 +23,15 @@ export function newestFirst<T extends ReadFailEvent>(events:readonly T[]):T[]{
 }
 // Sample-state aware note. off/unavailable are NOT stale and never
 // imply recovery; stale is last-sample only.
-export function readStateNote(lastReadState:unknown,stale:boolean,sampleState?:unknown):string{
- if(sampleState==='off')return'通信样本已关闭（off），当前读取状态不可得';
- if(sampleState==='unavailable')return'通信样本不可得（unavailable），当前读取状态不可得';
- if(stale||(sampleState!==undefined&&sampleState!=='fresh'))return'过期（最后采样）';
- if(lastReadState==='busy')return'Busy（计数保持）';
- if(lastReadState==='unknown')return'当前未知（保留上次计数）';
- if(lastReadState==='failure')return'当前读取失败';
- if(lastReadState==='ok')return'当前读取正常';
- return'当前读取状态不可得';
+export function readStateNote(lastReadState:unknown,stale:boolean,sampleState?:unknown,locale?:string):string{
+ if(sampleState==='off')return translate(locale,'readfail.off');
+ if(sampleState==='unavailable')return translate(locale,'readfail.unavailable');
+ if(stale||(sampleState!==undefined&&sampleState!=='fresh'))return translate(locale,'readfail.stale');
+ if(lastReadState==='busy')return translate(locale,'readfail.busy');
+ if(lastReadState==='unknown')return translate(locale,'readfail.unknown');
+ if(lastReadState==='failure')return translate(locale,'readfail.failure');
+ if(lastReadState==='ok')return translate(locale,'readfail.ok');
+ return translate(locale,'readfail.na');
 }
 // "当前已恢复" ONLY when the communication sample is fresh, the last
 // read state is ok and the consecutive count is exactly 0. Busy,
@@ -38,14 +39,14 @@ export function readStateNote(lastReadState:unknown,stale:boolean,sampleState?:u
 export function isRecovered(sampleState:unknown,stale:boolean,lastReadState:unknown,consec:number|null):boolean{
  return sampleState==='fresh'&&!stale&&lastReadState==='ok'&&consec===0;
 }
-export function recoveryNote(sampleState:unknown,stale:boolean,lastReadState:unknown,consec:number|null):string{
- if(isRecovered(sampleState,stale,lastReadState,consec))return'当前已恢复';
- if(sampleState==='off')return'样本已关闭（off），不代表当前已恢复';
- if(sampleState==='unavailable')return'样本不可得（unavailable），不代表当前已恢复';
- if(stale||sampleState!=='fresh')return'过期（最后采样），不代表当前已恢复';
- if(lastReadState==='busy')return'Busy（计数保持），不代表当前已恢复';
- if(lastReadState==='unknown')return'当前未知（保留上次计数），不代表当前已恢复';
- if(lastReadState==='failure')return'当前读取失败，尚未恢复';
- if(lastReadState==='ok')return consec==null?'当前读取正常，连续计数不可得':'当前读取正常，连续计数尚未归零';
- return'当前读取状态不可得，不代表当前已恢复';
+export function recoveryNote(sampleState:unknown,stale:boolean,lastReadState:unknown,consec:number|null,locale?:string):string{
+ if(isRecovered(sampleState,stale,lastReadState,consec))return translate(locale,'readfail.recovered');
+ if(sampleState==='off')return translate(locale,'readfail.recOff');
+ if(sampleState==='unavailable')return translate(locale,'readfail.recUnavailable');
+ if(stale||sampleState!=='fresh')return translate(locale,'readfail.recStale');
+ if(lastReadState==='busy')return translate(locale,'readfail.recBusy');
+ if(lastReadState==='unknown')return translate(locale,'readfail.recUnknown');
+ if(lastReadState==='failure')return translate(locale,'readfail.recFailure');
+ if(lastReadState==='ok')return consec==null?translate(locale,'readfail.recOkNoCount'):translate(locale,'readfail.recOkNotZero');
+ return translate(locale,'readfail.recNa');
 }

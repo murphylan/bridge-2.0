@@ -460,3 +460,42 @@ async fn w01_snapshot_query_contract() {
         serde_json::from_str(body.split_once("\r\n\r\n").unwrap().1).unwrap();
     assert!(doc["paths"]["/api/v1/factory/snapshot"]["get"]["responses"].get("200").is_some());
 }
+
+#[tokio::test]
+async fn t08_project_repository_patch() {
+    let dir = tmp("t08");
+    let f = Factory::open(&dir).await.unwrap();
+    let before = f.add_project(proj("bridge-2", "/tmp")).await.unwrap();
+    // legal completion, identity unchanged
+    let p = f
+        .patch_project_repository("bridge-2", Some("murphylan/bridge-2.0".into()))
+        .await
+        .unwrap();
+    assert_eq!(p.repository.as_deref(), Some("murphylan/bridge-2.0"));
+    assert_eq!((p.id, p.name, p.root, p.created_at), (before.id, before.name, before.root, before.created_at));
+    // idempotent same value
+    assert!(f.patch_project_repository("bridge-2", Some("murphylan/bridge-2.0".into())).await.is_ok());
+    // different value conflicts, no overwrite
+    assert!(matches!(
+        f.patch_project_repository("bridge-2", Some("other/repo".into())).await,
+        Err(FactoryError::Conflict { .. })
+    ));
+    assert_eq!(f.project("bridge-2").await.unwrap().repository.as_deref(), Some("murphylan/bridge-2.0"));
+    // invalid / null / empty / URL / SSH rejected
+    for bad in [None, Some("".into()), Some("  ".into()), Some("https://github.com/a/b".into()), Some("git@github.com:a/b".into()), Some("a".into()), Some("a/b/c".into()), Some("murphylan/bridge-2.0.git".into()), Some("murphylan-/bridge-2.0".into())] {
+        assert!(matches!(f.patch_project_repository("bridge-2", bad).await, Err(FactoryError::Invalid(_))));
+    }
+    assert_eq!(f.project("bridge-2").await.unwrap().repository.as_deref(), Some("murphylan/bridge-2.0"));
+    // missing project
+    assert!(matches!(
+        f.patch_project_repository("missing", Some("a/b".into())).await,
+        Err(FactoryError::NotFound(_))
+    ));
+    // HTTP mapping + auth preserved
+    let port = serve(Some(f), Some("secret".into())).await;
+    assert_eq!(http(port, "PATCH", "/api/v1/projects/bridge-2", None, Some("{\"repository\":\"murphylan/bridge-2.0\"}")).await.0, 401);
+    assert_eq!(http(port, "PATCH", "/api/v1/projects/bridge-2", Some("secret"), Some("{\"repository\":\"murphylan/bridge-2.0\"}")).await.0, 200);
+    assert_eq!(http(port, "PATCH", "/api/v1/projects/bridge-2", Some("secret"), Some("{\"repository\":\"other/repo\"}")).await.0, 409);
+    assert_eq!(http(port, "PATCH", "/api/v1/projects/bridge-2", Some("secret"), Some("{\"repository\":null}")).await.0, 400);
+    assert_eq!(http(port, "PATCH", "/api/v1/projects/missing", Some("secret"), Some("{\"repository\":\"a/b\"}")).await.0, 404);
+}

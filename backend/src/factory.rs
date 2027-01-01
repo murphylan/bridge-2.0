@@ -133,6 +133,34 @@ pub struct ProjectCreate {
     #[serde(default)]
     pub repository: Option<String>,
 }
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProjectPatch {
+    pub repository: Option<String>,
+}
+fn check_repository(v: &str) -> Result<(), FactoryError> {
+    let mut parts = v.split('/');
+    let (owner, repo) = match (parts.next(), parts.next(), parts.next()) {
+        (Some(o), Some(r), None) => (o, r),
+        _ => return Err(FactoryError::Invalid("repository must be owner/repo".into())),
+    };
+    let owner_ok = !owner.is_empty()
+        && owner.len() <= 39
+        && owner.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && !owner.ends_with('-')
+        && owner.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    let repo_ok = !repo.is_empty()
+        && repo.len() <= 100
+        && repo != "."
+        && repo != ".."
+        && !repo.ends_with(".git")
+        && repo.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if owner_ok && repo_ok {
+        Ok(())
+    } else {
+        Err(FactoryError::Invalid("repository must be owner/repo".into()))
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskCheck {
@@ -551,6 +579,35 @@ impl Factory {
         }
         tx.commit().await.map_err(db_err)?;
         self.project(&input.id).await
+    }
+    pub async fn patch_project_repository(
+        &self,
+        id: &str,
+        repository: Option<String>,
+    ) -> Result<Project, FactoryError> {
+        check_id(id)?;
+        let repository = repository
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| FactoryError::Invalid("repository empty".into()))?;
+        check_repository(&repository)?;
+        let r = sqlx::query(
+            "UPDATE projects SET repository=? WHERE id=? AND (repository IS NULL OR repository=?)",
+        )
+        .bind(&repository)
+        .bind(id)
+        .bind(&repository)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        if r.rows_affected() == 0 {
+            let current = self.project(id).await?;
+            return Err(FactoryError::Conflict {
+                detail: format!("project {id} repository already set: {:?}", current.repository),
+                current_revision: None,
+                conflicting_id: Some(id.into()),
+            });
+        }
+        self.project(id).await
     }
     pub async fn project(&self, id: &str) -> Result<Project, FactoryError> {
         let r = sqlx::query("SELECT id,name,root,repository,created_at FROM projects WHERE id=?")

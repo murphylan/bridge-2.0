@@ -32,6 +32,7 @@ pub struct ApiState {
 #[openapi(
     paths(
         create_project,
+        patch_project,
         list_projects,
         create_tasks,
         list_tasks,
@@ -50,6 +51,7 @@ pub struct ApiState {
         Problem,
         Project,
         ProjectCreate,
+        ProjectPatch,
         Task,
         TaskDetail,
         TaskCheck,
@@ -286,6 +288,21 @@ async fn create_project(
     };
     match f.add_project(body).await {
         Ok(p) => (StatusCode::CREATED, Json(p)).into_response(),
+        Err(e) => map_err(e),
+    }
+}
+#[utoipa::path(patch, path="/api/v1/projects/{id}", params(("id"=String,Path)), request_body=ProjectPatch, responses((status=200, body=Project),(status=400, body=Problem),(status=401, body=Problem),(status=404, body=Problem),(status=409, body=Problem),(status=413, body=Problem),(status=503, body=Problem)))]
+async fn patch_project(
+    State(st): State<ApiState>,
+    Path(id): Path<String>,
+    ApiJson(body): ApiJson<ProjectPatch>,
+) -> Response {
+    let f = match factory(&st) {
+        Ok(f) => f,
+        Err(r) => return r,
+    };
+    match f.patch_project_repository(&id, body.repository).await {
+        Ok(p) => Json(p).into_response(),
         Err(e) => map_err(e),
     }
 }
@@ -639,6 +656,7 @@ async fn factory_snapshot(
 pub fn router(state: ApiState) -> Router {
     Router::new()
         .route("/api/v1/projects", post(create_project).get(list_projects))
+        .route("/api/v1/projects/{id}", patch(patch_project))
         .route("/api/v1/tasks", post(create_tasks).get(list_tasks))
         .route("/api/v1/tasks/{id}", get(get_task).patch(patch_task))
         .route("/api/v1/tasks/{id}/checks", patch(patch_checks))

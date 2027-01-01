@@ -560,6 +560,30 @@ impl Patrol {
             }
         }
 
+        // Archived exception recovery: one bounded attempt per tick.
+        if let Ok(entries) = std::fs::read_dir(&self.data_dir) {
+            let prefix = format!("patrol-{}-exception-", agent.subject());
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if !name.starts_with(&prefix) || !name.ends_with(".json") { continue; }
+                let Ok(text) = std::fs::read_to_string(e.path()) else { continue };
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+                let Ok(p) = serde_json::from_value::<Pending>(v["pending"].clone()) else { continue };
+                if ch.find_publish(&p.stream, &p.target, &p.id, &p.body).await.is_some() {
+                    let _ = std::fs::remove_file(e.path()); break;
+                }
+                if let Some(stream) = ch.publish_stream().await {
+                    let expired = now_ms().checked_sub(p.at_ms)
+                        .is_some_and(|age| age >= stream.duplicate_window_ms);
+                    if expired && p.stream.same_generation(&stream)
+                        && Self::publish_intent(agent, &p, ch).await.is_some() {
+                        outcome.published += 1;
+                        let _ = std::fs::remove_file(e.path());
+                    }
+                }
+                break; // one per tick, never blocks B/C
+            }
+        }
         let cp = self.states[idx].as_ref().expect("loaded").clone();
         if let Some(p) = cp.pending {
             // A parked production intent is not retried on every tick.
@@ -587,7 +611,7 @@ impl Patrol {
                     }
                     return outcome;
                 }
-                if p.retried || !same_session || !p.stream.same_generation(&stream) {
+                { // archive immediately; recovery below, B/C not blocked
                     // Archive exception credential, then advance cursor.
                     let path = self.data_dir.join(format!(
                         "patrol-{}-exception-{}.json", agent.subject(), p.id));

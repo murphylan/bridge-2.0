@@ -388,7 +388,7 @@ function RecentCommunications({open,onMessage,onTask}:{open:()=>void;onMessage:(
  const rows=[...new Map((recent??[]).map(r=>[r.id,r])).values()].sort((a,b)=>b.atMs-a.atMs).filter(r=>filter==='all'||filter==='exception'&&exception(r)||filter==='gpt-muse'&&r.kind!=='nudge'&&r.target==='muse'||filter==='muse-gpt'&&r.kind!=='nudge'&&r.target==='gpt').slice(0,4);
  return <section className="panel log"><h2><Icon name="chat"/>{t('recent.title')}<div className="tabs" aria-label={t('recent.filterAria')}>{([{id:'all',label:t('recent.all')},{id:'gpt-muse',label:'GPT → Muse'},{id:'muse-gpt',label:'Muse → GPT'},{id:'exception',label:t('recent.exception')}] as const).map(f=><button className={filter===f.id?'active':''} key={f.id} aria-pressed={filter===f.id} onClick={()=>setFilter(f.id)}>{f.label}</button>)}</div>{stale&&<small className="a">{t('common.stale')}</small>}<button className="more" onClick={open}>{t('recent.allRecords')}</button></h2><div className="entry head"><span>{t('recent.colTime')}</span><span>{t('recent.colDirection')}</span><span>{t('recent.colSummary')}</span><span>{t('recent.colTask')}</span><span>{t('recent.colState')}</span><span/></div><div className="message-rows">{rows.map(r=><button key={r.id} className="entry" onClick={()=>onMessage(r.id)}><span className="muted">{new Date(r.atMs).toLocaleTimeString(locale,{hour12:false})}</span><MessageDirection row={r}/>{(()=>{const t=r.taskId?taskItems?.find(x=>x.id===r.taskId):undefined;const label=t?t.id.replace('BRIDGE-2-','')+(t.prNumber?' · PR'+t.prNumber:''):'—';return <><span title={r.preview.replace(/^\[taskId=[^\]]+\]\s*/,'')}>{r.preview.replace(/^\[taskId=[^\]]+\]\s*/,'')||'—'}</span><span className="muted" onClick={t?(e)=>{e.stopPropagation();onTask(t.id);}:undefined}>{label}</span></>;})()}<MessageStatus row={r}/><span className="arrow">›</span></button>)}{!rows.length&&<div className="empty-row muted">{recent?t('recent.emptyFiltered'):t('recent.emptyNoData')}</div>}</div></section>
 }
-const sceneName=(t:T,id:SceneId)=>id==='channel'?'Message Channel':id==='heartbeat'?'Heartbeat':t('scene.'+(id==='gpt'?'gptRole':id==='muse'?'museRole':id==='gpt-line'?'gptLine':'museLine'));
+const sceneName=(t:T,id:SceneId)=>id==='channel'?t('detail.channelName'):id==='heartbeat'?t('status.heartbeat'):t('scene.'+(id==='gpt'?'gptRole':id==='muse'?'museRole':id==='gpt-line'?'gptLine':'museLine'));
 const timeText=(locale:string,ms?:number|null)=>typeof ms==='number'&&Number.isFinite(ms)?new Date(ms).toLocaleString(locale):'—';
 const shown=(t:T,x:unknown)=>typeof x==='number'&&Number.isFinite(x)?String(x):typeof x==='boolean'?(x?t('common.yes'):t('common.no')):'—';
 function SampleFact({name,sample,stale}:{name:string;sample?:{state:string;source:string;sampledAtMs:number|null};stale:boolean}){
@@ -508,7 +508,7 @@ function buildInitPrompt(t:T,role:string,p:{name:string;repository?:string;root?
 type PmStatus={available:boolean;savedNudgeEnabled:boolean|null;effectiveNudgeEnabled:boolean|null;runtimeState:'off'|'observed'|'unknown';restartRequired:boolean|null};
 const pmMode=(t:T,value:boolean|null|undefined)=>value===true?t('pm.modeNudge'):value===false?t('pm.modePatrol'):t('pm.modeNa');
 function PmSettings(){
- const t=useTranslations() as T;
+ const intl=useTranslations();const t=intl as unknown as T;const rich=(intl as unknown as {rich:(k:string,v:Record<string,unknown>)=>React.ReactNode}).rich;
  const [status,setStatus]=useState<PmStatus|null>(null),[choice,setChoice]=useState<boolean|null>(null);
  const [pending,setPending]=useState(true),[message,setMessage]=useState(''),[reload,setReload]=useState(0);
  const session=useRef<AbortController|null>(null);
@@ -544,7 +544,7 @@ function PmSettings(){
    <p><label><RadioGroup.Item value="false"/> {t('pm.modePatrol')}</label></p>
    <p><label><RadioGroup.Item value="true"/> {t('pm.modeNudge')}</label></p>
   </RadioGroup.Root></fieldset>
-  <p className="muted">{t('pm.note',{state:status?.restartRequired===true?t('pm.restartPending'):status?.restartRequired===false?t('pm.restartSame'):t('pm.restartUnknown')}).split('<code>')[0]}<code>bridge restart</code>{t('pm.note',{state:''}).split('</code>')[1]}</p>
+  <p className="muted">{rich('pm.note',{state:status?.restartRequired===true?t('pm.restartPending'):status?.restartRequired===false?t('pm.restartSame'):t('pm.restartUnknown'),code:(chunks:React.ReactNode)=><code>{chunks}</code>})}</p>
   <div className="toolbar"><Button type="button" disabled={disabled||choice===null||choice===status?.savedNudgeEnabled} onClick={save}>{t('pm.save')}</Button><Button type="button" variant="soft" color="gray" disabled={pending} onClick={()=>setReload(v=>v+1)}>{t('pm.reread')}</Button></div>
   <p role="status">{pending?t('pm.processing'):message||(!status?.available?t('pm.unavailable'):'')}</p>
  </section>;

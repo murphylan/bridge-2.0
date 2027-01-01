@@ -184,6 +184,8 @@ struct Pending {
     at_ms: u64,
     after: Cursor,
     unknown: bool,
+    #[serde(default)]
+    retried: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Checkpoint {
@@ -563,13 +565,40 @@ impl Patrol {
             // A parked production intent is not retried on every tick.
             // No AX conversation identifier is invented for GPT.
             if p.unknown {
-                if !self.local_pending[idx] {
-                    if ch.find_publish(&p.stream, &p.target, &p.id, &p.body).await.is_some() {
+                if ch.find_publish(&p.stream, &p.target, &p.id, &p.body).await.is_some() {
+                    outcome.confirmed = self.commit_pending(agent);
+                    return outcome;
+                }
+                let stream = ch.publish_stream().await;
+                let Some(stream) = stream else { return outcome; }; // NATS down: retain
+                let same_session = session.map_or(p.after.session.is_none(),
+                    |id| p.after.session.as_deref() == Some(id));
+                let expired = now_ms().checked_sub(p.at_ms)
+                    .is_some_and(|age| age >= stream.duplicate_window_ms);
+                if !p.retried && expired && same_session
+                    && p.stream.same_generation(&stream) {
+                    // Persist retry mark before the one recovery publish.
+                    let mut cp2 = self.states[idx].as_ref().unwrap().clone();
+                    if let Some(pp) = &mut cp2.pending { pp.retried = true; }
+                    if !self.save(agent, cp2) { return outcome; }
+                    if let Some(ack) = Self::publish_intent(agent, &p, ch).await {
+                        if !ack.duplicate { outcome.published += 1; }
                         outcome.confirmed = self.commit_pending(agent);
-                        return outcome;
                     }
-                    Self::diagnostic(agent, "capture_unknown", "pending_unknown");
-                    self.local_pending[idx] = true; // report once per process
+                    return outcome;
+                }
+                if p.retried || !same_session || !p.stream.same_generation(&stream) {
+                    // Archive exception credential, then advance cursor.
+                    let path = self.data_dir.join(format!(
+                        "patrol-{}-exception-{}.json", agent.subject(), p.id));
+                    let body = serde_json::json!({"pending": p,
+                        "reason": "pending_unknown_unconfirmed"}).to_string();
+                    let tmp = path.with_extension("tmp");
+                    if std::fs::write(&tmp, body).is_ok()
+                        && std::fs::rename(&tmp, &path).is_ok() {
+                        Self::diagnostic(agent, "capture_unknown", "pending_archived");
+                        self.commit_pending(agent);
+                    }
                 }
                 return outcome;
             }
@@ -636,7 +665,7 @@ impl Patrol {
             crate::telemetry::record("discovered", agent.subject(), Some(agent.other().subject()), Some(&candidate.id), None);
             let p = Pending {
                 id: candidate.id, body: candidate.body, target: agent.other().subject().into(),
-                stream: identity, at_ms: now_ms(), after: candidate.after, unknown: false,
+                stream: identity, at_ms: now_ms(), after: candidate.after, unknown: false, retried: false,
             };
             if !self.save(agent, Checkpoint { pending: Some(p.clone()), ..cp }) { return outcome; }
             self.local_pending[idx] = true;
@@ -885,7 +914,7 @@ mod tests {
     fn make_pending(cursor: &Cursor, candidate: Candidate, stream: PublishStream, at_ms: u64) -> Checkpoint {
         Checkpoint { version: CHECKPOINT_VERSION, source: "muse".into(), cursor: cursor.clone(),
             pending: Some(Pending { id: candidate.id, body: candidate.body, target: "gpt".into(),
-                stream, at_ms, after: candidate.after, unknown: false }) }
+                stream, at_ms, after: candidate.after, unknown: false, retried: false }) }
     }
 
     #[test]

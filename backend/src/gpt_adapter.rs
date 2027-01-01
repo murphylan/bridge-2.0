@@ -1218,7 +1218,8 @@ mod tests {
         assert_eq!(run("weak", weak, "s"), (SendOutcome::Delivered("reread".into()), 1));
         // Wrong session: proof-bound reread must not confirm.
         let proof = RecoverProof { session: "s".into(), message_id: "gpt:126".into(),
-            fingerprint: body_fingerprint("msg"), stage: "readback".into(),
+            fingerprint: body_fingerprint("msg"), reason: String::new(),
+            stage: "readback".into(), body: Some("msg".into()),
             pre_submit_users: vec![] };
         assert!(!reconcile_confirm_proof(&proof,
             &(Some("other".into()), vec![Turn{role:"assistant".into(),text:"ready".into()},Turn{role:"user".into(),text:"msg".into()}]),

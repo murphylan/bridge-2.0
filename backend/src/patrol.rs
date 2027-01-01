@@ -563,7 +563,14 @@ impl Patrol {
         // Archived exception recovery: one bounded attempt per tick.
         if let Ok(entries) = std::fs::read_dir(&self.data_dir) {
             let prefix = format!("patrol-{}-exception-", agent.subject());
-            for e in entries.flatten() {
+            let mut files: Vec<_> = entries.flatten().collect();
+            files.sort_by_key(|e| e.file_name());
+            if !files.is_empty() {
+                let start = ((now_ms() / 5000) as usize) % files.len();
+                files.rotate_left(start);
+                files.truncate(3); // bounded budget, rotating start
+            }
+            for e in files {
                 let name = e.file_name().to_string_lossy().to_string();
                 if !name.starts_with(&prefix) || !name.ends_with(".json") { continue; }
                 let Ok(text) = std::fs::read_to_string(e.path()) else { continue };

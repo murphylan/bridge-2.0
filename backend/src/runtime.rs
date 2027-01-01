@@ -3430,7 +3430,7 @@ mod tests {
             pr_number: None, blocker: blocker.map(Into::into),
             milestone_id: None, resolution_note: None,
             created_at: String::new(), updated_at: String::new(),
-            completed_at: None, revision: 1,
+            completed_at: None, started_at: None, revision: 1,
         };
         let one = vec![mk(TaskStatus::InProgress, Some("Muse"), None)];
         assert_eq!(task_nudge_assignee(&one, 1).as_deref(), Some("muse"));

@@ -396,7 +396,7 @@ impl<B: AxBackend> Sender<B> {
         // including same-text (could be the user's own draft).
         if recover.is_none() && !strip(draft).is_empty() {
             log_refuse(self.backend.refuse_reason(1, 1, false, 1, true), message_id, "initial_scan");
-            return Err(draft_blocked("foreign_draft"));
+            return Err(draft_blocked_fp("foreign_draft", Some(draft)));
         }
         // Recheck after the Runtime-to-worker handoff, even for a matching draft.
         let pending = recover.is_some_and(|p| p.stage == "write_pending");
@@ -636,6 +636,18 @@ impl<B: AxBackend> Sender<B> {
         eprintln!("sender press_intent press_no=1 message_id={message_id} button_label={:?} button_enabled={:?} draft_before={} history_changed={history_changed}",
             f.send_label, f.send_enabled, draft_state(f.draft.as_deref(), message));
         if let Some(code) = self.signal_err() { return Err(code); }
+        // R28: claim the one recovery press only after all
+        // validation, immediately before AXPress.
+        if recover.is_some_and(|p| p.stage == "maybe_submitted") {
+            if let Some(path) = proof_file {
+                let marker = path.with_extension("recovery-press");
+                use std::io::Write;
+                let claimed = std::fs::OpenOptions::new().write(true)
+                    .create_new(true).open(&marker)
+                    .is_ok_and(|mut f| f.write_all(b"1").is_ok() && f.sync_all().is_ok());
+                if !claimed { return Err(16); }
+            }
+        }
         let code = self.backend.press(&fresh.handle);
         let pressed = code == 0;
         eprintln!("sender press_result code={code} press_no=1 message_id={message_id}");

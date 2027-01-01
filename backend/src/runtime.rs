@@ -299,16 +299,6 @@ fn proof_file_path(state_file: &Path, id: &str) -> PathBuf {
     PathBuf::from(format!("{}.proof-{}.json",
                            state_file.display(), sanitized))
 }
-/// Murphy ruling: own residual draft may be recovery-pressed once
-/// even at maybe_submitted; persisted marker prevents repeats.
-fn claim_recovery_press(state_file: &Path, id: &str) -> bool {
-    let marker = proof_file_path(state_file, id).with_extension("recovery-press");
-    use std::io::Write;
-    match std::fs::OpenOptions::new().write(true).create_new(true).open(&marker) {
-        Ok(mut f) => f.write_all(b"1").is_ok() && f.sync_all().is_ok(),
-        Err(_) => false,
-    }
-}
 fn unknown_expired(first_unknown_ms: u64, now: u64) -> bool {
     now.saturating_sub(first_unknown_ms) >= UNKNOWN_LIMIT_MS
 }
@@ -883,10 +873,6 @@ impl Runtime {
         if self.send_still_running(target) {
             return None;
         }
-        if proof.as_ref().is_some_and(|p| p.stage == "maybe_submitted")
-            && !claim_recovery_press(&self.state_file, id) {
-            return Some(SendOutcome::Unknown("recovery_press_used".into()));
-        }
         let send_guard = guard;
         let (g, m, body, before) = (gpt.clone(), muse.clone(), body.to_string(), before.to_vec());
         let is_gpt = target == "gpt";
@@ -1048,13 +1034,15 @@ impl Runtime {
     /// Long scheduler (D01/D02): two source Patrol tasks and two
     /// target deliver tasks, all subscribing the unique Heartbeat,
     /// none awaiting another. ticks=0 runs forever (production).
-    fn reconcile_acked(&self, turns: &[Turn]) {
+    fn reconcile_acked(&self, gpt: &GptAdapter) {
         let ids: Vec<String> = self.states.lock().unwrap().iter().filter(|(id,st)| id.starts_with("gpt:") && matches!(st, State::Recoverable{..}|State::Parked{ack_confirmed:true,..})).map(|(id,_)|id.clone()).collect();
         for id in ids {
             let Some(proof)=read_proof_file(&self.proof_file(&id),&id,None) else {continue};
             let Some(body)=proof.body.clone() else {continue};
             let before: Vec<Turn> = proof.pre_submit_users.iter().map(|t|Turn{role:"user".into(),text:t.clone()}).collect();
-            if reconcile_confirm_proof(&proof,&(Some(proof.session.clone()),turns.to_vec()),&before,&body) {
+            let scan = gpt.read_snapshot().unwrap_or_default();
+            if reconcile_confirm_proof(&proof,&scan,&before,&body)
+                && matches!(self.state_of(&id), Some(State::Recoverable{..}|State::Parked{ack_confirmed:true,..})) {
                 if self.commit(&id,Some(State::Delivered)) { eprintln!("reconcile_acked delivered id={id}"); } else { eprintln!("reconcile_acked persist_failed id={id}"); }
             }
         }
@@ -1193,7 +1181,7 @@ impl Runtime {
                         // Never notify on invalidate/busy: gate
                         // would fail; heartbeat still drives the
                         // gate-exception/batch timing.
-                        watch_notify.notify_one(); if let Some(t)=&gpt_turns { rt.reconcile_acked(t); }
+                        watch_notify.notify_one(); if let Some(t)=&gpt_turns { rt.reconcile_acked(&gpt); }
                     }
                     let info = ch.consumer_info(agent.other().subject()).await;
                     if let Some(t) = crate::telemetry::global() {
@@ -2907,12 +2895,12 @@ impl Runtime {
                                         if let Some(pr) = match_own_draft(&self.state_file, target, seq, fp).filter(|p| matches!(self.states.lock().unwrap().get(&p.message_id), Some(State::Parked{..}|State::Unknown{..}|State::Recoverable{..}))) {
                                             if let Some(b) = pr.body.clone() {
                                                 let bf: Vec<Turn> = pr.pre_submit_users.iter().map(|u| Turn { role: "user".into(), text: u.clone() }).collect();
-                                                let (g, i, pr2) = (gpt.clone(), pr.message_id.clone(), pr.clone());
-                                                let outcome = if pr.stage == "maybe_submitted" && !claim_recovery_press(&self.state_file, &pr.message_id) { ClearOutcome::Retry } else { tokio::task::spawn_blocking(move || { let scan = g.read_snapshot().unwrap_or_default(); if reconcile_confirm_proof(&pr2, &scan, &bf, &b) { return ClearOutcome::Delivered; } if matches!(pr2.stage.as_str(), "readback" | "write_pending" | "maybe_submitted") { match g.send_recover_proof(&b,&bf,&i,Some(&pr2),None){SendOutcome::Delivered(_)=>ClearOutcome::Delivered,_=>ClearOutcome::Retry} } else { ClearOutcome::Retry } }).await.unwrap_or(ClearOutcome::Retry) };
+                                                let outcome = match crate::collaboration::enter() {
+                                                    Some(guard) => self.send_bounded(&pr.message_id, target, &b, &bf, gpt, muse, Some(pr.clone()), guard).await,
+                                                    None => None,
+                                                };
                                                 eprintln!("deliver {target} seq={seq} own_draft_recovery outcome={outcome:?} prior={}", pr.message_id);
-                                                if outcome == ClearOutcome::Delivered { if !self.commit(&pr.message_id, Some(State::Delivered)) { eprintln!("own_draft persist_delivered_failed id={}", pr.message_id); return DeliverResult::Error("persist_own_draft_delivered".into()); } } else if outcome == ClearOutcome::Cleared {
-                                                    if !self.commit(&pr.message_id, Some(State::Recoverable { before: pr.pre_submit_users.iter().map(|u| Turn { role: "user".into(), text: u.clone() }).collect(), started_ms: now_ms(), session: pr.session.clone(), message_id: pr.message_id.clone(), fingerprint: pr.fingerprint.clone(), stage: pr.stage.clone(), reason: "own_draft_cleared_reconcile_pending".into(), attempts: 0 })) { eprintln!("own_draft persist_failed id={}", pr.message_id); return DeliverResult::Error("persist_own_draft_recovery".into()); }
-                                                }
+                                                if matches!(outcome, Some(SendOutcome::Delivered(_))) { if !self.commit(&pr.message_id, Some(State::Delivered)) { eprintln!("own_draft persist_delivered_failed id={}", pr.message_id); return DeliverResult::Error("persist_own_draft_delivered".into()); } }
                                             }
                                         }
                                     }
@@ -4417,15 +4405,6 @@ mod tests {
         crate::collaboration::set(&dir, false).unwrap();
         let _ = std::fs::remove_file(&file);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-    #[test]
-    fn recovery_press_claimed_once() {
-        let dir = std::env::temp_dir().join(format!("bridge-recpress-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let state = dir.join("state.txt");
-        assert!(claim_recovery_press(&state, "gpt:99"));
-        assert!(!claim_recovery_press(&state, "gpt:99"));
-        assert!(claim_recovery_press(&state, "gpt:100"));
     }
     #[test]
     fn draft_probes_preserved_across_patrols() {

@@ -667,7 +667,9 @@ pub fn parse_clear_receipt(raw: &str) -> bool {
                     Some("cleared" | "already_clear"))
 }
 pub fn classify(echo: bool, strong: bool, reread: bool, proof: String) -> SendOutcome {
-    if echo && (strong || reread) {
+    // 0126: independent reread evidence confirms on its own;
+    // strong native receipt confirms without reread.
+    if reread || (echo && strong) {
         SendOutcome::Delivered(proof)
     } else if echo {
         SendOutcome::Unknown(proof)
@@ -704,12 +706,12 @@ impl GptAdapter {
             // Readback (incl. history_changed proof): unique
             // tail with real evidence may confirm; the
             // history_changed reason alone is not a veto.
-            Some(p) => self.read_snapshot()
-                .map(|sc| reconcile_confirm_proof(p, &sc, before, body))
-                .unwrap_or_else(|_| self.read_reconcile_snapshot()
-                    .map(|sc| reconcile_confirm_proof(p,
-                        &(Some(sc.session), sc.rows), before, body))
-                    .unwrap_or(false)),
+            // 0126: at most ONE confirmatory read (reconcile
+            // snapshot: complete rows, same identity checks).
+            Some(p) => self.read_reconcile_snapshot()
+                .map(|sc| reconcile_confirm_proof(p,
+                    &(Some(sc.session), sc.rows), before, body))
+                .unwrap_or(false),
             None => self.read_session()
                 .map(|a| confirm_delivery(before, &a, body))
                 .unwrap_or(false),
@@ -924,7 +926,9 @@ impl GptAdapter {
                     .to_string();
                 let strong = receipt["ledger_fresh_echo"].as_bool() == Some(true)
                     && matches!(proof.as_str(), "full_history" | "unique_user_tail");
-                let reread = self.reread_confirmed(before, body, bound.as_ref());
+                // 0126: trusted native receipt -> zero extra reads.
+                let reread = !strong
+                    && self.reread_confirmed(before, body, bound.as_ref());
                 let outcome = classify(
                     receipt["sent"].as_bool() == Some(true)
                         && receipt["echo_confirmed"].as_bool() == Some(true),
@@ -1185,6 +1189,11 @@ mod tests {
             classify(true, false, true, "weak_native".into()),
             SendOutcome::Delivered("weak_native".into())
         );
+        // 0126: reread evidence alone confirms; no evidence no.
+        assert_eq!(classify(false, false, true, "r".into()),
+            SendOutcome::Delivered("r".into()));
+        assert_eq!(classify(false, true, false, "r".into()),
+            SendOutcome::Unknown("no_echo".into()));
     }
     #[test]
     fn parse_35_requires_trusted_proof() {

@@ -373,7 +373,7 @@ impl<B: AxBackend> Sender<B> {
         let resume = draft == message;
         if let Some(p) = recover {
             if p.session != s.session || p.message_id != message_id
-                || !matches!(p.stage.as_str(), "readback" | "write_pending" | "maybe_submitted")
+                || !matches!(p.stage.as_str(), "readback" | "write_pending")
                 || p.fingerprint != body_fingerprint(message) {
                 eprintln!("sender proof_mismatch reason=identity_mismatch session_ok={} id_ok={} stage_ok={} fp_ok={} stage={} message_id={message_id}", p.session==s.session, p.message_id==message_id, matches!(p.stage.as_str(),"readback"|"write_pending"|"maybe_submitted"), p.fingerprint==body_fingerprint(message), p.stage); return Err(draft_blocked("proof_mismatch"));
             }

@@ -448,7 +448,7 @@ fn decode(value: &str, now: u64) -> Option<State> {
         .filter(|s| !s.is_empty()).map(str::to_owned);
     let attempts = v["attempts"].as_u64().unwrap_or(0) as u32;
     let stage = || v["stage"].as_str()
-        .filter(|s| matches!(*s, "readback" | "write_pending" | "maybe_submitted"))
+        .filter(|s| matches!(*s, "readback" | "write_pending"))
         .map(str::to_owned);
     match v["state"].as_str()? {
         "attempting" => {
@@ -513,7 +513,7 @@ fn decode(value: &str, now: u64) -> Option<State> {
                 v["session"].as_str().filter(|s| !s.is_empty()),
                 v["message_id"].as_str().filter(|s| !s.is_empty()),
                 v["fingerprint"].as_str().filter(|s| !s.is_empty()),
-                v["stage"].as_str().filter(|s| matches!(*s, "readback" | "write_pending" | "maybe_submitted")),
+                v["stage"].as_str().filter(|s| matches!(*s, "readback" | "write_pending")),
             ) else {
                 // Proof lost: reconcile only, never resubmit.
                 return Some(State::Unknown {
@@ -2443,7 +2443,7 @@ impl Runtime {
                     // Never patrol turns + separate identity read: a
                     // session switch between reads could false-ACK.
                     let scan = if target == "gpt"
-                        && matches!(proof.stage.as_str(), "readback" | "write_pending" | "maybe_submitted") {
+                        && matches!(proof.stage.as_str(), "readback" | "write_pending") {
                         let g = gpt.clone();
                         tokio::task::spawn_blocking(move || g.read_snapshot())
                             .await.ok().and_then(|r| r.ok())
@@ -2894,7 +2894,7 @@ impl Runtime {
                                             if let Some(b) = pr.body.clone() {
                                                 let bf: Vec<Turn> = pr.pre_submit_users.iter().map(|u| Turn { role: "user".into(), text: u.clone() }).collect();
                                                 let (g, i, pr2) = (gpt.clone(), pr.message_id.clone(), pr.clone());
-                                                let outcome = tokio::task::spawn_blocking(move || { let scan = g.read_snapshot().unwrap_or_default(); if reconcile_confirm_proof(&pr2, &scan, &bf, &b) { return ClearOutcome::Delivered; } if pr2.stage == "readback" || pr2.stage == "maybe_submitted" { match g.send_recover_proof(&b,&bf,&i,Some(&pr2),None){SendOutcome::Delivered(_)=>ClearOutcome::Delivered,_=>ClearOutcome::Retry} } else { ClearOutcome::Retry } }).await.unwrap_or(ClearOutcome::Retry);
+                                                let outcome = tokio::task::spawn_blocking(move || { let scan = g.read_snapshot().unwrap_or_default(); if reconcile_confirm_proof(&pr2, &scan, &bf, &b) { return ClearOutcome::Delivered; } if pr2.stage == "readback" || pr2.stage == "write_pending" { match g.send_recover_proof(&b,&bf,&i,Some(&pr2),None){SendOutcome::Delivered(_)=>ClearOutcome::Delivered,_=>ClearOutcome::Retry} } else { ClearOutcome::Retry } }).await.unwrap_or(ClearOutcome::Retry);
                                                 eprintln!("deliver {target} seq={seq} own_draft_recovery outcome={outcome:?} prior={}", pr.message_id);
                                                 if outcome == ClearOutcome::Delivered { if !self.commit(&pr.message_id, Some(State::Delivered)) { eprintln!("own_draft persist_delivered_failed id={}", pr.message_id); return DeliverResult::Error("persist_own_draft_delivered".into()); } } else if outcome == ClearOutcome::Cleared {
                                                     if !self.commit(&pr.message_id, Some(State::Recoverable { before: pr.pre_submit_users.iter().map(|u| Turn { role: "user".into(), text: u.clone() }).collect(), started_ms: now_ms(), session: pr.session.clone(), message_id: pr.message_id.clone(), fingerprint: pr.fingerprint.clone(), stage: pr.stage.clone(), reason: "own_draft_cleared_reconcile_pending".into(), attempts: 0 })) { eprintln!("own_draft persist_failed id={}", pr.message_id); return DeliverResult::Error("persist_own_draft_recovery".into()); }

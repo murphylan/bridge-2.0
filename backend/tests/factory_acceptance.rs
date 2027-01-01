@@ -482,9 +482,10 @@ async fn t08_project_repository_patch() {
     ));
     assert_eq!(f.project("bridge-2").await.unwrap().repository.as_deref(), Some("murphylan/bridge-2.0"));
     // invalid / null / empty / URL / SSH rejected
-    for bad in [None, Some("".into()), Some("  ".into()), Some("https://github.com/a/b".into()), Some("git@github.com:a/b".into()), Some("a".into()), Some("a/b/c".into())] {
+    for bad in [None, Some("".into()), Some("  ".into()), Some("https://github.com/a/b".into()), Some("git@github.com:a/b".into()), Some("a".into()), Some("a/b/c".into()), Some("murphylan/bridge-2.0.git".into()), Some("murphylan-/bridge-2.0".into())] {
         assert!(matches!(f.patch_project_repository("bridge-2", bad).await, Err(FactoryError::Invalid(_))));
     }
+    assert_eq!(f.project("bridge-2").await.unwrap().repository.as_deref(), Some("murphylan/bridge-2.0"));
     // missing project
     assert!(matches!(
         f.patch_project_repository("missing", Some("a/b".into())).await,

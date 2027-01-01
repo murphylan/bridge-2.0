@@ -147,11 +147,13 @@ fn check_repository(v: &str) -> Result<(), FactoryError> {
     let owner_ok = !owner.is_empty()
         && owner.len() <= 39
         && owner.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && !owner.ends_with('-')
         && owner.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
     let repo_ok = !repo.is_empty()
         && repo.len() <= 100
         && repo != "."
         && repo != ".."
+        && !repo.ends_with(".git")
         && repo.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
     if owner_ok && repo_ok {
         Ok(())

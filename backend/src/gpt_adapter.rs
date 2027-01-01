@@ -667,7 +667,9 @@ pub fn parse_clear_receipt(raw: &str) -> bool {
                     Some("cleared" | "already_clear"))
 }
 pub fn classify(echo: bool, strong: bool, reread: bool, proof: String) -> SendOutcome {
-    if echo && (strong || reread) {
+    // 0126: independent reread evidence confirms on its own;
+    // strong native receipt confirms without reread.
+    if reread || (echo && strong) {
         SendOutcome::Delivered(proof)
     } else if echo {
         SendOutcome::Unknown(proof)
@@ -704,12 +706,12 @@ impl GptAdapter {
             // Readback (incl. history_changed proof): unique
             // tail with real evidence may confirm; the
             // history_changed reason alone is not a veto.
-            Some(p) => self.read_snapshot()
-                .map(|sc| reconcile_confirm_proof(p, &sc, before, body))
-                .unwrap_or_else(|_| self.read_reconcile_snapshot()
-                    .map(|sc| reconcile_confirm_proof(p,
-                        &(Some(sc.session), sc.rows), before, body))
-                    .unwrap_or(false)),
+            // 0126: at most ONE confirmatory read (reconcile
+            // snapshot: complete rows, same identity checks).
+            Some(p) => self.read_reconcile_snapshot()
+                .map(|sc| reconcile_confirm_proof(p,
+                    &(Some(sc.session), sc.rows), before, body))
+                .unwrap_or(false),
             None => self.read_session()
                 .map(|a| confirm_delivery(before, &a, body))
                 .unwrap_or(false),
@@ -924,14 +926,14 @@ impl GptAdapter {
                     .to_string();
                 let strong = receipt["ledger_fresh_echo"].as_bool() == Some(true)
                     && matches!(proof.as_str(), "full_history" | "unique_user_tail");
-                let reread = self.reread_confirmed(before, body, bound.as_ref());
-                let outcome = classify(
-                    receipt["sent"].as_bool() == Some(true)
-                        && receipt["echo_confirmed"].as_bool() == Some(true),
-                    strong,
-                    reread,
-                    proof,
-                );
+                let echo = receipt["sent"].as_bool() == Some(true)
+                    && receipt["echo_confirmed"].as_bool() == Some(true);
+                // R01: trusted only sent+echo+strong -> 0 reads.
+                // Reread confirm requires valid session binding.
+                let reread = !(echo && strong) && bound.is_some()
+                    && self.reread_confirmed(before, body, bound.as_ref());
+                let outcome = classify(echo, strong, reread,
+                    if reread { "reread".into() } else { proof });
                 // 0115 runtime proof recovery: weak/no-echo receipt
                 // Unknown with a valid sender proof file and no
                 // reread confirmation -> Recoverable in-process,
@@ -1185,6 +1187,51 @@ mod tests {
             classify(true, false, true, "weak_native".into()),
             SendOutcome::Delivered("weak_native".into())
         );
+        // 0126: reread evidence alone confirms; no evidence no.
+        assert_eq!(classify(false, false, true, "r".into()),
+            SendOutcome::Delivered("r".into()));
+        assert_eq!(classify(false, true, false, "r".into()),
+            SendOutcome::Unknown("no_echo".into()));
+    }
+    #[test]
+    fn t0126_read_counts() {
+        // Fake sender/ax counting ax reads via marker file.
+        let dir = std::env::temp_dir();
+        let run = |tag: &str, receipt: &str, session: &str| {
+            let cnt = dir.join(format!("b126-{tag}-{}.cnt", std::process::id()));
+            let sender = dir.join(format!("b126-{tag}-s-{}.sh", std::process::id()));
+            let ax = dir.join(format!("b126-{tag}-a-{}.sh", std::process::id()));
+            std::fs::write(&sender, format!("#!/bin/sh\ncat >/dev/null\necho '{receipt}'\n")).unwrap();
+            std::fs::write(&ax, format!("#!/bin/sh\ncat >/dev/null\necho x >> {}\necho '{{\"reconcile\":true,\"session\":\"{session}\",\"busy\":false,\"rows\":[{{\"role\":\"assistant\",\"text\":\"ready\"}},{{\"role\":\"user\",\"text\":\"msg\"}}]}}'\n", cnt.display())).unwrap();
+            #[cfg(unix)] { use std::os::unix::fs::PermissionsExt;
+                for f in [&sender, &ax] { std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755)).unwrap(); } }
+            let ad = GptAdapter { ax_bin: ax.clone(), sender_bin: sender.clone(),
+                bundle_id: "com.example.app".into(), test_submissions: None };
+            let before = vec![Turn{role:"assistant".into(),text:"ready".into()}];
+            let proof = RecoverProof { session: "s".into(), message_id: "gpt:126".into(),
+                fingerprint: body_fingerprint("msg"), reason: String::new(),
+                stage: "readback".into(), body: Some("msg".into()), pre_submit_users: vec![] };
+            let pf = dir.join(format!("b126-{tag}-{}.proof", std::process::id()));
+            std::fs::write(&pf, serde_json::json!({"wrote":true,"stage":"readback","readback":true,"session":"s","message_id":"gpt:126","fingerprint":body_fingerprint("msg"),"body":"msg","pre_submit_users":[]}).to_string()).unwrap();
+            let out = ad.send_recover_proof("msg", &before, "gpt:126", Some(&proof), Some(&pf));
+            let _ = std::fs::remove_file(&pf);
+            let reads = std::fs::read_to_string(&cnt).map(|s| s.lines().count()).unwrap_or(0);
+            for f in [&sender,&ax,&cnt] { let _ = std::fs::remove_file(f); }
+            (out, reads)
+        };
+        let strong = r#"{"sent":true,"echo_confirmed":true,"ledger_fresh_echo":true,"ledger_echo_proof":"full_history"}"#;
+        assert_eq!(run("strong", strong, "s"), (SendOutcome::Delivered("full_history".into()), 0));
+        let weak = r#"{"sent":true,"echo_confirmed":false,"ledger_echo_proof":"weak"}"#;
+        assert_eq!(run("weak", weak, "s"), (SendOutcome::Delivered("reread".into()), 1));
+        assert_ne!(run("wrong", weak, "other").0, SendOutcome::Delivered("reread".into()));
+        // Wrong session: proof-bound reread must not confirm.
+        let proof = RecoverProof { session: "s".into(), message_id: "gpt:126".into(),
+            fingerprint: body_fingerprint("msg"), reason: String::new(),
+            stage: "readback".into(), body: Some("msg".into()),
+            pre_submit_users: vec![] };
+        assert!(!reconcile_confirm_proof(&proof,
+            &(Some("other".into()), vec![Turn{role:"assistant".into(),text:"ready".into()},Turn{role:"user".into(),text:"msg".into()}]),
+            &[Turn{role:"assistant".into(),text:"ready".into()}], "msg"));
     }
     #[test]
     fn parse_35_requires_trusted_proof() {

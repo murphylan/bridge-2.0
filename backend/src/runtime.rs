@@ -217,7 +217,7 @@ fn classify_failed(reason: &str) -> FailedKind {
             // Wait at head, read-only prewrite probe each patrol,
             // never consume/isolate subsequent queue. Other 34
             // reasons are bounded Message failures.
-            "34" | "34:foreign_draft" | "34:unknown" =>
+            s if s == "34" || s.starts_with("34:foreign_draft") || s == "34:unknown" =>
                 FailedKind::Wait,
             _ if code.starts_with("34:") => FailedKind::Message,
             "17" | "30" | "33" => FailedKind::Unavailable,
@@ -237,7 +237,7 @@ fn recovery_ready(stage: &str, snap: &Snapshot, now: u64, heartbeat_ms: u64) -> 
     // valid+fresh only: no extra stable wait (deleted ruling);
     // uncertain submissions remain reconcile-only.
     snap.fresh(now, heartbeat_ms)
-        && matches!(stage, "write_pending" | "readback")
+        && matches!(stage, "write_pending" | "readback" | "maybe_submitted")
 }
 // No scan or stale evidence must not keep the head alive past its deadline.
 // A verified draft at the retry limit can still enter safe disposal.
@@ -262,6 +262,36 @@ fn recovery_scan_ok(scan: Option<&(Option<String>, Vec<Turn>)>,
     crate::gpt_adapter::history_continuous(before, rows)
 }
 /// 0115: proof file derived from the state file + sanitized id.
+fn preserved_draft_probes(existing: &Option<State>) -> u32 {
+    match existing {
+        Some(State::Failed { reason, draft_probes, .. }) if reason == "foreign_draft_wait" => *draft_probes,
+        _ => 0,
+    }
+}
+fn prior_unclosed_proof(state_file: &Path, target: &str, seq: u64) -> Option<String> {
+    let dir = state_file.parent()?;
+    let prefix = format!("{}.proof-{target}-", state_file.file_name()?.to_string_lossy());
+    std::fs::read_dir(dir).ok()?.filter_map(|e| e.ok()).find_map(|e| {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let s: u64 = name.strip_prefix(&prefix)?.strip_suffix(".json")?.parse().ok()?;
+        if s >= seq { return None; }
+        let id = format!("{target}:{s}");
+        read_proof_file(&e.path(), &id, None).map(|_| id)
+    })
+}
+fn match_own_draft(state_file: &Path, target: &str, seq: u64, fp: &str) -> Option<RecoverProof> {
+    let dir = state_file.parent()?;
+    let prefix = format!("{}.proof-{target}-", state_file.file_name()?.to_string_lossy());
+    let mut found: Vec<RecoverProof> = Vec::new();
+    for e in std::fs::read_dir(dir).ok()?.filter_map(|e| e.ok()) {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(s) = name.strip_prefix(&prefix).and_then(|n| n.strip_suffix(".json")).and_then(|n| n.parse::<u64>().ok()) else { continue };
+        if s >= seq { continue; }
+        let id = format!("{target}:{s}");
+        if let Some(p) = read_proof_file(&e.path(), &id, Some(fp)) { found.push(p); }
+    }
+    if found.len() == 1 { found.pop() } else { None }
+}
 fn proof_file_path(state_file: &Path, id: &str) -> PathBuf {
     let sanitized: String = id.chars().map(|c|
         if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c }
@@ -1004,6 +1034,20 @@ impl Runtime {
     /// Long scheduler (D01/D02): two source Patrol tasks and two
     /// target deliver tasks, all subscribing the unique Heartbeat,
     /// none awaiting another. ticks=0 runs forever (production).
+    fn reconcile_acked(&self, gpt: &GptAdapter) {
+        let ids: Vec<String> = self.states.lock().unwrap().iter().filter(|(id,st)| id.starts_with("gpt:") && matches!(st, State::Parked{ack_confirmed:true,..})).map(|(id,_)|id.clone()).collect();
+        if ids.is_empty() { return; }
+        let scan = gpt.read_snapshot().unwrap_or_default();
+        for id in ids {
+            let Some(proof)=read_proof_file(&self.proof_file(&id),&id,None) else {continue};
+            let Some(body)=proof.body.clone() else {continue};
+            let before: Vec<Turn> = proof.pre_submit_users.iter().map(|t|Turn{role:"user".into(),text:t.clone()}).collect();
+            if reconcile_confirm_proof(&proof,&scan,&before,&body)
+                && matches!(self.state_of(&id), Some(State::Parked{ack_confirmed:true,..})) {
+                if self.commit(&id,Some(State::Delivered)) { eprintln!("reconcile_acked delivered id={id}"); } else { eprintln!("reconcile_acked persist_failed id={id}"); }
+            }
+        }
+    }
     pub async fn run_ticks(
         self: &Arc<Self>,
         hb: &Arc<Heartbeat>,
@@ -1130,7 +1174,7 @@ impl Runtime {
                     // completion; consumer_info below is telemetry
                     // only and must not delay publication (fresh
                     // window has zero margin vs patrol period).
-                    let capture = patrol.tick_source(agent, source_session, read, &ch, &snap).await;
+                    let gpt_turns = if agent==Agent::Gpt { read.as_ref().ok().cloned() } else { None }; let capture = patrol.tick_source(agent, source_session, read, &ch, &snap).await;
                     if let Some(t) = crate::telemetry::global() { t.patrol_ms(agent.subject(), patrol_start.elapsed().as_millis() as u64); }
                     if agent == Agent::Gpt && read_ok {
                         // Wake gpt deliver now: gate sees age~0
@@ -1276,6 +1320,11 @@ impl Runtime {
                             DeliverResult::Done => continue,
                             DeliverResult::Idle => {
                                 idle = true;
+                                if target == "gpt" {
+                                    if let Some(_g) = crate::collaboration::enter() {
+                                        rt.reconcile_acked(&gpt);
+                                    }
+                                }
                                 break;
                             }
                             _ => break,
@@ -2248,7 +2297,7 @@ impl Runtime {
                                 reason: reason.clone(),
                                 draft_probes: probes + 1,
                             })) { return DeliverResult::Error("persist_probe".into()); }
-                            eprintln!("deliver {target} seq={seq} outcome Waiting reason=foreign_draft_probe probes={probes}");
+                            eprintln!("deliver {target} seq={seq} outcome Waiting reason=foreign_draft_probe probes={probes} prior_proof={:?}", prior_unclosed_proof(&self.state_file, target, seq));
                             return DeliverResult::Waiting;
                         }
                     }
@@ -2349,7 +2398,7 @@ impl Runtime {
                             read_proof_file(&self.proof_file(&id), &id,
                                 Some(&body_fingerprint(&body)))
                         } else { None };
-                        let base = RecoverProof { session: session.clone(),
+                        let base = RecoverProof { session: session.clone(), body: None,
                             message_id: message_id.clone(),
                             fingerprint: fingerprint.clone(), stage: stage.clone(),
                             reason: reason.clone(), pre_submit_users: vec![] };
@@ -2402,7 +2451,7 @@ impl Runtime {
                     // Never patrol turns + separate identity read: a
                     // session switch between reads could false-ACK.
                     let scan = if target == "gpt"
-                        && matches!(proof.stage.as_str(), "readback" | "write_pending") {
+                        && matches!(proof.stage.as_str(), "readback" | "write_pending" | "maybe_submitted") {
                         let g = gpt.clone();
                         tokio::task::spawn_blocking(move || g.read_snapshot())
                             .await.ok().and_then(|r| r.ok())
@@ -2439,7 +2488,7 @@ impl Runtime {
                     let now = now_ms();
                     let continuous = recovery_scan_ok(scan.as_ref(), &proof.session, before, &body);
                     let ready = recovery_ready(&proof.stage, &snap, now, heartbeat_ms);
-                    let uncertain = !matches!(proof.stage.as_str(), "readback" | "write_pending");
+                    let uncertain = !matches!(proof.stage.as_str(), "readback" | "write_pending" | "maybe_submitted");
                     if uncertain && !unknown_expired(recover_started, now) {
                         eprintln!("deliver {target} seq={seq} outcome Waiting reason=maybe_submitted_reconcile_only");
                         return DeliverResult::Waiting;
@@ -2847,12 +2896,27 @@ impl Runtime {
                                 // Foreign/unknown draft: enter
                                 // read-only probe rounds instead of
                                 // re-entering Sender every patrol.
-                                let next = if matches!(reason.as_str(),
-                                    "prewrite_code=34:foreign_draft"
-                                    | "prewrite_code=34:unknown"
-                                    | "prewrite_code=34") {
+                                if target == "gpt" {
+                                    if let Some(fp) = reason.strip_prefix("prewrite_code=34:foreign_draft:") {
+                                        if let Some(pr) = match_own_draft(&self.state_file, target, seq, fp).filter(|p| matches!(self.states.lock().unwrap().get(&p.message_id), Some(State::Parked{..}|State::Unknown{..}|State::Recoverable{..}))) {
+                                            if let Some(b) = pr.body.clone() {
+                                                let bf: Vec<Turn> = pr.pre_submit_users.iter().map(|u| Turn { role: "user".into(), text: u.clone() }).collect();
+                                                let outcome = match crate::collaboration::enter() {
+                                                    Some(guard) => self.send_bounded(&pr.message_id, target, &b, &bf, gpt, muse, Some(pr.clone()), guard).await,
+                                                    None => None,
+                                                };
+                                                eprintln!("deliver {target} seq={seq} own_draft_recovery outcome={outcome:?} prior={}", pr.message_id);
+                                                if matches!(outcome, Some(SendOutcome::Delivered(_))) { if !self.commit(&pr.message_id, Some(State::Delivered)) { eprintln!("own_draft persist_delivered_failed id={}", pr.message_id); return DeliverResult::Error("persist_own_draft_delivered".into()); } }
+                                            }
+                                        }
+                                    }
+                                }
+                                let next = if reason.starts_with("prewrite_code=34:foreign_draft")
+                                    || reason == "prewrite_code=34:unknown"
+                                    || reason == "prewrite_code=34" {
                                     Some(State::Failed { attempts,
-                                        reason: "foreign_draft_wait".into(), draft_probes: 0 })
+                                        reason: "foreign_draft_wait".into(),
+                                        draft_probes: preserved_draft_probes(&existing) })
                                 } else { existing };
                                 if !self.commit(&id, next) {
                                     return DeliverResult::Error("persist_revoke".into());
@@ -3011,7 +3075,7 @@ mod tests {
         }
         let at = snap.observed_at_ms;
         assert!(recovery_ready("readback", &snap, at + 5_000, 5_000));
-        for stage in ["maybe_submitted", "unknown", ""] {
+        for stage in ["unknown", ""] {
             assert!(!recovery_ready(stage, &snap, at + 5_000, 5_000));
         }
         for stage in ["readback", "write_pending"] {
@@ -3893,6 +3957,41 @@ mod tests {
         assert_eq!((c.delivered, c.ack, c.parked), (1, 2, 1));
         assert_eq!(ch.consumer_info("gpt").await, Some((0, 0)));
     }
+
+    #[tokio::test]
+    #[ignore]
+    async fn t0124_own_draft_recovery_chain() {
+        use std::os::unix::fs::PermissionsExt;
+        let url = std::env::var("BRIDGE_TEST_NATS").expect("isolated");
+        assert!(!url.contains(":14222"));
+        let telemetry = crate::telemetry::Telemetry::new(); crate::telemetry::init(telemetry.clone());
+        let run = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
+        let dir = std::env::temp_dir().join(format!("bridge-t0124-{run}")); std::fs::create_dir_all(&dir).unwrap();
+        let body1 = format!("T0124RESIDUE-{run}"); let body2 = format!("T0124NEXT-{run}");
+        let fp = crate::gpt_adapter::body_fingerprint(&body1);
+        let ax = dir.join("fake-ax.sh"); std::fs::write(&ax, format!("#!/bin/sh\nif [ -f '{dir}/echo' ]; then printf '%s\\n' '[{{\"session\":\"s\",\"role\":\"user\",\"text\":\"before\"}},{{\"session\":\"s\",\"role\":\"user\",\"text\":\"{body1}\"}}]'; else printf '%s\\n' '[{{\"session\":\"s\",\"role\":\"user\",\"text\":\"before\"}}]'; fi\n", dir=dir.display())).unwrap();
+        assert!(!dir.join("echo").exists());
+        let sender = dir.join("fake-sender.sh");
+        std::fs::write(&sender, format!("#!/bin/sh\ncat > '{dir}/req.json'\necho x >> '{dir}/starts'\nif grep -q clear_own_draft '{dir}/req.json'; then printf '%s\\n' '{{\"sent\":true,\"echo_confirmed\":true,\"ledger_fresh_echo\":true,\"ledger_echo_proof\":\"cleared\"}}'; exit 0; fi\nif [ ! -f '{dir}/cleared' ]; then touch '{dir}/cleared'; printf '%s\\n' '{{\"kind\":\"draft_blocked\",\"reason\":\"foreign_draft\",\"draft_fingerprint\":\"{fp}\"}}'; exit 34; fi\ntouch '{dir}/echo'\nprintf '%s\\n' '{{\"sent\":true,\"echo_confirmed\":true,\"ledger_fresh_echo\":true,\"ledger_echo_proof\":\"unique_user_tail\"}}'\n", dir=dir.display())).unwrap();
+        let muse_cli = dir.join("fake-muse.sh"); std::fs::write(&muse_cli, "#!/bin/sh\ncase \"$1\" in\nhistory) echo '[{\"role\":\"user\",\"text\":\"hi\"}]' ;;\nwatch) echo '{\"event\":\"task.status\",\"status\":\"idle\"}' ;;\nstatus) echo '{\"sessions\":1}' ;;\nthreads) echo '[{\"session_id\":\"sess-1\"}]' ;;\n*) echo '{}' ;;\nesac\n").unwrap();
+        for f in [&ax,&sender,&muse_cli] { std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755)).unwrap(); }
+        let stream = format!("AGENT_T0124_{run}"); let ch = Arc::new(Channel::connect_stream(&url,&stream,None).await.unwrap());
+        ch.publish_with_id("gpt",&body1,"muse",&body1).await.unwrap(); ch.publish_with_id("gpt",&body2,"muse",&body2).await.unwrap(); let _ = ch.consumer("gpt").await;
+        let gpt = Arc::new(GptAdapter{ax_bin:ax.clone(),sender_bin:sender.clone(),bundle_id:"com.example.t0124".into(),test_submissions:None});
+        let muse = Arc::new(crate::muse_adapter::MuseAdapter{cli:vec![muse_cli.to_string_lossy().into_owned()],session_id:"sess-1".into()});
+        let file = tmp_state(&format!("t0124-{run}")); let _ = std::fs::remove_file(&file);
+        let proof_path = proof_file_path(&file,"gpt:1");
+        let rt = Arc::new(Runtime::load(file.clone()));
+        rt.commit("gpt:1", Some(State::Parked{before:vec![Turn{role:"user".into(),text:"before".into()}],first_unknown_ms:now_ms(),reason:"maybe_submitted_unconfirmed".into(),ack_confirmed:true,session:Some("s".into()),message_id:Some("gpt:1".into()),fingerprint:Some(fp.clone()),stage:Some("maybe_submitted".into()),attempts:1}));
+        std::fs::write(&proof_path, serde_json::json!({"async_write":false,"fingerprint":fp,"message_id":"gpt:1","pre_submit_users":["before"],"presses":null,"readback":true,"session":"s","stage":"maybe_submitted","submission_not_invoked":false,"wrote":true,"body":body1}).to_string()).unwrap();
+        let hb = Arc::new(crate::heartbeat::Heartbeat::start(Duration::from_secs(5)).unwrap());
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let task = { let (rt,hb,gpt,muse,ch,cancel,dir)=(rt.clone(),hb.clone(),gpt.clone(),muse.clone(),ch.clone(),cancel.clone(),dir.clone()); tokio::spawn(async move{rt.run_ticks(&hb,&gpt,&muse,&ch,0,5_000,cancel,dir).await;}) };
+        tokio::time::sleep(Duration::from_secs(25)).await; cancel.cancel(); let _ = tokio::time::timeout(Duration::from_secs(10),task).await;
+        let c = telemetry.snapshot(None).4.get("gpt").cloned().unwrap_or_default();
+        eprintln!("t0124 proof_path={} exists={} read_none={:?} read_fp={:?} state_file={}",proof_path.display(),proof_path.exists(),crate::gpt_adapter::read_proof_file(&proof_path,"gpt:1",None).map(|p|p.stage),crate::gpt_adapter::read_proof_file(&proof_path,"gpt:1",Some(&fp)).map(|p|p.stage),file.display()); eprintln!("t0124 delivered={} ack={} info={:?} state={:?}",c.delivered,c.ack,ch.consumer_info("gpt").await,rt.states.lock().unwrap().get("gpt:1"));
+        assert_eq!(ch.consumer_info("gpt").await, Some((0,0))); let rt2=Runtime::load(file.clone()); eprintln!("t0124 restart state={:?} proof_exists={}",rt2.states.lock().unwrap().get("gpt:1"),proof_path.exists()); assert!(matches!(rt2.states.lock().unwrap().get("gpt:1"),Some(State::Delivered))); assert!(!proof_path.exists());
+    }
     #[tokio::test]
     #[ignore]
     async fn d3_isolated_auto_recovery_timing() {
@@ -4313,6 +4412,12 @@ mod tests {
         crate::collaboration::set(&dir, false).unwrap();
         let _ = std::fs::remove_file(&file);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn draft_probes_preserved_across_patrols() {
+        let s = Some(State::Failed { attempts: 1, reason: "foreign_draft_wait".into(), draft_probes: 3 });
+        assert_eq!(preserved_draft_probes(&s), 3);
+        assert_eq!(preserved_draft_probes(&None), 0);
     }
     #[test]
     fn historical_same_body_protection() {

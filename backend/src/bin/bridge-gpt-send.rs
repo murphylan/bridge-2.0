@@ -109,8 +109,10 @@ fn unique_tail(initial: &[Row], prepress: &[Row], obs: &[Row], m: &str) -> bool 
 /// 0115A §3.12A2: exit34 keeps code, structured reason only
 /// (no body): proof_mismatch|foreign_draft|window_changed|
 /// echo_suspected|draft_empty|unreadable.
-fn draft_blocked(reason: &str) -> i32 {
-    println!("{}", json!({"kind":"draft_blocked","reason":reason}));
+fn draft_blocked(reason: &str) -> i32 { draft_blocked_fp(reason, None) }
+fn draft_blocked_fp(reason: &str, draft: Option<&str>) -> i32 {
+    println!("{}", json!({"kind":"draft_blocked","reason":reason,
+        "draft_fingerprint":draft.map(body_fingerprint)}));
     34
 }
 fn postwrite(reason: &str) -> i32 {
@@ -153,13 +155,13 @@ fn write_proof_stage(path: &Path, session: &str, message_id: &str,
     // unique-tail fallback downstream.
     let body = json!({"session":session,"message_id":message_id,
         "fingerprint":body_fingerprint(message),"stage":stage,
-        "pre_submit_users":evidence,
+        "pre_submit_users":evidence,"body":message,
         "wrote":true,"readback":readback,
         "async_write":!readback,
         "presses": if stage == "write_pending" { Some(0) } else { None },
         "submission_not_invoked":stage == "write_pending"}).to_string();
     let ok = (|| -> io::Result<()> {
-        let mut f = fs::File::create(&tmp)?;
+        let mut f = { use std::os::unix::fs::OpenOptionsExt; fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)? };
         f.write_all(body.as_bytes())?;
         f.sync_all()?;
         drop(f);
@@ -254,7 +256,7 @@ impl<B: AxBackend> Sender<B> {
         // history drift/echo (delivered or manually sent). Caller
         // Parks and releases the head; never press here.
         if strip(draft).is_empty() { return Ok("already_clear"); }
-        if draft != message { return Err(draft_blocked("foreign_draft")); }
+        if draft != message { return Err(draft_blocked_fp("foreign_draft", Some(draft))); }
         // Exact own draft, but echo already in history beyond
         // before: may be delivered, never clear. History suffix
         // itself is not required (last-5 window slides).
@@ -371,9 +373,9 @@ impl<B: AxBackend> Sender<B> {
         let resume = draft == message;
         if let Some(p) = recover {
             if p.session != s.session || p.message_id != message_id
-                || !matches!(p.stage.as_str(), "readback" | "write_pending")
+                || !matches!(p.stage.as_str(), "readback" | "write_pending" | "maybe_submitted")
                 || p.fingerprint != body_fingerprint(message) {
-                eprintln!("sender proof_mismatch reason=identity_mismatch session_ok={} id_ok={} stage_ok={} fp_ok={} stage={} message_id={message_id}", p.session==s.session, p.message_id==message_id, matches!(p.stage.as_str(),"readback"|"write_pending"), p.fingerprint==body_fingerprint(message), p.stage); return Err(draft_blocked("proof_mismatch"));
+                eprintln!("sender proof_mismatch reason=identity_mismatch session_ok={} id_ok={} stage_ok={} fp_ok={} stage={} message_id={message_id}", p.session==s.session, p.message_id==message_id, matches!(p.stage.as_str(),"readback"|"write_pending"|"maybe_submitted"), p.fingerprint==body_fingerprint(message), p.stage); return Err(draft_blocked("proof_mismatch"));
             }
             if p.stage == "write_pending" {
                 // A stale request must not cross a newer press marker.
@@ -394,7 +396,7 @@ impl<B: AxBackend> Sender<B> {
         // including same-text (could be the user's own draft).
         if recover.is_none() && !strip(draft).is_empty() {
             log_refuse(self.backend.refuse_reason(1, 1, false, 1, true), message_id, "initial_scan");
-            return Err(draft_blocked("foreign_draft"));
+            return Err(draft_blocked_fp("foreign_draft", Some(draft)));
         }
         // Recheck after the Runtime-to-worker handoff, even for a matching draft.
         let pending = recover.is_some_and(|p| p.stage == "write_pending");
@@ -634,6 +636,20 @@ impl<B: AxBackend> Sender<B> {
         eprintln!("sender press_intent press_no=1 message_id={message_id} button_label={:?} button_enabled={:?} draft_before={} history_changed={history_changed}",
             f.send_label, f.send_enabled, draft_state(f.draft.as_deref(), message));
         if let Some(code) = self.signal_err() { return Err(code); }
+        // R28: claim the one recovery press only after all
+        // validation, immediately before AXPress.
+        if recover.is_some_and(|p| p.stage == "maybe_submitted") {
+            let Some(path) = proof_file else { return Err(16); };
+            {
+                let path = path;
+                let marker = path.with_extension("recovery-press");
+                use std::io::Write;
+                let claimed = std::fs::OpenOptions::new().write(true)
+                    .create_new(true).open(&marker)
+                    .is_ok_and(|mut f| f.write_all(b"1").is_ok() && f.sync_all().is_ok());
+                if !claimed { return Err(16); }
+            }
+        }
         let code = self.backend.press(&fresh.handle);
         let pressed = code == 0;
         eprintln!("sender press_result code={code} press_no=1 message_id={message_id}");
@@ -1190,13 +1206,38 @@ mod tests {
         let raw=fs::read_to_string(&proof_path).unwrap();
         assert!(raw.contains("\"stage\":\"readback\""));
         let _=fs::remove_file(&proof_path);
-        // Next round: maybe_submitted credential never presses.
+        // Murphy ruling: maybe_submitted own draft recovery-presses once.
         let proof=ProofIn{session:"s".into(),message_id:"gpt:9".into(),pre_submit_users:vec![],
             fingerprint:body_fingerprint("msg"),stage:"maybe_submitted".into()};
+        let proof_path=std::env::temp_dir().join(format!(
+            "bridge2-proof-{}-{}",std::process::id(),
+            NEXT.fetch_add(1,Ordering::Relaxed)));
+        assert!(write_proof_stage(&proof_path,"s","gpt:9","msg",
+            "maybe_submitted",&["hi"],true));
         let mut s=Sender{backend:Fake::new(vec![
-            Ok(data("msg",before.clone()))]),pause:p.0.clone()};
-        assert_eq!(s.send_inner("msg",&before,"gpt:9",Some(&proof)),Err(34));
+            Ok(data("msg",before.clone())),Ok(data("msg",before.clone())),
+            Ok(data("msg",before.clone())),Ok(data("msg",before.clone())),
+            Ok(data("",vec![row("hi"),row("msg")]))]),pause:p.0.clone()};
+        assert_eq!(s.send_inner_proof("msg",&before,"gpt:9",Some(&proof),
+            Some(&proof_path)),Ok("full_history"));
+        assert_eq!((s.backend.sets,s.backend.presses),(0,1));
+        // Repeat recovery: marker blocks second press, sets stay 0.
+        let mut s=Sender{backend:Fake::new(vec![
+            Ok(data("msg",before.clone())),Ok(data("msg",before.clone())),
+            Ok(data("msg",before.clone())),Ok(data("msg",before.clone())),
+            Ok(data("",vec![row("hi"),row("msg")]))]),pause:p.0.clone()};
+        assert_eq!(s.send_inner_proof("msg",&before,"gpt:9",Some(&proof),
+            Some(&proof_path)),Err(16));
         assert_eq!((s.backend.sets,s.backend.presses),(0,0));
+        // Backlog continues: next normal message sends after recovery.
+        let after=vec![row("hi"),row("msg")];
+        let mut s=Sender{backend:Fake::new(vec![
+            Ok(data("",after.clone())),Ok(data("next",after.clone())),
+            Ok(data("next",after.clone())),
+            Ok(data("",vec![row("hi"),row("msg"),row("next")]))]),pause:p.0.clone()};
+        assert_eq!(s.send_message("next",&after),Ok("full_history"));
+        let _=fs::remove_file(&proof_path);
+        let _=fs::remove_file(proof_path.with_extension("recovery-press"));
         // Trim-only readback never authorizes press.
         let mut s=Sender{backend:Fake::new(vec![
             Ok(data("",before.clone())),Ok(data("msg\n",before.clone()))]),

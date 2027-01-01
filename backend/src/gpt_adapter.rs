@@ -309,6 +309,7 @@ pub struct RecoverProof {
     /// write_pending needs a fresh exact readback before a first press.
     /// Only readback permits disposal. maybe_submitted is reconcile-only.
     pub stage: String,
+    pub body: Option<String>,
     /// PR90 rework: REAL last pre-submit user sequence, persisted
     /// in the proof file by the sender (initial scan users, proven
     /// equal to the prepress scan users before any press). Empty =
@@ -369,7 +370,7 @@ pub fn read_proof_file(path: &Path, message_id: &str,
         fingerprint: fp.into(),
         reason: "proof_file".into(),
         stage: stage.into(),
-        pre_submit_users,
+        pre_submit_users, body: v["body"].as_str().map(str::to_owned),
     })
 }
 /// 0115A r3: the ONE submit_not_taken serialization, shared by
@@ -440,7 +441,7 @@ pub fn parse_35(out: &str, body: &str, message_id: &str) -> Option<SendOutcome> 
                     message_id: message_id.into(),
                     fingerprint: body_fingerprint(body),
                     reason: reason.into(),
-                    stage: "readback".into(), pre_submit_users: vec![],
+                    stage: "readback".into(), pre_submit_users: vec![], body: None,
                 }))
             } else { None }
         }
@@ -461,7 +462,7 @@ pub fn parse_35(out: &str, body: &str, message_id: &str) -> Option<SendOutcome> 
                             message_id: message_id.into(),
                             fingerprint: body_fingerprint(body),
                             reason: "submit_not_taken".into(),
-                            stage: "readback".into(), pre_submit_users: vec![],
+                            stage: "readback".into(), pre_submit_users: vec![], body: None,
                         })),
                     (1..=3, Some("maybe_submitted"), Some(true)) =>
                         Some(SendOutcome::Recoverable(RecoverProof {
@@ -469,7 +470,7 @@ pub fn parse_35(out: &str, body: &str, message_id: &str) -> Option<SendOutcome> 
                             message_id: message_id.into(),
                             fingerprint: body_fingerprint(body),
                             reason: "submit_not_taken".into(),
-                            stage: "maybe_submitted".into(), pre_submit_users: vec![],
+                            stage: "maybe_submitted".into(), pre_submit_users: vec![], body: None,
                         })),
                     (0, Some("unproven"), _) =>
                         Some(SendOutcome::Failed(
@@ -968,7 +969,7 @@ impl GptAdapter {
                         | "draft_empty" | "unreadable")) => s,
                     _ => "unknown",
                 };
-                SendOutcome::Failed(format!("prewrite_code=34:{reason}"))
+                SendOutcome::Failed(match v["draft_fingerprint"].as_str() { Some(fp) => format!("prewrite_code=34:{reason}:{fp}"), None => format!("prewrite_code=34:{reason}") })
             }
             Err(AdapterError::WorkerFailed(code, _))
                 if matches!(code, 12 | 17 | 30 | 31 | 32 | 33) =>
@@ -1218,7 +1219,7 @@ mod tests {
         assert!(parse_35(&stageless, "msg", "gpt:7").is_none());
         // Latest-stage merge: file maybe_submitted beats stale
         // readback; missing file on recovery downgrades.
-        let rec = RecoverProof { session: "s".into(),
+        let rec = RecoverProof { session: "s".into(), body: None,
             message_id: "gpt:7".into(), fingerprint: fp.clone(),
             reason: "r".into(), stage: "readback".into(), pre_submit_users: vec!["a".into()] };
         let mut other = rec.clone();
@@ -1330,7 +1331,7 @@ mod tests {
         let after = vec![t("user","b"), t("assistant","rX"),
                          t("user","msg")];
         let ev = vec!["a".to_string(), "b".to_string()];
-        let proof = RecoverProof { session: "s".into(),
+        let proof = RecoverProof { session: "s".into(), body: None,
             message_id: "gpt:7".into(),
             fingerprint: body_fingerprint("msg"), reason: "r".into(),
             stage: "maybe_submitted".into(),
@@ -1402,7 +1403,7 @@ mod tests {
         let after = vec![t("user","b"), t("assistant","rX"),
                          t("user","msg")];
         let scan = (Some("s".to_string()), after.clone());
-        let proof = RecoverProof { session: "s".into(),
+        let proof = RecoverProof { session: "s".into(), body: None,
             message_id: "gpt:7".into(),
             fingerprint: body_fingerprint("msg"),
             reason: "history_changed".into(),

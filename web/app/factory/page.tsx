@@ -2,7 +2,7 @@
 import {createContext,useCallback,useContext,useEffect,useRef,useState,type ReactNode} from 'react';
 import AnimatedNumber from '../../components/AnimatedNumber';
 import './factory.css';
-import {Badge,Button,RadioGroup,Select,Separator,Tabs,TextArea} from '@radix-ui/themes';
+import {Badge,Button,RadioGroup,Select,Tabs,TextArea} from '@radix-ui/themes';
 import {useFactoryStore, type Snapshot, type Counts, type Event} from '../../lib/store';
 import {pendingLevel,pendingLevelText,heartbeatCountdown,trackQueue,type QueueTrack} from '../../lib/alarm';
 import {validCount,isGptReadFailEvent,readStateNote,isRecovered,recoveryNote,newestFirst} from '../../lib/readfail';
@@ -644,19 +644,20 @@ function durationText(ms:number){
 function TaskDrawer({d,repository,generatedAtMs,openTasks}:{d:NonNullable<Snapshot['currentTask']>;repository?:string;generatedAtMs?:number;openTasks:()=>void}){
  const checks=d.checks??[];
  const section=(kind:string)=>{const rows=checks.filter(c=>c.kind===kind);
-  return <><h4>{kind}（{rows.filter(c=>c.result==='Pass').length}/{rows.length} Pass）</h4>
-  {rows.length?rows.map(c=><article key={c.id}><div className="pair"><span>{c.id}</span><span className={'dot '+(c.result==='Pass'?'g':c.result==='Fail'?'a':'muted')}>{c.result}</span></div><Markdown text={c.text}/>{c.evidence&&<><small>验收证据</small><Markdown text={c.evidence}/></>}</article>):<p className="muted">未定义</p>}</>;};
+  const pass=rows.filter(c=>c.result==='Pass').length;
+  return <section className="drawer-section"><div className="pair"><h4>{kind}</h4><span>{pass}/{rows.length} Pass</span></div><div className="track" aria-label={kind+' 通过比例'}>{rows.length>0&&<i style={{width:percent(pass/rows.length*100)+'%'}}/>}</div>
+  {rows.length?rows.map(c=><article key={c.id}><div className="pair"><span>{c.id}</span><span className={'dot '+(c.result==='Pass'?'g':c.result==='Fail'?'a':'muted')}>{c.result}</span></div><Markdown text={c.text}/>{c.evidence&&<><small>验收证据</small><Markdown text={c.evidence}/></>}</article>):<p className="muted">未定义</p>}</section>;};
  const fact=(name:string,value?:string|number|null)=><div className="pair"><em>{name}</em><span>{value??'—'}</span></div>;
  return <><h3>{d.id} · {d.title}</h3>
- {fact('状态',state(d.status))}{fact('负责人',d.assignee??'未指派')}{fact('优先级',d.priority)}
+ <div className="drawer-facts">{fact('状态',state(d.status))}{fact('负责人',d.assignee??'未指派')}{fact('优先级',d.priority)}
  {fact('里程碑',d.milestoneId)}{fact('分支',d.branch)}
  <div className="pair"><em>PR</em><span>{d.prNumber?(prUrl(repository,d.prNumber)?<a href={prUrl(repository,d.prNumber)!} target="_blank" rel="noreferrer noopener">#{d.prNumber}</a>:'#'+d.prNumber):'—'}</span></div>
  {fact('revision',d.revision)}{fact('创建',timeText(Date.parse(d.createdAt)))}
  {fact('更新',timeText(Date.parse(d.updatedAt)))}{fact('完成',d.completedAt?timeText(Date.parse(d.completedAt)):null)}
- {fact(d.completedAt?'实际耗时（创建→完成）':'已耗时（创建→快照）',durationText((d.completedAt?Date.parse(d.completedAt):(generatedAtMs??NaN))-Date.parse(d.createdAt)))}
- <h4>任务描述 / 目标 / 设计引用</h4><Markdown text={d.description}/>
- <h4>阻塞</h4><Markdown text={d.blocker??'无已记录阻塞'}/>
- {d.resolutionNote&&<><h4>处置说明</h4><Markdown text={d.resolutionNote}/></>}
+ {fact(d.completedAt?'实际耗时（创建→完成）':'已耗时（创建→快照）',durationText((d.completedAt?Date.parse(d.completedAt):(generatedAtMs??NaN))-Date.parse(d.createdAt)))}</div>
+ <section className="drawer-section"><h4>任务描述 / 目标 / 设计引用</h4><Markdown text={d.description}/></section>
+ <section className="drawer-section"><h4>阻塞</h4><Markdown text={d.blocker??'无已记录阻塞'}/></section>
+ {d.resolutionNote&&<section className="drawer-section"><h4>处置说明</h4><Markdown text={d.resolutionNote}/></section>}
  {section('DoR')}{section('DoD')}
  <button className="drawer-item" onClick={openTasks}>查看全部任务 ›</button></>;
 }
@@ -668,8 +669,8 @@ function Detail({type,task,project,close,selection,offset,setOffset,onTask,onMes
  if(!type)return null;
  const p=projects?.find(x=>x.id===project),rows=[...new Map((recent??[]).map(r=>[r.id,r])).values()].sort((a,b)=>b.atMs-a.atMs),message=rows.find(r=>r.id===messageId);
  return <dialog ref={dialog} className="drawer" aria-labelledby="drawer-title" onCancel={e=>{e.preventDefault();close();}} onClick={e=>{if(e.target===e.currentTarget&&e.clientX<e.currentTarget.getBoundingClientRect().left)close();}}>
- <div className="drawer-head"><h2 id="drawer-title">{{task:'任务详情',tasks:'项目任务',alerts:'告警中心',communication:'通信记录',message:'通信详情',settings:'设置',metric:'指标详情'}[type]}</h2><Badge variant="soft" color={stale?'amber':snap?'green':'gray'}>{stale?'数据过期':snap?'实时':'未取得'}</Badge><button className="drawer-close" aria-label="关闭" onClick={close}>×</button></div>
- <div className="drawer-body"><p className="muted">快照生成 {snap?new Date(snap.generatedAtMs).toLocaleString():'—'} · 本批事件 {snap?.events.length??'—'}</p><Separator size="4" my="2"/>
+ <div className="drawer-head"><h2 id="drawer-title">{{task:'任务详情',tasks:'项目任务',alerts:'告警中心',communication:'通信记录',message:'通信详情',settings:'设置',metric:'指标详情'}[type]}</h2><button className="drawer-close" aria-label="关闭" onClick={close}>×</button></div>
+ <div className="drawer-body"><div className="drawer-meta"><Badge variant="soft" color={stale?'amber':snap?'green':'gray'}>{stale?'数据过期':snap?'实时':'未取得'}</Badge><span>快照生成 {snap?new Date(snap.generatedAtMs).toLocaleString():'—'} · 本批事件 {snap?.events.length??'—'}</span></div>
  {type==='alerts'?(!alerts?<p>告警数据未取得</p>:alerts.length?alerts.map((a,i)=><article key={i}><div className="pair"><em>等级</em><span>快照未提供</span></div><div className="pair"><em>来源</em><span>快照未提供</span></div><div className="pair"><em>发生时间</em><span>快照未提供</span></div><div className="pair"><em>当前状态</em><span>存在于当前快照告警列表</span></div><div className="pair"><em>诊断原文</em><span>{a}</span></div></article>):<p>当前无已记录告警</p>):type==='communication'?<><p className="muted">本运行实例 · 当前快照可取得的最近 {rows.length} 条（非完整历史）</p>{!recent?<p>通信数据未取得</p>:rows.length?rows.map(r=><button className="drawer-item" key={r.id} onClick={()=>onMessage(r.id)}><div className="pair"><MessageDirection row={r}/><MessageStatus row={r}/></div><p>{r.preview.replace(/^\[taskId=[^\]]+\]\s*/,'')||'—'}</p><small>{timeText(r.atMs)} · {r.reasonCode??r.kind}</small></button>):<p>本运行实例暂无记录</p>}</>
  :type==='message'?<>{message?<><article><div className="pair"><em>时间</em>{timeText(message.atMs)}</div><div className="pair"><em>方向</em><MessageDirection row={message}/></div><div className="pair"><em>送达状态</em><MessageStatus row={message}/></div><div className="pair"><em>关联任务</em>{(()=>{const t=message.taskId?snap?.tasks?.items.find(x=>x.id===message.taskId):undefined;return t?t.id+(t.prNumber?' · PR'+t.prNumber:''):'—';})()}</div><div className="pair"><em>原因</em>{message.reasonCode??'—'}</div><div className="pair"><em>尝试次数</em>{message.attempts??'—'}</div><div className="pair"><em>确认耗时</em>{(()=>{const a=message.history?.find(h=>h.state==='attempting'),d=message.history?.find(h=>h.state==='delivered');return a&&d&&message.history!.length<20&&d.atMs>=a.atMs?((d.atMs-a.atMs)/1000).toFixed(1)+'秒':'未知';})()}</div><h3>生命周期</h3>{message.history?.length?message.history.map((h,i)=><div className="pair" key={i}><em>{timeText(h.atMs)}</em><span>{h.state}{h.reasonCode?' · '+h.reasonCode:''}</span></div>):<p>无历史记录</p>}{message.history&&message.history.length>=20&&<small>仅显示最近20条，更早历史已截断</small>}<h3>消息摘要</h3><p>{message.preview.replace(/^\[taskId=[^\]]+\]\s*/,'')||'—'}</p><small>现有快照仅提供摘要，不代表完整正文或完整送达过程。</small></article></>:<p>该记录已不在当前快照范围内。</p>}<button className="drawer-item" onClick={openList}>查看通信记录 ›</button></>
  :type==='tasks'?<><h3>研发指标</h3><div className="metrics">{(['completed','inProgress','pendingTasks','completionRate','completedToday','cancelled','dorOk','dodOk','dorReady','dorNotReady','dorUnspecified'] as const).map(id=><Metric id={id} key={id}/>)}</div><h3>任务列表</h3>{snap?.tasks?.items.map(t=><button key={t.id} className="drawer-item" onClick={()=>onTask(t.id)}><small>{t.id} · {state(t.status)}{t.prNumber?' · PR '+t.prNumber:''}</small><p>{t.title}</p></button>)}{snap?.tasks&&snap.tasks.total>snap.tasks.limit&&<div className="pair"><Button size="1" disabled={offset===0} onClick={()=>setOffset(Math.max(0,offset-snap.tasks!.limit))}>上一页</Button><small>{snap.tasks.offset+1}–{snap.tasks.offset+snap.tasks.items.length} / {snap.tasks.total}</small><Button size="1" disabled={offset+snap.tasks.limit>=snap.tasks.total} onClick={()=>setOffset(offset+snap.tasks!.limit)}>下一页</Button></div>}</>

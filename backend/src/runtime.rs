@@ -1036,11 +1036,12 @@ impl Runtime {
     /// none awaiting another. ticks=0 runs forever (production).
     fn reconcile_acked(&self, gpt: &GptAdapter) {
         let ids: Vec<String> = self.states.lock().unwrap().iter().filter(|(id,st)| id.starts_with("gpt:") && matches!(st, State::Recoverable{..}|State::Parked{ack_confirmed:true,..})).map(|(id,_)|id.clone()).collect();
+        if ids.is_empty() { return; }
+        let scan = gpt.read_snapshot().unwrap_or_default();
         for id in ids {
             let Some(proof)=read_proof_file(&self.proof_file(&id),&id,None) else {continue};
             let Some(body)=proof.body.clone() else {continue};
             let before: Vec<Turn> = proof.pre_submit_users.iter().map(|t|Turn{role:"user".into(),text:t.clone()}).collect();
-            let scan = gpt.read_snapshot().unwrap_or_default();
             if reconcile_confirm_proof(&proof,&scan,&before,&body)
                 && matches!(self.state_of(&id), Some(State::Recoverable{..}|State::Parked{ack_confirmed:true,..})) {
                 if self.commit(&id,Some(State::Delivered)) { eprintln!("reconcile_acked delivered id={id}"); } else { eprintln!("reconcile_acked persist_failed id={id}"); }

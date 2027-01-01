@@ -639,7 +639,9 @@ impl<B: AxBackend> Sender<B> {
         // R28: claim the one recovery press only after all
         // validation, immediately before AXPress.
         if recover.is_some_and(|p| p.stage == "maybe_submitted") {
-            if let Some(path) = proof_file {
+            let Some(path) = proof_file else { return Err(16); };
+            {
+                let path = path;
                 let marker = path.with_extension("recovery-press");
                 use std::io::Write;
                 let claimed = std::fs::OpenOptions::new().write(true)
@@ -1207,12 +1209,35 @@ mod tests {
         // Murphy ruling: maybe_submitted own draft recovery-presses once.
         let proof=ProofIn{session:"s".into(),message_id:"gpt:9".into(),pre_submit_users:vec![],
             fingerprint:body_fingerprint("msg"),stage:"maybe_submitted".into()};
+        let proof_path=std::env::temp_dir().join(format!(
+            "bridge2-proof-{}-{}",std::process::id(),
+            NEXT.fetch_add(1,Ordering::Relaxed)));
+        assert!(write_proof_stage(&proof_path,"s","gpt:9","msg",
+            "maybe_submitted",&["hi"],true));
         let mut s=Sender{backend:Fake::new(vec![
             Ok(data("msg",before.clone())),Ok(data("msg",before.clone())),
             Ok(data("msg",before.clone())),Ok(data("msg",before.clone())),
             Ok(data("",vec![row("hi"),row("msg")]))]),pause:p.0.clone()};
-        assert_eq!(s.send_inner("msg",&before,"gpt:9",Some(&proof)),Ok("full_history"));
+        assert_eq!(s.send_inner_proof("msg",&before,"gpt:9",Some(&proof),
+            Some(&proof_path)),Ok("full_history"));
         assert_eq!((s.backend.sets,s.backend.presses),(0,1));
+        // Repeat recovery: marker blocks second press, sets stay 0.
+        let mut s=Sender{backend:Fake::new(vec![
+            Ok(data("msg",before.clone())),Ok(data("msg",before.clone())),
+            Ok(data("msg",before.clone())),Ok(data("msg",before.clone())),
+            Ok(data("",vec![row("hi"),row("msg")]))]),pause:p.0.clone()};
+        assert_eq!(s.send_inner_proof("msg",&before,"gpt:9",Some(&proof),
+            Some(&proof_path)),Err(16));
+        assert_eq!((s.backend.sets,s.backend.presses),(0,0));
+        // Backlog continues: next normal message sends after recovery.
+        let after=vec![row("hi"),row("msg")];
+        let mut s=Sender{backend:Fake::new(vec![
+            Ok(data("",after.clone())),Ok(data("next",after.clone())),
+            Ok(data("next",after.clone())),
+            Ok(data("",vec![row("hi"),row("msg"),row("next")]))]),pause:p.0.clone()};
+        assert_eq!(s.send_message("next",&after),Ok("full_history"));
+        let _=fs::remove_file(&proof_path);
+        let _=fs::remove_file(proof_path.with_extension("recovery-press"));
         // Trim-only readback never authorizes press.
         let mut s=Sender{backend:Fake::new(vec![
             Ok(data("",before.clone())),Ok(data("msg\n",before.clone()))]),

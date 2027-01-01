@@ -373,7 +373,7 @@ impl<B: AxBackend> Sender<B> {
         let resume = draft == message;
         if let Some(p) = recover {
             if p.session != s.session || p.message_id != message_id
-                || !matches!(p.stage.as_str(), "readback" | "write_pending")
+                || !matches!(p.stage.as_str(), "readback" | "write_pending" | "maybe_submitted")
                 || p.fingerprint != body_fingerprint(message) {
                 eprintln!("sender proof_mismatch reason=identity_mismatch session_ok={} id_ok={} stage_ok={} fp_ok={} stage={} message_id={message_id}", p.session==s.session, p.message_id==message_id, matches!(p.stage.as_str(),"readback"|"write_pending"|"maybe_submitted"), p.fingerprint==body_fingerprint(message), p.stage); return Err(draft_blocked("proof_mismatch"));
             }
@@ -1192,13 +1192,15 @@ mod tests {
         let raw=fs::read_to_string(&proof_path).unwrap();
         assert!(raw.contains("\"stage\":\"readback\""));
         let _=fs::remove_file(&proof_path);
-        // Next round: maybe_submitted credential never presses.
+        // Murphy ruling: maybe_submitted own draft recovery-presses once.
         let proof=ProofIn{session:"s".into(),message_id:"gpt:9".into(),pre_submit_users:vec![],
             fingerprint:body_fingerprint("msg"),stage:"maybe_submitted".into()};
         let mut s=Sender{backend:Fake::new(vec![
-            Ok(data("msg",before.clone()))]),pause:p.0.clone()};
-        assert_eq!(s.send_inner("msg",&before,"gpt:9",Some(&proof)),Err(34));
-        assert_eq!((s.backend.sets,s.backend.presses),(0,0));
+            Ok(data("msg",before.clone())),Ok(data("msg",before.clone())),
+            Ok(data("msg",before.clone())),Ok(data("msg",before.clone())),
+            Ok(data("",vec![row("hi"),row("msg")]))]),pause:p.0.clone()};
+        assert_eq!(s.send_inner("msg",&before,"gpt:9",Some(&proof)),Ok("full_history"));
+        assert_eq!((s.backend.sets,s.backend.presses),(0,1));
         // Trim-only readback never authorizes press.
         let mut s=Sender{backend:Fake::new(vec![
             Ok(data("",before.clone())),Ok(data("msg\n",before.clone()))]),

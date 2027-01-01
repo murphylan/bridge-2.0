@@ -237,7 +237,7 @@ fn recovery_ready(stage: &str, snap: &Snapshot, now: u64, heartbeat_ms: u64) -> 
     // valid+fresh only: no extra stable wait (deleted ruling);
     // uncertain submissions remain reconcile-only.
     snap.fresh(now, heartbeat_ms)
-        && matches!(stage, "write_pending" | "readback")
+        && matches!(stage, "write_pending" | "readback" | "maybe_submitted")
 }
 // No scan or stale evidence must not keep the head alive past its deadline.
 // A verified draft at the retry limit can still enter safe disposal.
@@ -298,6 +298,16 @@ fn proof_file_path(state_file: &Path, id: &str) -> PathBuf {
         else { '-' }).collect();
     PathBuf::from(format!("{}.proof-{}.json",
                            state_file.display(), sanitized))
+}
+/// Murphy ruling: own residual draft may be recovery-pressed once
+/// even at maybe_submitted; persisted marker prevents repeats.
+fn claim_recovery_press(state_file: &Path, id: &str) -> bool {
+    let marker = proof_file_path(state_file, id).with_extension("recovery-press");
+    use std::io::Write;
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(&marker) {
+        Ok(mut f) => f.write_all(b"1").is_ok() && f.sync_all().is_ok(),
+        Err(_) => false,
+    }
 }
 fn unknown_expired(first_unknown_ms: u64, now: u64) -> bool {
     now.saturating_sub(first_unknown_ms) >= UNKNOWN_LIMIT_MS
@@ -872,6 +882,10 @@ impl Runtime {
     ) -> Option<SendOutcome> {
         if self.send_still_running(target) {
             return None;
+        }
+        if proof.as_ref().is_some_and(|p| p.stage == "maybe_submitted")
+            && !claim_recovery_press(&self.state_file, id) {
+            return Some(SendOutcome::Unknown("recovery_press_used".into()));
         }
         let send_guard = guard;
         let (g, m, body, before) = (gpt.clone(), muse.clone(), body.to_string(), before.to_vec());
@@ -2894,7 +2908,7 @@ impl Runtime {
                                             if let Some(b) = pr.body.clone() {
                                                 let bf: Vec<Turn> = pr.pre_submit_users.iter().map(|u| Turn { role: "user".into(), text: u.clone() }).collect();
                                                 let (g, i, pr2) = (gpt.clone(), pr.message_id.clone(), pr.clone());
-                                                let outcome = tokio::task::spawn_blocking(move || { let scan = g.read_snapshot().unwrap_or_default(); if reconcile_confirm_proof(&pr2, &scan, &bf, &b) { return ClearOutcome::Delivered; } if pr2.stage == "readback" || pr2.stage == "write_pending" { match g.send_recover_proof(&b,&bf,&i,Some(&pr2),None){SendOutcome::Delivered(_)=>ClearOutcome::Delivered,_=>ClearOutcome::Retry} } else { ClearOutcome::Retry } }).await.unwrap_or(ClearOutcome::Retry);
+                                                let outcome = if pr.stage == "maybe_submitted" && !claim_recovery_press(&self.state_file, &pr.message_id) { ClearOutcome::Retry } else { tokio::task::spawn_blocking(move || { let scan = g.read_snapshot().unwrap_or_default(); if reconcile_confirm_proof(&pr2, &scan, &bf, &b) { return ClearOutcome::Delivered; } if matches!(pr2.stage.as_str(), "readback" | "write_pending" | "maybe_submitted") { match g.send_recover_proof(&b,&bf,&i,Some(&pr2),None){SendOutcome::Delivered(_)=>ClearOutcome::Delivered,_=>ClearOutcome::Retry} } else { ClearOutcome::Retry } }).await.unwrap_or(ClearOutcome::Retry) };
                                                 eprintln!("deliver {target} seq={seq} own_draft_recovery outcome={outcome:?} prior={}", pr.message_id);
                                                 if outcome == ClearOutcome::Delivered { if !self.commit(&pr.message_id, Some(State::Delivered)) { eprintln!("own_draft persist_delivered_failed id={}", pr.message_id); return DeliverResult::Error("persist_own_draft_delivered".into()); } } else if outcome == ClearOutcome::Cleared {
                                                     if !self.commit(&pr.message_id, Some(State::Recoverable { before: pr.pre_submit_users.iter().map(|u| Turn { role: "user".into(), text: u.clone() }).collect(), started_ms: now_ms(), session: pr.session.clone(), message_id: pr.message_id.clone(), fingerprint: pr.fingerprint.clone(), stage: pr.stage.clone(), reason: "own_draft_cleared_reconcile_pending".into(), attempts: 0 })) { eprintln!("own_draft persist_failed id={}", pr.message_id); return DeliverResult::Error("persist_own_draft_recovery".into()); }
@@ -3067,7 +3081,7 @@ mod tests {
         }
         let at = snap.observed_at_ms;
         assert!(recovery_ready("readback", &snap, at + 5_000, 5_000));
-        for stage in ["maybe_submitted", "unknown", ""] {
+        for stage in ["unknown", ""] {
             assert!(!recovery_ready(stage, &snap, at + 5_000, 5_000));
         }
         for stage in ["readback", "write_pending"] {
@@ -4403,6 +4417,15 @@ mod tests {
         crate::collaboration::set(&dir, false).unwrap();
         let _ = std::fs::remove_file(&file);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn recovery_press_claimed_once() {
+        let dir = std::env::temp_dir().join(format!("bridge-recpress-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = dir.join("state.txt");
+        assert!(claim_recovery_press(&state, "gpt:99"));
+        assert!(!claim_recovery_press(&state, "gpt:99"));
+        assert!(claim_recovery_press(&state, "gpt:100"));
     }
     #[test]
     fn draft_probes_preserved_across_patrols() {

@@ -199,6 +199,7 @@ pub struct Task {
     pub created_at: String,
     pub updated_at: String,
     pub completed_at: Option<String>,
+    pub started_at: Option<String>,
     pub revision: i64,
 }
 #[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
@@ -442,7 +443,7 @@ pub struct Factory {
     pool: SqlitePool,
 }
 
-const TASK_COLS:&str="id,project_id,title,description,priority,status,assignee,branch,pr_number,blocker,milestone_id,resolution_note,created_at,updated_at,completed_at,revision";
+const TASK_COLS:&str="id,project_id,title,description,priority,status,assignee,branch,pr_number,blocker,milestone_id,resolution_note,created_at,updated_at,completed_at,started_at,revision";
 fn task_from_row(r: &sqlx::sqlite::SqliteRow) -> Result<Task, FactoryError> {
     Ok(Task {
         id: r.try_get("id").map_err(db_err)?,
@@ -460,6 +461,7 @@ fn task_from_row(r: &sqlx::sqlite::SqliteRow) -> Result<Task, FactoryError> {
         created_at: r.try_get("created_at").map_err(db_err)?,
         updated_at: r.try_get("updated_at").map_err(db_err)?,
         completed_at: r.try_get("completed_at").map_err(db_err)?,
+        started_at: r.try_get("started_at").unwrap_or(None),
         revision: r.try_get("revision").map_err(db_err)?,
     })
 }
@@ -823,11 +825,14 @@ impl Factory {
         } else {
             None
         };
+        let started = if status == TaskStatus::InProgress && old.status != TaskStatus::InProgress {
+            Some(now.clone())
+        } else { old.started_at.clone() };
         let pick = |v: &Option<Option<String>>, o: &Option<String>| match v {
             Some(x) => x.clone(),
             None => o.clone(),
         };
-        let res=sqlx::query("UPDATE tasks SET title=?,description=?,priority=?,status=?,assignee=?,branch=?,pr_number=?,blocker=?,milestone_id=?,resolution_note=?,updated_at=?,completed_at=?,revision=revision+1 WHERE id=? AND revision=?")
+        let res=sqlx::query("UPDATE tasks SET title=?,description=?,priority=?,status=?,assignee=?,branch=?,pr_number=?,blocker=?,milestone_id=?,resolution_note=?,updated_at=?,completed_at=?,started_at=?,revision=revision+1 WHERE id=? AND revision=?")
             .bind(patch.title.clone().unwrap_or_else(||old.title.clone()))
             .bind(patch.description.clone().unwrap_or_else(||old.description.clone()))
             .bind(patch.priority.unwrap_or(old.priority)).bind(status.as_str())
@@ -835,7 +840,7 @@ impl Factory {
             .bind(match patch.pr_number{Some(x)=>x,None=>old.pr_number})
             .bind(pick(&patch.blocker,&old.blocker)).bind(pick(&patch.milestone_id,&old.milestone_id))
             .bind(pick(&patch.resolution_note,&old.resolution_note))
-            .bind(&now).bind(&completed).bind(id).bind(expected)
+            .bind(&now).bind(&completed).bind(&started).bind(id).bind(expected)
             .execute(&mut *tx).await.map_err(db_err)?;
         if res.rows_affected() == 0 {
             return Err(FactoryError::Conflict {

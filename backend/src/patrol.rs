@@ -570,18 +570,20 @@ impl Patrol {
                 let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
                 let Ok(p) = serde_json::from_value::<Pending>(v["pending"].clone()) else { continue };
                 if ch.find_publish(&p.stream, &p.target, &p.id, &p.body).await.is_some() {
-                    let _ = std::fs::remove_file(e.path()); break;
+                    let _ = std::fs::remove_file(e.path()); continue;
                 }
+                let same_session = session.map_or(p.after.session.is_none(),
+                    |id| p.after.session.as_deref() == Some(id));
                 if let Some(stream) = ch.publish_stream().await {
                     let expired = now_ms().checked_sub(p.at_ms)
                         .is_some_and(|age| age >= stream.duplicate_window_ms);
-                    if expired && p.stream.same_generation(&stream)
-                        && Self::publish_intent(agent, &p, ch).await.is_some() {
-                        outcome.published += 1;
-                        let _ = std::fs::remove_file(e.path());
+                    if expired && same_session && p.stream.same_generation(&stream) {
+                        if let Some(ack) = Self::publish_intent(agent, &p, ch).await {
+                            if !ack.duplicate { outcome.published += 1; }
+                            let _ = std::fs::remove_file(e.path());
+                        }
                     }
-                }
-                break; // one per tick, never blocks B/C
+                } // each archived gets a chance; A failure skips to B/C
             }
         }
         let cp = self.states[idx].as_ref().expect("loaded").clone();

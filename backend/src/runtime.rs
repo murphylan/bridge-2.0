@@ -1035,7 +1035,7 @@ impl Runtime {
     /// target deliver tasks, all subscribing the unique Heartbeat,
     /// none awaiting another. ticks=0 runs forever (production).
     fn reconcile_acked(&self, gpt: &GptAdapter) {
-        let ids: Vec<String> = self.states.lock().unwrap().iter().filter(|(id,st)| id.starts_with("gpt:") && matches!(st, State::Recoverable{..}|State::Parked{ack_confirmed:true,..})).map(|(id,_)|id.clone()).collect();
+        let ids: Vec<String> = self.states.lock().unwrap().iter().filter(|(id,st)| id.starts_with("gpt:") && matches!(st, State::Parked{ack_confirmed:true,..})).map(|(id,_)|id.clone()).collect();
         if ids.is_empty() { return; }
         let scan = gpt.read_snapshot().unwrap_or_default();
         for id in ids {
@@ -1043,7 +1043,7 @@ impl Runtime {
             let Some(body)=proof.body.clone() else {continue};
             let before: Vec<Turn> = proof.pre_submit_users.iter().map(|t|Turn{role:"user".into(),text:t.clone()}).collect();
             if reconcile_confirm_proof(&proof,&scan,&before,&body)
-                && matches!(self.state_of(&id), Some(State::Recoverable{..}|State::Parked{ack_confirmed:true,..})) {
+                && matches!(self.state_of(&id), Some(State::Parked{ack_confirmed:true,..})) {
                 if self.commit(&id,Some(State::Delivered)) { eprintln!("reconcile_acked delivered id={id}"); } else { eprintln!("reconcile_acked persist_failed id={id}"); }
             }
         }
@@ -1182,7 +1182,7 @@ impl Runtime {
                         // Never notify on invalidate/busy: gate
                         // would fail; heartbeat still drives the
                         // gate-exception/batch timing.
-                        watch_notify.notify_one(); if let Some(t)=&gpt_turns { rt.reconcile_acked(&gpt); }
+                        watch_notify.notify_one();
                     }
                     let info = ch.consumer_info(agent.other().subject()).await;
                     if let Some(t) = crate::telemetry::global() {
@@ -1320,6 +1320,11 @@ impl Runtime {
                             DeliverResult::Done => continue,
                             DeliverResult::Idle => {
                                 idle = true;
+                                if target == "gpt" {
+                                    if let Some(_g) = crate::collaboration::enter() {
+                                        rt.reconcile_acked(&gpt);
+                                    }
+                                }
                                 break;
                             }
                             _ => break,
@@ -3964,9 +3969,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("bridge-t0124-{run}")); std::fs::create_dir_all(&dir).unwrap();
         let body1 = format!("T0124RESIDUE-{run}"); let body2 = format!("T0124NEXT-{run}");
         let fp = crate::gpt_adapter::body_fingerprint(&body1);
-        let ax = dir.join("fake-ax.sh"); std::fs::write(&ax, format!("#!/bin/sh\nprintf '%s\\n' '[{{\"session\":\"s\",\"role\":\"user\",\"text\":\"before\"}},{{\"session\":\"s\",\"role\":\"user\",\"text\":\"{body1}\"}}]'\n")).unwrap();
+        let ax = dir.join("fake-ax.sh"); std::fs::write(&ax, format!("#!/bin/sh\nif [ -f '{dir}/echo' ]; then printf '%s\\n' '[{{\"session\":\"s\",\"role\":\"user\",\"text\":\"before\"}},{{\"session\":\"s\",\"role\":\"user\",\"text\":\"{body1}\"}}]'; else printf '%s\\n' '[{{\"session\":\"s\",\"role\":\"user\",\"text\":\"before\"}}]'; fi\n", dir=dir.display())).unwrap();
+        assert!(!dir.join("echo").exists());
         let sender = dir.join("fake-sender.sh");
-        std::fs::write(&sender, format!("#!/bin/sh\ncat > '{dir}/req.json'\necho x >> '{dir}/starts'\nif grep -q clear_own_draft '{dir}/req.json'; then printf '%s\\n' '{{\"sent\":true,\"echo_confirmed\":true,\"ledger_fresh_echo\":true,\"ledger_echo_proof\":\"cleared\"}}'; exit 0; fi\nif [ ! -f '{dir}/cleared' ]; then touch '{dir}/cleared'; printf '%s\\n' '{{\"kind\":\"draft_blocked\",\"reason\":\"foreign_draft\",\"draft_fingerprint\":\"{fp}\"}}'; exit 34; fi\nprintf '%s\\n' '{{\"sent\":true,\"echo_confirmed\":true,\"ledger_fresh_echo\":true,\"ledger_echo_proof\":\"unique_user_tail\"}}'\n", dir=dir.display())).unwrap();
+        std::fs::write(&sender, format!("#!/bin/sh\ncat > '{dir}/req.json'\necho x >> '{dir}/starts'\nif grep -q clear_own_draft '{dir}/req.json'; then printf '%s\\n' '{{\"sent\":true,\"echo_confirmed\":true,\"ledger_fresh_echo\":true,\"ledger_echo_proof\":\"cleared\"}}'; exit 0; fi\nif [ ! -f '{dir}/cleared' ]; then touch '{dir}/cleared'; printf '%s\\n' '{{\"kind\":\"draft_blocked\",\"reason\":\"foreign_draft\",\"draft_fingerprint\":\"{fp}\"}}'; exit 34; fi\ntouch '{dir}/echo'\nprintf '%s\\n' '{{\"sent\":true,\"echo_confirmed\":true,\"ledger_fresh_echo\":true,\"ledger_echo_proof\":\"unique_user_tail\"}}'\n", dir=dir.display())).unwrap();
         let muse_cli = dir.join("fake-muse.sh"); std::fs::write(&muse_cli, "#!/bin/sh\ncase \"$1\" in\nhistory) echo '[{\"role\":\"user\",\"text\":\"hi\"}]' ;;\nwatch) echo '{\"event\":\"task.status\",\"status\":\"idle\"}' ;;\nstatus) echo '{\"sessions\":1}' ;;\nthreads) echo '[{\"session_id\":\"sess-1\"}]' ;;\n*) echo '{}' ;;\nesac\n").unwrap();
         for f in [&ax,&sender,&muse_cli] { std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755)).unwrap(); }
         let stream = format!("AGENT_T0124_{run}"); let ch = Arc::new(Channel::connect_stream(&url,&stream,None).await.unwrap());

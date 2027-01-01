@@ -219,10 +219,11 @@ impl Frame {
             cursor.remember(self.historical.clone());
         }
     }
-    fn known_gap(&self, cursor: &Cursor, ambiguous: bool) -> bool {
+    fn known_gap(&self, cursor: &Cursor, _ambiguous: bool) -> bool {
+        // 0127: no saturated/body-only blanket suppression;
+        // only full-context / occurrence evidence suppresses.
         let seen = &cursor.aliases;
-        cursor.saturated
-            || seen.contains(&self.primary)
+        seen.contains(&self.primary)
             || seen.contains(&self.context)
             || seen.contains(&self.historical)
             // Boundary aliases (1.0): fuller context can match a
@@ -230,7 +231,6 @@ impl Frame {
             || self.start_next.as_ref().is_some_and(|id| seen.contains(id))
             || self.end_prev.as_ref().is_some_and(|id| seen.contains(id))
             || (!self.has_next && self.prev.as_ref().is_some_and(|id| seen.contains(id)))
-            || ((!self.has_prev || ambiguous) && seen.contains(&self.body_key))
     }
 }
 

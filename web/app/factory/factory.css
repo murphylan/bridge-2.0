@@ -88,7 +88,7 @@
 @keyframes slide{from{transform:translateX(100%)}}
 .factory .drawer-head{display:flex;align-items:center;gap:.6em;position:sticky;top:-26px;z-index:1;background:#0e1a2c;padding:10px 0}
 .factory .drawer-head h2{font-size:1.3em;margin:0 auto 0 0}
-.factory .drawer-close{font-size:1.6em!important}
+.factory button.drawer-close{font-size:1.6em!important}
 .factory .drawer article,.factory .drawer .drawer-item{display:block;border-bottom:1px solid var(--line);padding:.9em 0;width:100%;text-align:left;line-height:1.6;overflow-wrap:anywhere}
 .factory .drawer p{line-height:1.6;color:#aec1d9;white-space:pre-wrap;overflow-wrap:anywhere}
 .factory .drawer .rt-Button{margin:.25em .4em .25em 0}
@@ -267,3 +267,29 @@
 @media(prefers-reduced-motion:reduce){.factory .collab-switch,.factory .collab-switch em{transition:none}}
 
 .factory .collab-switch.is-unknown{background:#3d4a5c}.factory .collab-switch.is-unknown em{left:50%;right:auto;transform:translateX(-50%)}.factory .collab-switch.is-unknown i{display:none}
+
+/* 0122 v2 drawer visual hierarchy (public drawer only) */
+.factory .drawer{padding:0;color:#dbe7f5}
+.factory .drawer-head{flex:none;background:#13263f;border-bottom:1px solid var(--line);padding:16px 24px}
+.factory .drawer-head h2{font-size:18px;font-weight:400;color:#eef5ff}
+.factory button.drawer-close{margin-left:auto;width:32px;height:32px;border-radius:8px;background:rgba(255,255,255,.06);color:#dbe7f5;line-height:1}
+.factory .drawer-body{padding:16px 24px 24px;font-size:14px;line-height:1.55}
+.factory .drawer-meta{display:flex;align-items:center;gap:10px;flex-wrap:wrap;background:rgba(255,255,255,.04);border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-bottom:14px;color:#9db4cf;font-size:13px}
+.factory .drawer h3{font-size:17px;font-weight:400;color:#eef5ff;margin:.2em 0 .7em;line-height:1.4}
+.factory .drawer h4{font-size:14px;font-weight:400;color:#9fc3e8;margin:.2em 0 .55em}
+.factory .drawer p{font-size:14px;line-height:1.55}
+.factory .drawer small{color:#8fa6c2;font-size:12px}
+.factory .drawer .pair{gap:10px;padding:.32em 0}
+.factory .drawer .pair em{font-style:normal;color:#8fa6c2;font-size:13px;flex:none}
+.factory .drawer-facts{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:14px}
+.factory .drawer-facts .pair{display:block;background:rgba(255,255,255,.04);border:1px solid var(--line);border-radius:10px;padding:9px 11px;min-width:0}
+.factory .drawer-facts .pair em{display:block;margin-bottom:2px}
+.factory .drawer-facts .pair span{overflow-wrap:anywhere}
+.factory .drawer-section{background:rgba(255,255,255,.03);border:1px solid var(--line);border-radius:12px;padding:14px;margin:0 0 12px}
+.factory .drawer-section>article{background:rgba(255,255,255,.03)}
+.factory .drawer article,.factory .drawer .drawer-item{border:1px solid var(--line);border-radius:10px;background:rgba(255,255,255,.03);padding:11px 12px;margin:8px 0;line-height:1.55}
+.factory .drawer .track{height:6px;color:#40dfba;margin:4px 0 10px}
+.factory .drawer .rt-TabsList{top:-16px;background:#0E1A2C;padding:8px 0}
+@media(max-width:560px){.factory .drawer-facts{grid-template-columns:1fr}}
+.factory button.drawer-close:hover{background:rgba(255,255,255,.14)}
+.factory .drawer button:focus-visible{outline:2px solid #7dd3fc;outline-offset:2px}

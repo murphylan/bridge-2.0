@@ -222,15 +222,8 @@ impl Frame {
     fn known_gap(&self, cursor: &Cursor, _ambiguous: bool) -> bool {
         // 0127: no saturated/body-only blanket suppression;
         // only full-context / occurrence evidence suppresses.
-        let seen = &cursor.aliases;
-        seen.contains(&self.primary)
-            || seen.contains(&self.context)
-            || seen.contains(&self.historical)
-            // Boundary aliases (1.0): fuller context can match a
-            // formerly truncated first/last row, and vice versa.
-            || self.start_next.as_ref().is_some_and(|id| seen.contains(id))
-            || self.end_prev.as_ref().is_some_and(|id| seen.contains(id))
-            || (!self.has_next && self.prev.as_ref().is_some_and(|id| seen.contains(id)))
+        // Only complete-context evidence suppresses.
+        cursor.aliases.contains(&self.context)
     }
 }
 
@@ -398,11 +391,9 @@ fn plan(agent: Agent, cursor: &Cursor, turns: &[Turn], unverified_restart: bool)
         let skip_row = if row == start { skip } else { 0 };
         for (idx, f) in fs.iter().enumerate() {
             if idx < skip_row { remember_frame(&mut c, f, false); continue; }
-            let before_historical = historical_rows.iter().any(|&n| n > row &&
-                frames[n].iter().any(|old| old.body_key == f.body_key));
-            let suppress = mutated == Some(row) || (gap_mode &&
-                (unverified_restart || before_historical ||
-                 f.known_gap(&c, c.gap_ambiguous)));
+            let _ = &historical_rows; let _ = mutated;
+            let suppress = gap_mode &&
+                (unverified_restart || f.known_gap(&c, c.gap_ambiguous));
             remember_frame(&mut c, f, suppress);
             mark_row(&mut c, &k, fs, row, idx + 1);
             if suppress { continue; }
@@ -426,11 +417,10 @@ fn plan(agent: Agent, cursor: &Cursor, turns: &[Turn], unverified_restart: bool)
     }
     // A gap rebase which only saw historical/ambiguous rows must
     // retain the gap guard until a distinct occurrence is committed.
-    if !gap_mode || c.gap_emitted {
-        c.gap_in_progress = false;
-        c.gap_ambiguous = false;
-        c.gap_emitted = false;
-    }
+    // Full snapshot processed: clear gap state, advance cursor.
+    c.gap_in_progress = false;
+    c.gap_ambiguous = false;
+    c.gap_emitted = false;
     Plan { candidate: None, after: c, gap }
 }
 
@@ -754,6 +744,20 @@ mod tests {
         }
     }
     #[test]
+    fn t0127_saturated_same_body() {
+        let old = turn("BRIDGE-BEGIN-MUSE\nsame\nBRIDGE-END-MUSE");
+        let hist = vec![old.clone()];
+        let mut c = baseline(Agent::Gpt, &hist, None, 1);
+        c.saturated = true;
+        // Same snapshot: no repeat. Same body new occurrence: sends.
+        assert!(plan(Agent::Gpt, &c, &hist, false).candidate.is_none());
+        let user = Turn { role: "user".into(), text: "u".into() };
+        let cur = vec![old.clone(), user, old.clone()];
+        let first = plan(Agent::Gpt, &c, &cur, false).candidate.unwrap();
+        assert_eq!(first.body, "same");
+        assert!(plan(Agent::Gpt, &first.after, &cur, false).candidate.is_none());
+    }
+    #[test]
     fn rolling_duplicate() {
         // D01: aligned identical body is a distinct occurrence;
         // a user echo is never a source frame.
@@ -1010,6 +1014,10 @@ mod tests {
 fn align(old: &[String], current: &[String]) -> Result<usize, &'static str> {
     if old.is_empty() { return Ok(0); }
     if old == current { return Ok(current.len()); }
+    // 0127: explicit prefix wins over ambiguous overlaps.
+    if current.len() > old.len() && current[..old.len()] == old[..] {
+        return Ok(old.len());
+    }
     let mut hits = (1..=old.len().min(current.len()))
         .filter(|&n| old[old.len()-n..] == current[..n]);
     let overlap = hits.next();

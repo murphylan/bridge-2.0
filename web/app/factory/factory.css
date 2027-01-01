@@ -293,3 +293,7 @@
 @media(max-width:560px){.factory .drawer-facts{grid-template-columns:1fr}}
 .factory button.drawer-close:hover{background:rgba(255,255,255,.14)}
 .factory .drawer button:focus-visible{outline:2px solid #7dd3fc;outline-offset:2px}
+/* 0125: English labels are longer; shrink only status/compact text. */
+html[lang="en"] .factory .status-bar{font-size:.8em;gap:.3vw}
+html[lang="en"] .factory .status-item{gap:.3em;padding:0 .15em}
+html[lang="en"] .factory .compact-counts small{font-size:.78em;line-height:1.15;white-space:normal}

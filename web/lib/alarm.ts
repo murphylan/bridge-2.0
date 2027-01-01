@@ -1,5 +1,6 @@
 // 0116 pure alarm/heartbeat grading. No simulated data: missing or
 // stale inputs yield null levels, never a fabricated live value.
+import {translate} from './messages.ts';
 export type PendingLevel = 0 | 1 | 2 | 3;
 // Independent per-direction pending grading (frozen ruling):
 // 0-2 normal, 3-4 static #FF0000, 5-10 #FF0000 flashing,
@@ -12,9 +13,8 @@ export function pendingLevel(pending: number | null | undefined): PendingLevel |
   if (pending <= 10) return 2;
   return 3;
 }
-export const pendingLevelText = (level: PendingLevel | null): string =>
-  level === null ? '不可得' : level === 0 ? '正常（0–2）' : level === 1 ? '正红（3–4）'
-  : level === 2 ? '正红闪烁（5–10）' : '阈值超限（11+，自动处理未可用）';
+export const pendingLevelText = (level: PendingLevel | null, locale?: string): string =>
+  translate(locale, 'alarm.level' + (level === null ? 'None' : level));
 // Independent no-progress tracker for ONE queue (pending or
 // ackPending) in ONE direction. Stale/missing input resets timing
 // and yields null: old snapshots never keep accumulating.

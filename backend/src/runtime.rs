@@ -2495,7 +2495,7 @@ impl Runtime {
                     }
                     let expired = recovery_evidence_expired(
                         recover_started, now, recover_attempts, continuous, ready);
-                    let exhausted = recovery_exhausted(recover_attempts);
+                    let exhausted = recovery_exhausted(recover_attempts) && !(recover_attempts==RECOVERY_LIMIT && matches!(&existing, Some(State::Recoverable{reason,..}) if reason=="prewrite_code=34:draft_empty") && proof.stage=="write_pending" && continuous && ready);
                     // A pending intent or possible press never authorizes cleanup.
                     if uncertain || (proof.stage == "write_pending" && (exhausted || expired)) {
                         let parked = State::Parked {
@@ -2846,7 +2846,7 @@ impl Runtime {
                             // Wait/Unavailable (draft_blocked): no
                             // infinite loop. At bound: Parked
                             // retaining proof, ack/release head.
-                            if recovery_exhausted(attempt_no) && !(attempt_no==4 && reason.contains("draft_empty") && attempt_stage.as_deref()==Some("write_pending")) {
+                            if recovery_exhausted(attempt_no) {
                                 // 0115: do not Park with the own
                                 // draft still blocking the queue.
                                 // Restore Recoverable at the bound;

@@ -2672,7 +2672,7 @@ impl Runtime {
                 let started_ms = now_ms();
                 let attempt_session = recover_proof.as_ref().map(|p| p.session.clone());
                 let is_recovery = recover_proof.is_some();
-                let attempt_no = if is_recovery { recover_attempts + 1 } else { 0 };
+                let attempt_no = if is_recovery && !reason.contains("draft_empty") { recover_attempts + 1 } else if is_recovery { recover_attempts } else { 0 };
                 let prior_fingerprint = recover_proof.as_ref()
                     .map(|p| p.fingerprint.clone());
                 let attempt_stage = recover_proof.as_ref()

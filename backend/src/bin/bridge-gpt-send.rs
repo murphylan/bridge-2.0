@@ -891,6 +891,14 @@ mod tests {
     }
 
     #[test]
+    fn busy_no_send_waits_with_zero_write() {
+        let p = Pause::new(); let before = vec![row("hi")];
+        let mut scan = data("", before.clone()); scan.data.busy = true; scan.data.sends = 0; scan.data.send_enabled = None;
+        let mut s = Sender { backend: Fake::new(vec![Ok(scan)]), pause: p.0.clone() };
+        assert_eq!(s.send_inner("msg", &before, "gpt:9", None), Err(12));
+        assert_eq!((s.backend.sets, s.backend.presses), (0, 0));
+    }
+    #[test]
     fn busy_draft_waits_for_real_send_and_resumes_without_rewrite() {
         let p = Pause::new();
         let pp = p.0.with_extension("proof");

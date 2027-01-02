@@ -75,7 +75,7 @@ fn strip(s: &str) -> &str { s.trim() }
 /// Desensitized draft state for press logs: never the body.
 fn draft_state(draft: Option<&str>, message: &str) -> &'static str {
     match draft {
-        Some(d) if d == message => "exact",
+        Some(d) if fuzzy_match(d,message) => "exact",
         Some(d) if strip(d).is_empty() => "empty",
         Some(_) => "other",
         None => "missing",
@@ -485,7 +485,7 @@ impl<B: AxBackend> Sender<B> {
             if !same_window || !same_session {
                 continue; // temporary switch: never act outside original window/session
             }
-            if !eligible && own_write && n.editors == 1 && n.draft.as_deref() == Some(message)
+            if !eligible && own_write && n.editors == 1 && n.draft.as_deref().is_some_and(|d|fuzzy_match(d,message))
                 && self.backend.current_window(&next.handle) {
                 // Persist before waiting for Send. Otherwise a missing button
                 // leaves write_pending on disk even after exact readback,
@@ -548,7 +548,7 @@ impl<B: AxBackend> Sender<B> {
             }
             if !(nudge && n.busy) && n.editors == 1 && n.sends == 1
                 && n.send_label.as_deref() == Some("Send") && n.send_enabled == Some(true)
-                && n.draft.as_deref() == Some(message)
+                && n.draft.as_deref().is_some_and(|d|fuzzy_match(d,message))
                 && self.backend.current_window(&next.handle) {
                 break next;
             }
@@ -680,7 +680,7 @@ impl<B: AxBackend> Sender<B> {
             }
             if self.backend.now() >= echo_deadline { fresh_intact_at = None; break; }
             let rows = &obs.data.rows;
-            let own_draft_intact = obs.data.draft.as_deref() == Some(message)
+            let own_draft_intact = obs.data.draft.as_deref().is_some_and(|d|fuzzy_match(d,message))
                 && echo_count(rows, message) == base_echo
                 && user_texts(rows) == prepress_users.iter().map(|t| t.as_str()).collect::<Vec<_>>();
             if !postpress_logged {

@@ -476,7 +476,7 @@ void *bridge_ax_scan(int *status){
             @"editors":@(editors), @"sends":@(sends), @"rows":rows,
             @"send_label":[sendLabel isKindOfClass:NSString.class]?sendLabel:NSNull.null,
             @"send_enabled":[sendEnabled isKindOfClass:NSNumber.class]?@([sendEnabled boolValue]):NSNull.null,
-            @"draft":[draft isKindOfClass:NSString.class]?draft:NSNull.null};
+            @"draft":[draft isKindOfClass:NSString.class]?draft:NSNull.null, @"draft_state":[draft isKindOfClass:NSString.class]?([draft length]?@"nonempty":@"empty"):@"unreadable"};
         NSData *json=[NSJSONSerialization dataWithJSONObject:data options:0 error:NULL];
         if(!json){*status=13;return NULL;}
         NSDictionary *snapshot=@{@"app":app,@"window":win,@"pid":@(chat.processIdentifier),

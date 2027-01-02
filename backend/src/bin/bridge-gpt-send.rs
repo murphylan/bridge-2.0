@@ -69,6 +69,8 @@ trait AxBackend {
     fn now(&self) -> Instant { Instant::now() }
     fn wait(&mut self, d: Duration) { std::thread::sleep(d); }
 }
+fn fuzzy_match(a:&str,b:&str)->bool{let x:Vec<char>=normalize_body(a).chars().collect();let y:Vec<char>=normalize_body(b).chars().collect();if x.is_empty()||y.is_empty(){return false}let mut dp=vec![vec![0usize;y.len()+1];x.len()+1];for i in 0..=x.len(){dp[i][0]=i}for j in 0..=y.len(){dp[0][j]=j}for i in 1..=x.len(){for j in 1..=y.len(){dp[i][j]=std::cmp::min(std::cmp::min(dp[i-1][j]+1,dp[i][j-1]+1),dp[i-1][j-1]+if x[i-1]==y[j-1]{0}else{1})}}let d=dp[x.len()][y.len()] as f64;let m=x.len().max(y.len()) as f64;1.0-d/m>=0.6}
+fn normalize_body(s:&str)->String{s.replace("BRIDGE-BEGIN-GPT","").replace("BRIDGE-END-GPT","").replace("BRIDGE-BEGIN-MUSE","").replace("BRIDGE-END-MUSE","").chars().filter(|c|!c.is_whitespace()).collect()}
 fn strip(s: &str) -> &str { s.trim() }
 /// Desensitized draft state for press logs: never the body.
 fn draft_state(draft: Option<&str>, message: &str) -> &'static str {
@@ -370,7 +372,7 @@ impl<B: AxBackend> Sender<B> {
         };
         // Same text alone never authorizes a recovery.
         // Foreign draft is never touched.
-        let resume = draft == message;
+        let resume = fuzzy_match(draft,message);
         if let Some(p) = recover {
             if p.session != s.session || p.message_id != message_id
                 || !matches!(p.stage.as_str(), "readback" | "write_pending" | "maybe_submitted")

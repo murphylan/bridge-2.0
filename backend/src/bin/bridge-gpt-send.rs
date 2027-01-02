@@ -69,6 +69,7 @@ trait AxBackend {
     fn now(&self) -> Instant { Instant::now() }
     fn wait(&mut self, d: Duration) { std::thread::sleep(d); }
 }
+fn normalize_body(s:&str)->String{s.replace("BRIDGE-BEGIN-GPT","").replace("BRIDGE-END-GPT","").replace("BRIDGE-BEGIN-MUSE","").replace("BRIDGE-END-MUSE","").chars().filter(|c|!c.is_whitespace()).collect()}
 fn strip(s: &str) -> &str { s.trim() }
 /// Desensitized draft state for press logs: never the body.
 fn draft_state(draft: Option<&str>, message: &str) -> &'static str {
@@ -370,7 +371,7 @@ impl<B: AxBackend> Sender<B> {
         };
         // Same text alone never authorizes a recovery.
         // Foreign draft is never touched.
-        let resume = draft == message;
+        let resume = normalize_body(draft) == normalize_body(message);
         if let Some(p) = recover {
             if p.session != s.session || p.message_id != message_id
                 || !matches!(p.stage.as_str(), "readback" | "write_pending" | "maybe_submitted")

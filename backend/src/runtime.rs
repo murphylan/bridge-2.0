@@ -286,7 +286,7 @@ fn match_own_draft(state_file: &Path, target: &str, seq: u64, fp: &str) -> Optio
     for e in std::fs::read_dir(dir).ok()?.filter_map(|e| e.ok()) {
         let name = e.file_name().to_string_lossy().into_owned();
         let Some(s) = name.strip_prefix(&prefix).and_then(|n| n.strip_suffix(".json")).and_then(|n| n.parse::<u64>().ok()) else { continue };
-        if s >= seq { continue; }
+        if s > seq { continue; }
         let id = format!("{target}:{s}");
         if let Some(p) = read_proof_file(&e.path(), &id, Some(fp)) { found.push(p); }
     }

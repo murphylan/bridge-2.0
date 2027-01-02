@@ -359,7 +359,7 @@ impl<B: AxBackend> Sender<B> {
         // Only nudges depend on agent idleness. Routing uses the envelope,
         // never the text (an ordinary message may also say "继续").
         let nudge = message_id.starts_with("nudge:");
-        if (s.busy || matches!(s.send_label.as_deref(), Some("Stop"|"Stop generating"|"Stop streaming"))) && (nudge || s.sends == 0 || s.send_enabled != Some(true)) {
+        if nudge && s.busy {
             log_refuse(1, message_id, "initial_scan");
             return Err(12);
         }
@@ -890,14 +890,6 @@ mod tests {
         assert_eq!((s.backend.sets, s.backend.presses), (0, 0));
     }
 
-    #[test]
-    fn busy_no_send_waits_with_zero_write() {
-        let p = Pause::new(); let before = vec![row("hi")];
-        let mut scan = data("", before.clone()); scan.data.busy = true; scan.data.sends = 0; scan.data.send_enabled = None;
-        let mut s = Sender { backend: Fake::new(vec![Ok(scan)]), pause: p.0.clone() };
-        assert_eq!(s.send_inner("msg", &before, "gpt:9", None), Err(12));
-        assert_eq!((s.backend.sets, s.backend.presses), (0, 0));
-    }
     #[test]
     fn busy_draft_waits_for_real_send_and_resumes_without_rewrite() {
         let p = Pause::new();

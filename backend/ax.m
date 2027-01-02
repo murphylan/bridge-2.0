@@ -72,8 +72,8 @@ static void walk(id e, BOOL inside, int depth) {
             if(inside)stopInside++;else stopOutside++;
             if(!stopKind){stopKind=label;stopDepth=depth;}
             id enabled=attr(e,@"AXEnabled");
-            if([enabled isKindOfClass:NSNumber.class] && [enabled boolValue]){stopEnabled++; busy=YES;}
-            else if(![enabled isKindOfClass:NSNumber.class])busy=YES;
+            if([enabled isKindOfClass:NSNumber.class] && [enabled boolValue]){stopEnabled++; if(inside)busy=YES;}
+            else if(inside && ![enabled isKindOfClass:NSNumber.class])busy=YES;
         }
         if([label isEqual:@"Send"]){sendButton=e;sends++;}
         return;

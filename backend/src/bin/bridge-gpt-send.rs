@@ -359,7 +359,7 @@ impl<B: AxBackend> Sender<B> {
         // Only nudges depend on agent idleness. Routing uses the envelope,
         // never the text (an ordinary message may also say "继续").
         let nudge = message_id.starts_with("nudge:");
-        if nudge && s.busy {
+        if s.busy && (nudge || s.sends == 0 || s.send_enabled != Some(true)) {
             log_refuse(1, message_id, "initial_scan");
             return Err(12);
         }

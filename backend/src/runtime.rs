@@ -2846,7 +2846,8 @@ impl Runtime {
                             // Wait/Unavailable (draft_blocked): no
                             // infinite loop. At bound: Parked
                             // retaining proof, ack/release head.
-                            if recovery_exhausted(attempt_no) {
+                            let attempt_no = if classify_failed(&reason) == FailedKind::Wait { recover_attempts } else { attempt_no };
+                            if recovery_exhausted(attempt_no) && classify_failed(&reason) != FailedKind::Wait {
                                 // 0115: do not Park with the own
                                 // draft still blocking the queue.
                                 // Restore Recoverable at the bound;

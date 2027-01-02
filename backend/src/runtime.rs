@@ -2495,7 +2495,7 @@ impl Runtime {
                     }
                     let expired = recovery_evidence_expired(
                         recover_started, now, recover_attempts, continuous, ready);
-                    let exhausted = recovery_exhausted(recover_attempts) && !(recover_attempts==RECOVERY_LIMIT && matches!(&existing, Some(State::Recoverable{reason,..}) if reason=="prewrite_code=34:draft_empty") && proof.stage=="write_pending" && continuous && ready);
+                    let exhausted = recovery_exhausted(recover_attempts) && !(target=="gpt" && recover_attempts==RECOVERY_LIMIT && matches!(&existing, Some(State::Recoverable{reason,..}) if reason=="recovery_exhausted:prewrite_code=34:draft_empty") && proof.stage=="write_pending" && continuous && ready);
                     // A pending intent or possible press never authorizes cleanup.
                     if uncertain || (proof.stage == "write_pending" && (exhausted || expired)) {
                         let parked = State::Parked {

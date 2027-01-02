@@ -226,7 +226,7 @@ fn classify_failed(reason: &str) -> FailedKind {
     }
     match reason {
         // Only adapter-verified submit_not_taken proof reaches here.
-        "submit_not_taken" | "draft_empty" => FailedKind::Wait,
+        "submit_not_taken" => FailedKind::Wait,
         "identity" | "read_session" => FailedKind::Unavailable,
         _ => FailedKind::Message,
     }
@@ -286,7 +286,7 @@ fn match_own_draft(state_file: &Path, target: &str, seq: u64, fp: &str) -> Optio
     for e in std::fs::read_dir(dir).ok()?.filter_map(|e| e.ok()) {
         let name = e.file_name().to_string_lossy().into_owned();
         let Some(s) = name.strip_prefix(&prefix).and_then(|n| n.strip_suffix(".json")).and_then(|n| n.parse::<u64>().ok()) else { continue };
-        if s > seq { continue; }
+        if s >= seq { continue; }
         let id = format!("{target}:{s}");
         if let Some(p) = read_proof_file(&e.path(), &id, Some(fp)) { found.push(p); }
     }
@@ -2846,7 +2846,7 @@ impl Runtime {
                             // Wait/Unavailable (draft_blocked): no
                             // infinite loop. At bound: Parked
                             // retaining proof, ack/release head.
-                            if recovery_exhausted(attempt_no) {
+                            if recovery_exhausted(attempt_no) && !(attempt_no==4 && reason.contains("draft_empty") && attempt_stage.as_deref()==Some("write_pending")) {
                                 // 0115: do not Park with the own
                                 // draft still blocking the queue.
                                 // Restore Recoverable at the bound;
